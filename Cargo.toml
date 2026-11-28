@@ -2,6 +2,16 @@
 version = "0.5.0"
 edition = "2024"
 
+# cargo-release: `just release <major|minor|patch>` / `just release-version <x.y.z>`.
+# The whole workspace shares the single [workspace.package] version above; the
+# artifact is the GHCR image, so crates are never published to crates.io.
+[workspace.metadata.release]
+shared-version = true
+publish = false
+tag-name = "v{{version}}"
+tag-message = "{{version}}"
+pre-release-commit-message = "chore: release v{{version}}"
+
 [workspace]
 members = [
     "crates/ui-components",

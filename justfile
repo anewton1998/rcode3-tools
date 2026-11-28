@@ -35,9 +35,9 @@ run-tools:
 build:
     cargo build --workspace
 
-# Run the whole workspace test suite.
+# Run the whole workspace test suite (matches the CI gate).
 test:
-    cargo test --workspace
+    cargo test --workspace --features db/testutil
 
 # Run tests for rdap-explorer + ui-components only.
 test-rdap:
@@ -57,6 +57,34 @@ fmt-check:
 
 # fmt + clippy + tests in one shot.
 check: fmt-check clippy test
+
+# ---- releases ----------------------------------------------------------
+#
+# Uses cargo-release (one-time: `cargo install cargo-release`). cargo-release
+# 1.x does not run tests itself, so the gate is `just check` run up front.
+# `-x/--execute` bumps [workspace.package], updates Cargo.lock, commits,
+# creates the annotated tag v<version>, and pushes — firing the release
+# workflow. Dry-run is the default when -x is omitted.
+
+# Cut a release: bump (major|minor|patch), commit, tag v<version>, push.
+release KIND:
+    @just check-clean
+    @just check
+    cargo release {{KIND}} --execute
+
+# Release a specific version, e.g. `just release-version 1.2.0`.
+release-version VERSION:
+    @just check-clean
+    @just check
+    cargo release {{VERSION}} --execute
+
+# Preview a release without changing anything.
+release-dry KIND:
+    cargo release {{KIND}}
+
+# Refuse to release with a dirty working tree.
+check-clean:
+    @git diff --quiet HEAD || (echo "uncommitted changes — commit first" >&2; exit 1)
 
 # ---- helpers -----------------------------------------------------------
 
