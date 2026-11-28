@@ -21,6 +21,10 @@ idna = "1"
 governor = "0.10.4"
 # `serde_json::Value` is enough to walk the bootstrap file; no derive models.
 serde_json = "1"
+# `csv` splits RFC 8805 feed lines with RFC 4180 quoting semantics; `ipnet`
+# parses the required IP-prefix field (bare address or CIDR, v4 + v6).
+csv = "1"
+ipnet = "2"
 # reqwest already carries the rustls backend via the workspace entry; the
 # `blocking` feature turns it into a one-shot client so the CLI needs no
 # async runtime.

@@ -17,10 +17,13 @@
 //! - [`nro_dequeue`] — the RDAP-querying dequeue pipeline behind the
 //!   `nro-dequeue` binary (claims from `queue_jobs`, stores results in
 //!   `rdap_results`).
+//! - [`geofeed`] — RFC 8805 validation of downloaded geofeed files, used by
+//!   the dequeue pipeline to reject non-geofeed payloads before storing them.
 //! - [`cli`] — shared plumbing (HTTP client, one-shot fetch, streaming
 //!   download, exit-code wrapper) reused by every binary so they stay thin.
 
 pub mod cli;
+pub mod geofeed;
 pub mod nro;
 pub mod nro_dequeue;
 pub mod nro_queue;

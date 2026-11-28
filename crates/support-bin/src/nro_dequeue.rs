@@ -38,6 +38,7 @@ use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrap
 use icann_rdap_common::prelude::RdapResponse;
 use thiserror::Error;
 
+use crate::geofeed::{GeofeedReport, validate_geofeed};
 use crate::nro::should_skip_line;
 use crate::nro_queue::NRO_TOPIC;
 
@@ -68,6 +69,8 @@ pub struct DequeueStats {
     pub saved: usize,
     /// Geofeed files downloaded and stored.
     pub geofeeds: usize,
+    /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
+    pub geofeeds_invalid: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
     pub discarded_asn: usize,
     /// Serial / summary / iana records skipped.
@@ -410,9 +413,39 @@ async fn process_item(
     let mut csv: Option<Vec<u8>> = None;
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
-        let bytes = geofeed_client.get(href).send().await?.bytes().await?;
-        stats.geofeeds += 1;
-        csv = Some(bytes.to_vec());
+        let resp = geofeed_client.get(href).send().await?;
+        // A non-success status means we could not fetch the feed at all (a 404,
+        // a 5xx outage, a redirect loop, …). That is a transient fetch failure,
+        // not a format verdict, so surface it as an error and let the job retry
+        // rather than mis-classifying a broken host as a permanently-bad feed.
+        if !resp.status().is_success() {
+            return Err(format!("geofeed {href}: HTTP {}", resp.status()).into());
+        }
+        let bytes = resp.bytes().await?;
+        // Validate the download against RFC 8805 before storing it. Field-level
+        // failures are logged regardless of the file-level outcome; a file with
+        // no valid entries (or non-UTF-8 bytes) is rejected and its CSV is
+        // dropped — but the advertised `href` is kept and the job is not
+        // retried (an invalid feed is a permanent condition, not transient).
+        match validate_geofeed(&bytes) {
+            Ok(report) => {
+                log_geofeed_failures(href, addr, &report);
+                if report.is_geofeed() {
+                    stats.geofeeds += 1;
+                    csv = Some(bytes.to_vec());
+                } else {
+                    tracing::warn!(
+                        %href, %addr,
+                        "downloaded geofeed has no valid RFC 8805 entries, not stored"
+                    );
+                    stats.geofeeds_invalid += 1;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%href, %addr, reason = %err, "downloaded geofeed is not RFC 8805, not stored");
+                stats.geofeeds_invalid += 1;
+            }
+        }
     }
 
     results::upsert_rdap_result(
@@ -429,6 +462,31 @@ async fn process_item(
     stats.saved += 1;
     tracing::info!(%url, %addr, "rdap result stored");
     Ok(())
+}
+
+/// Log each RFC 8805 field-level failure (field name + offending value) as a
+/// warning. The report's failure list is already bounded by the validator, so
+/// every retained failure is logged; if the validator truncated, a trailing
+/// summary records that more were dropped.
+fn log_geofeed_failures(href: &str, addr: IpAddr, report: &GeofeedReport) {
+    for failure in &report.failures {
+        tracing::warn!(
+            %href,
+            %addr,
+            line = failure.line,
+            field = failure.field,
+            value = %failure.value,
+            "geofeed field failed RFC 8805 validation"
+        );
+    }
+    if report.failures_truncated {
+        tracing::warn!(
+            %href,
+            %addr,
+            logged = report.failures.len(),
+            "additional geofeed field failures suppressed"
+        );
+    }
 }
 
 #[cfg(test)]

@@ -170,6 +170,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         queried = stats.queried,
         saved = stats.saved,
         geofeeds = stats.geofeeds,
+        geofeeds_invalid = stats.geofeeds_invalid,
         discarded_asn = stats.discarded_asn,
         skipped = stats.skipped,
         failed = stats.failed,
