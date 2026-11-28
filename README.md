@@ -209,8 +209,13 @@ your own file:
 supercronic forwards SIGTERM to the running job and exits, so `docker stop`
 shuts the cron container down cleanly.
 
-**Dequeue worker** — `nro-dequeue` drains the Postgres job queue and exits when
-empty; the restart policy brings it back for the next batch:
+**Dequeue worker** — `nro-dequeue` runs as a persistent worker: it drains the
+Postgres job queue, and when empty it idles (`--idle-poll-secs`, default 30) and
+re-checks rather than exiting, so it picks up newly enqueued work without a
+restart. It shuts down **gracefully** on `SIGTERM` (or Ctrl-C): it stops
+claiming new rounds, releases any claimed-but-unstarted rows back to `pending`,
+and lets the one in-flight RDAP/geofeed item finish before exiting — so
+`docker stop` never strands a row in `running`.
 
 ```sh
 docker run -d --restart=unless-stopped --env-file .env \
@@ -218,8 +223,10 @@ docker run -d --restart=unless-stopped --env-file .env \
   /app/bin/nro-dequeue
 ```
 
-Jobs are claimed with a lease, so running several dequeue containers concurrently
-is safe; each paces itself at one RDAP query per registry host per minute.
+Pass `--once` for the old drain-and-exit behaviour (useful for one-shot or
+cron-style runs). Jobs are claimed with a lease, so running several dequeue
+containers concurrently is safe; each paces itself at one RDAP query per
+registry host per minute.
 
 ## Vendored assets
 

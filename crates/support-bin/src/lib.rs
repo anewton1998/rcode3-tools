@@ -19,6 +19,8 @@
 //!   `rdap_results`).
 //! - [`geofeed`] — RFC 8805 validation of downloaded geofeed files, used by
 //!   the dequeue pipeline to reject non-geofeed payloads before storing them.
+//! - [`shutdown`] — the cooperative [`shutdown::Shutdown`] flag and termination
+//!   signal handler that let a long-running worker drain gracefully on SIGTERM.
 //! - [`cli`] — shared plumbing (HTTP client, one-shot fetch, streaming
 //!   download, exit-code wrapper) reused by every binary so they stay thin.
 
@@ -28,3 +30,4 @@ pub mod nro;
 pub mod nro_dequeue;
 pub mod nro_queue;
 pub mod psl;
+pub mod shutdown;

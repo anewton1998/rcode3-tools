@@ -8,12 +8,21 @@
 //! crash-safe and concurrent-safe), and queries are rate limited by a per-host
 //! token bucket (`--requests-per-min` sustained rate, `--burst` capacity).
 //!
+//! By default the binary runs as a **persistent worker**: when the queue is
+//! empty it sleeps `--idle-poll-secs` and re-checks instead of exiting, so it
+//! stays resident and picks up newly enqueued work. It shuts down gracefully on
+//! SIGTERM (or Ctrl-C): it stops claiming new rounds, releases every
+//! claimed-but-unstarted row back to `pending`, and lets the one in-flight item
+//! finish before exiting cleanly. Pass `--once` for the old drain-and-exit
+//! behaviour.
+//!
 //! The classification, rate limiting and the async claim loop all live in
 //! `support_bin::nro_dequeue`; this binary is a thin CLI that wires up the
-//! clients, the database and the tracing subscriber.
+//! clients, the database, the shutdown signal and the tracing subscriber.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -22,6 +31,7 @@ use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
 use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
+use support_bin::shutdown::{Shutdown, wait_for_termination};
 
 /// Default sustained rate (requests per minute) to the same server.
 const DEFAULT_REQUESTS_PER_MIN: u32 = 6;
@@ -37,6 +47,8 @@ const DEFAULT_MAX_ATTEMPTS: i32 = 3;
 const DEFAULT_RETRY_BACKOFF_SECS: u64 = 60;
 /// Default number of jobs claimed per round (one per registry, up to this cap).
 const DEFAULT_CLAIM_BATCH: i64 = 50;
+/// Default idle poll interval (seconds) when the queue is empty in serve mode.
+const DEFAULT_IDLE_POLL_SECS: u64 = 30;
 
 /// Dequeue the NRO Postgres queue and query RDAP for each IP record.
 #[derive(Parser)]
@@ -111,6 +123,21 @@ struct Cli {
     /// the queue is left pending). Defaults to draining the whole queue.
     #[arg(long, value_parser = clap::value_parser!(usize))]
     max_items: Option<usize>,
+
+    /// Idle poll interval (seconds) when the queue is empty in serve mode; the
+    /// worker sleeps this long between claim rounds, waking early on SIGTERM.
+    /// Ignored with --once.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_IDLE_POLL_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=3_600)
+    )]
+    idle_poll_secs: u64,
+
+    /// Drain the queue and exit when empty instead of running as a persistent
+    /// worker that idles until SIGTERM.
+    #[arg(long)]
+    once: bool,
 }
 
 #[tokio::main]
@@ -135,6 +162,19 @@ async fn main() -> ExitCode {
 
 /// Wire up the RDAP + geofeed clients and the database, then run the pipeline.
 async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    // Register the termination handler first so a SIGTERM/Ctrl-C that arrives
+    // during startup is not missed; it flips the shared flag the drain loop
+    // observes to shut down gracefully.
+    let shutdown = Arc::new(Shutdown::new());
+    let signal_task = {
+        let shutdown = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            if let Err(err) = wait_for_termination(&shutdown).await {
+                tracing::warn!(%err, "could not install termination signal handler");
+            }
+        })
+    };
+
     let config = ClientConfig::builder()
         .timeout_secs(cli.timeout_secs)
         .user_agent_suffix(cli.user_agent_suffix.clone())
@@ -152,6 +192,17 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         warm_up_bootstrap(&client, &store).await?;
     }
 
+    let idle_poll = if cli.once {
+        None
+    } else {
+        Some(Duration::from_secs(cli.idle_poll_secs))
+    };
+    tracing::info!(
+        mode = if cli.once { "once" } else { "serve" },
+        idle_poll_secs = if cli.once { 0 } else { cli.idle_poll_secs },
+        "starting dequeue worker"
+    );
+
     let dequeue_config = DequeueConfig {
         requests_per_min: cli.requests_per_min,
         burst: cli.burst,
@@ -161,9 +212,22 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         claim_batch: cli.claim_batch,
         dry_run: cli.dry_run,
         max_items: cli.max_items,
+        idle_poll,
     };
 
-    let stats = dequeue_all(&db, &client, &store, &geofeed_client, &dequeue_config).await?;
+    let stats = dequeue_all(
+        &db,
+        &client,
+        &store,
+        &geofeed_client,
+        &dequeue_config,
+        &shutdown,
+    )
+    .await?;
+
+    // The drain returned (queue drained, `--max-items` hit, or graceful
+    // shutdown); stop the parked signal task before exiting.
+    signal_task.abort();
 
     tracing::info!(
         processed = stats.processed,

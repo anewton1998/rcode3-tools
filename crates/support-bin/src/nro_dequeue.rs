@@ -26,6 +26,12 @@
 //! - **Errors are per-item.** A failed query/store is logged and counted as
 //!   `failed` and the row is retried with backoff until `max_attempts`; the run
 //!   continues so a long drain is not aborted by one bad record.
+//! - **Serve mode + graceful shutdown.** With `idle_poll` set, an empty round
+//!   sleeps for the poll interval and re-checks instead of exiting, so the worker
+//!   stays resident. A [`Shutdown`] flag (driven by SIGTERM/Ctrl-C in the
+//!   binary) is observed at safe points: the loop stops claiming new rounds,
+//!   releases every claimed-but-unstarted row back to `pending`, and lets the
+//!   one in-flight item finish before returning.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
@@ -41,6 +47,7 @@ use thiserror::Error;
 use crate::geofeed::{GeofeedReport, validate_geofeed};
 use crate::nro::should_skip_line;
 use crate::nro_queue::NRO_TOPIC;
+use crate::shutdown::Shutdown;
 
 /// The RFC 9877 link relation type that marks a geofeed link.
 const GEOFEED_REL: &str = "geofeed";
@@ -240,11 +247,23 @@ pub struct DequeueConfig {
     /// Stop after processing this many IP records (caps a run for testing; the
     /// rest of the queue is left pending). `None` = drain all.
     pub max_items: Option<usize>,
+    /// Idle poll interval when the queue is empty.
+    ///
+    /// `None` drains the queue and exits (one-shot mode). `Some(d)` runs as a
+    /// persistent worker: an empty round sleeps `d` and re-checks instead of
+    /// exiting, waking early if [`Shutdown`] fires.
+    pub idle_poll: Option<Duration>,
 }
 
 /// Drain the queue and process every IP record round-robin by registry.
 ///
-/// See the module docs for the claim / rate-limiting / dry-run model.
+/// See the module docs for the claim / rate-limiting / dry-run model. When
+/// `config.idle_poll` is `Some`, an empty round sleeps for that interval and
+/// re-checks instead of returning, so the call runs until `shutdown` fires.
+///
+/// On shutdown the loop stops claiming new rounds, releases every
+/// claimed-but-unstarted row back to `pending`, and lets the single in-flight
+/// item finish before returning — so no row is left stuck `running`.
 ///
 /// # Errors
 ///
@@ -258,6 +277,7 @@ pub async fn dequeue_all(
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
     config: &DequeueConfig,
+    shutdown: &Shutdown,
 ) -> Result<DequeueStats, DequeueError> {
     let mut stats = DequeueStats::default();
     let limiter = HostRateLimiter::new(config.requests_per_min, config.burst)?;
@@ -269,95 +289,156 @@ pub async fn dequeue_all(
     // `running`, so the loop keeps draining instead of re-claiming them.
     let mut to_release: Vec<i64> = Vec::new();
 
-    loop {
-        let jobs = queue::claim_one_per_partition(
-            db,
-            NRO_TOPIC,
-            config.claim_batch,
-            config.lease,
-            start_after.as_deref(),
-        )
-        .await?;
-        if jobs.is_empty() {
-            break;
-        }
-        // Advance the cursor to the last partition served this round.
-        start_after = jobs.last().map(|j| j.partition_key.clone());
-
-        for job in jobs {
-            if config.max_items.is_some_and(|max| stats.processed >= max) {
-                to_release.push(job.id);
-                continue;
+    // The claim loop runs inside an async block so that, whatever way it exits
+    // (drained, `--max-items`, graceful shutdown, or a DB error via `?`), the
+    // trailing release of unfinished rows always runs before we return.
+    let loop_result: Result<(), DequeueError> = async {
+        loop {
+            // Graceful shutdown: stop claiming new rounds as soon as it is asked.
+            if shutdown.is_triggered() {
+                break;
             }
 
-            match classify_line(&job.payload) {
-                ItemKind::Skip => {
-                    stats.skipped += 1;
-                    finalize_or_release(db, job.id, config.dry_run, &mut to_release).await?;
-                }
-                ItemKind::Asn => {
-                    stats.discarded_asn += 1;
-                    finalize_or_release(db, job.id, config.dry_run, &mut to_release).await?;
-                }
-                ItemKind::Ip { registry, addr } => {
-                    stats.processed += 1;
-                    if config.dry_run {
-                        tracing::info!(%addr, "dry-run: would query RDAP");
-                        to_release.push(job.id);
+            let jobs = queue::claim_one_per_partition(
+                db,
+                NRO_TOPIC,
+                config.claim_batch,
+                config.lease,
+                start_after.as_deref(),
+            )
+            .await?;
+            if jobs.is_empty() {
+                match config.idle_poll {
+                    // Serve mode: idle one poll interval, but wake the instant
+                    // shutdown is requested; the loop-top check then breaks out.
+                    Some(poll) if !shutdown.is_triggered() => {
+                        tokio::select! {
+                            _ = tokio::time::sleep(poll) => {}
+                            _ = shutdown.wait() => {}
+                        }
                         continue;
                     }
-                    limiter.wait_for(&registry).await;
-                    // The rate-limit wait + geofeed download can be slow; renew
-                    // the lease so this row isn't re-claimed mid-processing.
-                    queue::renew_lease(db, job.id, config.lease).await?;
-                    match process_item(
-                        db,
-                        job.id,
-                        addr,
-                        &registry,
-                        client,
-                        store,
-                        geofeed_client,
-                        &limiter,
-                        &mut stats,
-                    )
-                    .await
-                    {
-                        Ok(()) => queue::mark_done(db, job.id).await?,
-                        Err(err) => {
-                            stats.failed += 1;
-                            let outcome = queue::mark_failed(
-                                db,
-                                job.id,
-                                config.max_attempts,
-                                config.retry_backoff,
-                                &err.to_string(),
-                            )
-                            .await?;
-                            match outcome {
-                                queue::JobOutcome::Requeued => {
-                                    tracing::warn!(%registry, error = %err, "item failed, will retry");
-                                }
-                                queue::JobOutcome::Failed => {
-                                    tracing::error!(%registry, error = %err, "item failed permanently");
+                    // One-shot mode, or shutdown already requested: drain is done.
+                    _ => break,
+                }
+            }
+            // Advance the cursor to the last partition served this round.
+            start_after = jobs.last().map(|j| j.partition_key.clone());
+
+            for job in jobs {
+                if config.max_items.is_some_and(|max| stats.processed >= max) {
+                    to_release.push(job.id);
+                    continue;
+                }
+                // Graceful shutdown mid-round: release every not-yet-started job so
+                // none is left `running`; the loop-top check then breaks out.
+                if shutdown.is_triggered() {
+                    to_release.push(job.id);
+                    continue;
+                }
+
+                match classify_line(&job.payload) {
+                    ItemKind::Skip => {
+                        stats.skipped += 1;
+                        finalize_or_release(db, job.id, config.dry_run, &mut to_release).await?;
+                    }
+                    ItemKind::Asn => {
+                        stats.discarded_asn += 1;
+                        finalize_or_release(db, job.id, config.dry_run, &mut to_release).await?;
+                    }
+                    ItemKind::Ip { registry, addr } => {
+                        stats.processed += 1;
+                        if config.dry_run {
+                            tracing::info!(%addr, "dry-run: would query RDAP");
+                            to_release.push(job.id);
+                            continue;
+                        }
+                        // The rate-limit wait is cancel-safe (a dropped future
+                        // consumes no token): if shutdown lands while parked,
+                        // release this job and stop rather than starting the query.
+                        tokio::select! {
+                            _ = limiter.wait_for(&registry) => {}
+                            _ = shutdown.wait() => {
+                                to_release.push(job.id);
+                                continue;
+                            }
+                        }
+                        // The rate-limit wait + geofeed download can be slow; renew
+                        // the lease so this row isn't re-claimed mid-processing.
+                        queue::renew_lease(db, job.id, config.lease).await?;
+                        // Finish the current item: past the cancellable waits we let
+                        // the (network-bounded) query + store run to completion,
+                        // then the loop-top check breaks out.
+                        match process_item(
+                            db,
+                            job.id,
+                            addr,
+                            &registry,
+                            client,
+                            store,
+                            geofeed_client,
+                            &limiter,
+                            &mut stats,
+                        )
+                        .await
+                        {
+                            Ok(()) => queue::mark_done(db, job.id).await?,
+                            Err(err) => {
+                                stats.failed += 1;
+                                let outcome = queue::mark_failed(
+                                    db,
+                                    job.id,
+                                    config.max_attempts,
+                                    config.retry_backoff,
+                                    &err.to_string(),
+                                )
+                                .await?;
+                                match outcome {
+                                    queue::JobOutcome::Requeued => {
+                                        tracing::warn!(
+                                            %registry,
+                                            error = %err,
+                                            "item failed, will retry"
+                                        );
+                                    }
+                                    queue::JobOutcome::Failed => {
+                                        tracing::error!(
+                                            %registry,
+                                            error = %err,
+                                            "item failed permanently"
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
-        }
 
-        if config.max_items.is_some_and(|max| stats.processed >= max) {
-            break;
+            if config.max_items.is_some_and(|max| stats.processed >= max) {
+                break;
+            }
         }
+        Ok(())
     }
+    .await;
 
-    // Release the unfinished rows in bounded chunks (a full-file dry-run can
-    // accumulate a very large id list).
+    // Release the unfinished rows in bounded chunks on EVERY exit path —
+    // including a DB error that aborted the loop — so a graceful shutdown (or a
+    // transient failure) never leaves claimed rows `running` until the lease
+    // lapses. A release failure is itself recovered by the lease, so log it
+    // rather than masking the original loop error.
     for chunk in to_release.chunks(RELEASE_CHUNK) {
-        queue::release(db, chunk).await?;
+        if let Err(err) = queue::release(db, chunk).await {
+            tracing::error!(
+                %err,
+                ids = chunk.len(),
+                "failed to release claimed jobs back to pending; the lease will recover them"
+            );
+        }
     }
+
+    loop_result?;
     Ok(stats)
 }
 

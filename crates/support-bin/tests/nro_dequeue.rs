@@ -4,11 +4,13 @@
 //! The dry-run tests exercise the claim / classify / release path with no
 //! network. The real-RDAP test is `#[ignore]`d (it hits the live internet).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, create_client};
 use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
 use support_bin::nro_queue::NRO_TOPIC;
+use support_bin::shutdown::Shutdown;
 
 /// Build the RDAP + geofeed clients the dequeue needs (unused in dry-run).
 fn build_clients() -> (
@@ -34,6 +36,9 @@ fn dry_config(max_items: Option<usize>) -> DequeueConfig {
         claim_batch: 50,
         dry_run: true,
         max_items,
+        // One-shot drain for the dry-run tests; the graceful-shutdown test
+        // overrides this to exercise serve mode.
+        idle_poll: None,
     }
 }
 
@@ -72,9 +77,16 @@ async fn dry_run_counts_and_restores_the_queue() {
     let (client, store, geofeed) = build_clients();
 
     // WHEN drained in dry-run (no network, no stores)
-    let stats = dequeue_all(&ctx.db, &client, &store, &geofeed, &dry_config(None))
-        .await
-        .expect("dequeue");
+    let stats = dequeue_all(
+        &ctx.db,
+        &client,
+        &store,
+        &geofeed,
+        &dry_config(None),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
 
     // THEN the counts reflect the fixture
     assert_eq!(stats.processed, 2);
@@ -115,9 +127,16 @@ async fn max_items_releases_the_remainder() {
     let (client, store, geofeed) = build_clients();
 
     // WHEN drained in dry-run capped at one item
-    let stats = dequeue_all(&ctx.db, &client, &store, &geofeed, &dry_config(Some(1)))
-        .await
-        .expect("dequeue");
+    let stats = dequeue_all(
+        &ctx.db,
+        &client,
+        &store,
+        &geofeed,
+        &dry_config(Some(1)),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
 
     // THEN only one was processed and both remain pending
     assert_eq!(stats.processed, 1);
@@ -152,12 +171,20 @@ async fn real_query_stores_a_result() {
         claim_batch: 10,
         dry_run: false,
         max_items: Some(1),
+        idle_poll: None,
     };
 
     // WHEN drained for real
-    let stats = dequeue_all(&ctx.db, &client, &store, &geofeed, &config)
-        .await
-        .expect("dequeue");
+    let stats = dequeue_all(
+        &ctx.db,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
 
     // THEN a result row was stored for the address
     assert_eq!(stats.saved, 1);
@@ -167,4 +194,64 @@ async fn real_query_stores_a_result() {
         .expect("get result")
         .expect("result present");
     assert_eq!(stored.registry, "apnic");
+}
+
+#[tokio::test]
+async fn graceful_shutdown_releases_unstarted_jobs() {
+    // GIVEN a queue with three IP records across three registries
+    let ctx = db::testutil::fresh_db().await;
+    for (registry, payload) in [
+        (
+            "apnic",
+            "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|A|e-stats",
+        ),
+        (
+            "arin",
+            "arin|US|ipv4|2.0.0.0|256|20110811|assigned|B|e-stats",
+        ),
+        (
+            "ripencc",
+            "ripencc|DE|ipv4|192.0.2.0|256|20110811|assigned|C|e-stats",
+        ),
+    ] {
+        db::queue::enqueue(&ctx.db, NRO_TOPIC, payload, registry, None)
+            .await
+            .expect("enqueue");
+    }
+
+    let (client, store, geofeed) = build_clients();
+    // ...run in serve mode (idle-poll set) so it would otherwise never return.
+    let mut config = dry_config(None);
+    config.idle_poll = Some(Duration::from_millis(50));
+
+    // ...and request shutdown shortly after the run starts.
+    let shutdown = Arc::new(Shutdown::new());
+    let trigger = {
+        let s = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            s.trigger();
+        })
+    };
+
+    // WHEN drained in serve mode and shut down concurrently
+    let stats = tokio::time::timeout(
+        Duration::from_secs(10),
+        dequeue_all(&ctx.db, &client, &store, &geofeed, &config, &shutdown),
+    )
+    .await
+    .expect("dequeue should return after shutdown, not hang")
+    .expect("no error");
+
+    // THEN the run terminated promptly and the queue is fully restored to
+    // pending — every claimed-but-unstarted row was released, none left running.
+    let counts = db::queue::count_by_status(&ctx.db, NRO_TOPIC)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get("pending"), Some(&3));
+    assert_eq!(counts.get("running"), None);
+    // AND in dry-run nothing was queried or stored regardless of how many were seen.
+    assert_eq!(stats.queried, 0);
+    assert_eq!(stats.saved, 0);
+    trigger.await.expect("trigger task ran");
 }
