@@ -31,7 +31,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use db::{Db, queue, results};
+use db::{Db, geofeed, queue, results};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
@@ -69,6 +69,8 @@ pub struct DequeueStats {
     pub saved: usize,
     /// Geofeed files downloaded and stored.
     pub geofeeds: usize,
+    /// Geofeed entry rows persisted (valid lines across all stored feeds).
+    pub geofeed_rows: usize,
     /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
     pub geofeeds_invalid: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
@@ -411,6 +413,7 @@ async fn process_item(
 
     let href = geofeed_href(&response.rdap);
     let mut csv: Option<Vec<u8>> = None;
+    let mut entries: Vec<geofeed::NewGeofeedEntry> = Vec::new();
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
         let resp = geofeed_client.get(href).send().await?;
@@ -433,6 +436,20 @@ async fn process_item(
                 if report.is_geofeed() {
                     stats.geofeeds += 1;
                     csv = Some(bytes.to_vec());
+                    // Project each valid line into a queryable row; empty geo
+                    // fields are stored as NULL.
+                    entries = report
+                        .entries
+                        .into_iter()
+                        .map(|e| geofeed::NewGeofeedEntry {
+                            prefix: e.prefix,
+                            alpha2code: non_empty(e.alpha2code),
+                            region: non_empty(e.region),
+                            city: non_empty(e.city),
+                            postal_code: non_empty(e.postal_code),
+                            line_number: e.line as i64,
+                        })
+                        .collect();
                 } else {
                     tracing::warn!(
                         %href, %addr,
@@ -448,8 +465,13 @@ async fn process_item(
         }
     }
 
-    results::upsert_rdap_result(
-        db,
+    // Store the result and refresh its geofeed entries atomically. The entry
+    // replace runs even when `entries` is empty, so a feed that is absent or has
+    // become invalid clears any rows left by an earlier run. The result row is
+    // written first because `geofeed_entries` has a foreign key to it.
+    let mut tx = db.pool().begin().await?;
+    results::upsert_rdap_result_tx(
+        &mut tx,
         addr,
         registry,
         Some(job_id),
@@ -459,9 +481,17 @@ async fn process_item(
         csv.as_deref(),
     )
     .await?;
+    let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
+    tx.commit().await?;
     stats.saved += 1;
+    stats.geofeed_rows += usize::try_from(inserted).unwrap_or(usize::MAX);
     tracing::info!(%url, %addr, "rdap result stored");
     Ok(())
+}
+
+/// Map an empty geofeed field to `NULL` so absent values aren't stored as `""`.
+fn non_empty(s: String) -> Option<String> {
+    (!s.is_empty()).then_some(s)
 }
 
 /// Log each RFC 8805 field-level failure (field name + offending value) as a

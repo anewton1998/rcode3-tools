@@ -11,11 +11,14 @@
 //! - [`queue`] — a generic, topic-partitioned durable job queue (at-least-once,
 //!   `FOR UPDATE SKIP LOCKED`, leases + retry).
 //! - [`results`] — the RDAP result store (latest-per-address `inet` upsert).
+//! - [`geofeed`] — per-line geofeed entry store (each valid RFC 8805 line,
+//!   mapped back to its `rdap_results` row, queryable by `inet` containment).
 //! - [`testutil`] — testcontainers-backed `fresh_db()` (only with the
 //!   `testutil` feature).
 
 pub mod config;
 pub mod error;
+pub mod geofeed;
 pub mod pool;
 pub mod queue;
 pub mod results;

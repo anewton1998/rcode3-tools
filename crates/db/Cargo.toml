@@ -40,3 +40,5 @@ testcontainers-modules = { workspace = true, optional = true }
 [dev-dependencies]
 # Integration tests drive the async runner under tokio.
 tokio = { workspace = true }
+# Tests build `IpNet` query values for the geofeed containment store.
+ipnet = "2"

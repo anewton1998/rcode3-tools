@@ -11,8 +11,9 @@
 //!
 //! - Encoding: the whole file MUST be UTF-8 (a hard failure). A leading UTF-8
 //!   BOM is stripped so it cannot poison the first entry.
-//! - Comments / blanks: text from a `#` to end-of-line is a comment; blank
-//!   lines are ignored (RFC 8805 §2.1).
+//! - Comments / blanks: a line whose first non-whitespace character is `#` is a
+//!   comment; blank lines are ignored (RFC 8805 §2.1). A `#` appearing *inside*
+//!   a line (e.g. in a quoted city) is **not** a comment and is preserved.
 //! - Each remaining line is RFC 4180 CSV of the form
 //!   `ip_prefix,alpha2code,region,city,postal_code`.
 //!   - `ip_prefix` (field 0) is REQUIRED: a bare IPv4/IPv6 address, or a CIDR
@@ -32,7 +33,12 @@
 //!   the caller decides how loudly to complain, keeping this offline-testable.
 //! - Offending values are truncated ([`VALUE_SAMPLE_LIMIT`]) so untrusted feed
 //!   content cannot balloon a log line.
+//! - Valid lines are also parsed into [`GeofeedReport::entries`] so the caller
+//!   can persist each one as a queryable row without re-parsing the feed.
 
+use std::net::IpAddr;
+
+use ipnet::IpNet;
 use thiserror::Error;
 
 /// Max characters of an offending field value captured into a report/log line,
@@ -66,6 +72,23 @@ pub struct FieldFailure {
     pub value: String,
 }
 
+/// A valid geofeed line, parsed for persistence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidEntry {
+    /// 1-based line number within the feed.
+    pub line: usize,
+    /// The line's IP network (a bare address is a host route).
+    pub prefix: IpNet,
+    /// Country-code field (field 1), as written.
+    pub alpha2code: String,
+    /// Region field (field 2), as written.
+    pub region: String,
+    /// City field (field 3), as written.
+    pub city: String,
+    /// Postal-code field (field 4), as written.
+    pub postal_code: String,
+}
+
 /// Outcome of validating a geofeed's bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeofeedReport {
@@ -73,6 +96,8 @@ pub struct GeofeedReport {
     pub valid_entries: usize,
     /// Lines that were neither blank nor comment but failed validation.
     pub invalid_entries: usize,
+    /// The valid lines, parsed for persistence (in file order).
+    pub entries: Vec<ValidEntry>,
     /// Field-level failures encountered, in file order, capped at
     /// [`MAX_TRACKED_FAILURES`].
     pub failures: Vec<FieldFailure>,
@@ -116,9 +141,10 @@ pub fn validate_geofeed(bytes: &[u8]) -> Result<GeofeedReport, GeofeedError> {
 
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
-        // Drop a `#` comment, then skip blank / whitespace-only lines.
-        let content = raw.split_once('#').map_or(raw, |(head, _)| head).trim();
-        if content.is_empty() {
+        // A line is a comment only when its first non-whitespace char is `#`
+        // (RFC 8805 §2.1); a `#` inside a field is data, not a comment.
+        let content = raw.trim();
+        if content.is_empty() || content.starts_with('#') {
             continue;
         }
         match parse_csv_line(content) {
@@ -147,7 +173,8 @@ fn validate_entry(line: usize, fields: &[String], report: &mut GeofeedReport) {
     // Field 0: ip_prefix — REQUIRED. A `/` means CIDR (parse as a network),
     // otherwise a bare address (parse as a host address), per RFC 8805 §2.1.1.1.
     let prefix = field(0);
-    if !is_valid_prefix(prefix) {
+    let prefix_net = parse_prefix(prefix);
+    if prefix_net.is_none() {
         valid = false;
         report.record_failure(FieldFailure {
             line,
@@ -180,18 +207,29 @@ fn validate_entry(line: usize, fields: &[String], report: &mut GeofeedReport) {
 
     if valid {
         report.valid_entries += 1;
+        // `valid` implies the prefix parsed, so the expect is an invariant, not
+        // a runtime check.
+        report.entries.push(ValidEntry {
+            line,
+            prefix: prefix_net.expect("validated prefix parses"),
+            alpha2code: alpha2.to_string(),
+            region: region.to_string(),
+            city: field(3).to_string(),
+            postal_code: field(4).to_string(),
+        });
     } else {
         report.invalid_entries += 1;
     }
 }
 
-/// A valid RFC 8805 IP-prefix field: a CIDR network (contains `/`) or a bare
-/// IPv4/IPv6 address.
-fn is_valid_prefix(s: &str) -> bool {
+/// Parse an RFC 8805 IP-prefix field into a network: a CIDR network when it
+/// contains `/`, otherwise a bare address widened to a host route. `None` if
+/// the field is not a valid address/CIDR.
+fn parse_prefix(s: &str) -> Option<IpNet> {
     if s.contains('/') {
-        s.parse::<ipnet::IpNet>().is_ok()
+        s.parse::<IpNet>().ok()
     } else {
-        s.parse::<std::net::IpAddr>().is_ok()
+        s.parse::<IpAddr>().ok().map(IpNet::from)
     }
 }
 
@@ -254,6 +292,33 @@ mod tests {
         let report =
             validate("# a comment\n\n   \n198.51.100.0/24,DE,DE-BE,Berlin,\n   # trailing\n");
         // THEN only the one real entry counts
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.invalid_entries, 0);
+    }
+
+    #[test]
+    fn hash_inside_a_quoted_field_is_not_a_comment() {
+        // GIVEN a quoted city containing a `#`
+        let report = validate("192.0.2.1,US,US-CA,\"City #1\",\n");
+        // THEN the line is valid (the `#` is data, not a comment)
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].city, "City #1");
+    }
+
+    #[test]
+    fn inline_hash_after_content_is_not_stripped() {
+        // GIVEN a valid prefix with a `#` later on the line
+        let report = validate("192.0.2.0/24,US,,note #5\n");
+        // THEN the line is still valid and the `#` survives in the city field
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].city, "note #5");
+    }
+
+    #[test]
+    fn indented_hash_line_is_a_comment() {
+        // GIVEN a comment line with leading whitespace
+        let report = validate("   # indented comment\n192.0.2.0/24,US,,,\n");
+        // THEN the indented `#` line is skipped, the entry is kept
         assert_eq!(report.valid_entries, 1);
         assert_eq!(report.invalid_entries, 0);
     }
@@ -450,5 +515,41 @@ mod tests {
         assert_eq!(ok.valid_entries, 1);
         assert_eq!(bad.invalid_entries, 1);
         assert_eq!(bad.failures[0].field, "region");
+    }
+
+    #[test]
+    fn entries_capture_parsed_prefix_and_fields() {
+        // GIVEN a fully-populated valid line
+        let report = validate("192.0.2.0/24,US,US-CA,Somewhere,12345\n");
+        // THEN the entry carries the parsed network and every field
+        assert_eq!(report.entries.len(), 1);
+        let e = &report.entries[0];
+        assert_eq!(e.line, 1);
+        assert_eq!(e.prefix, "192.0.2.0/24".parse::<IpNet>().unwrap());
+        assert_eq!(e.alpha2code, "US");
+        assert_eq!(e.region, "US-CA");
+        assert_eq!(e.city, "Somewhere");
+        assert_eq!(e.postal_code, "12345");
+    }
+
+    #[test]
+    fn bare_address_entry_is_a_host_route() {
+        // GIVEN a bare (non-CIDR) address line
+        let report = validate("192.0.2.5,US,,,\n");
+        // THEN the stored prefix is a /32 host route
+        assert_eq!(
+            report.entries[0].prefix,
+            "192.0.2.5/32".parse::<IpNet>().unwrap()
+        );
+    }
+
+    #[test]
+    fn entries_include_only_valid_lines() {
+        // GIVEN a feed with a bad line between two good ones
+        let report = validate("192.0.2.0/24,US,,,\nbad,XX,,,\n2001:db8::/32,DE,,,\n");
+        // THEN only the two valid lines are projected, with their line numbers
+        assert_eq!(report.entries.len(), 2);
+        assert_eq!(report.entries[0].line, 1);
+        assert_eq!(report.entries[1].line, 3);
     }
 }

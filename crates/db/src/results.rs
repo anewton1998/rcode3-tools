@@ -13,7 +13,7 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
-use sqlx::FromRow;
+use sqlx::{Executor, FromRow, Postgres, Transaction};
 
 use crate::error::Result;
 use crate::pool::Db;
@@ -68,15 +68,11 @@ impl RdapRow {
     }
 }
 
-/// Insert or update the result for `address` (latest wins).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
-/// (e.g. `response_json` not being valid JSON for the `jsonb` column).
+/// Insert or update the result for `address` on a given executor (pool or
+/// transaction). Shared by [`upsert_rdap_result`] and [`upsert_rdap_result_tx`].
 #[allow(clippy::too_many_arguments)]
-pub async fn upsert_rdap_result(
-    db: &Db,
+async fn upsert_exec<'e, Ex>(
+    exec: Ex,
     address: IpAddr,
     registry: &str,
     job_id: Option<i64>,
@@ -84,7 +80,10 @@ pub async fn upsert_rdap_result(
     response_json: &str,
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
-) -> Result<()> {
+) -> Result<()>
+where
+    Ex: Executor<'e, Database = Postgres>,
+{
     let addr = IpNet::from(address);
     sqlx::query(
         "INSERT INTO rdap_results
@@ -106,9 +105,85 @@ pub async fn upsert_rdap_result(
     .bind(response_json)
     .bind(geofeed_href)
     .bind(geofeed_csv)
-    .execute(db.pool())
+    .execute(exec)
     .await?;
     Ok(())
+}
+
+/// Insert or update the result for `address` (latest wins).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
+/// (e.g. `response_json` not being valid JSON for the `jsonb` column).
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_rdap_result(
+    db: &Db,
+    address: IpAddr,
+    registry: &str,
+    job_id: Option<i64>,
+    request_url: Option<&str>,
+    response_json: &str,
+    geofeed_href: Option<&str>,
+    geofeed_csv: Option<&[u8]>,
+) -> Result<()> {
+    upsert_exec(
+        db.pool(),
+        address,
+        registry,
+        job_id,
+        request_url,
+        response_json,
+        geofeed_href,
+        geofeed_csv,
+    )
+    .await
+}
+
+/// [`upsert_rdap_result`] variant that runs inside a caller-supplied
+/// transaction, so the result upsert can be made atomic with related writes
+/// (e.g. [`crate::geofeed::replace_entries`]).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_rdap_result_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    address: IpAddr,
+    registry: &str,
+    job_id: Option<i64>,
+    request_url: Option<&str>,
+    response_json: &str,
+    geofeed_href: Option<&str>,
+    geofeed_csv: Option<&[u8]>,
+) -> Result<()> {
+    upsert_exec(
+        &mut **tx,
+        address,
+        registry,
+        job_id,
+        request_url,
+        response_json,
+        geofeed_href,
+        geofeed_csv,
+    )
+    .await
+}
+
+/// Delete the stored result for `address` (and, via `ON DELETE CASCADE`, its
+/// geofeed entries). Returns the number of rows deleted (0 or 1).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn delete_rdap_result(db: &Db, address: IpAddr) -> Result<u64> {
+    let addr = IpNet::from(address);
+    let res = sqlx::query("DELETE FROM rdap_results WHERE address = $1")
+        .bind(addr)
+        .execute(db.pool())
+        .await?;
+    Ok(res.rows_affected())
 }
 
 /// Fetch the stored result for `address`, if present.
