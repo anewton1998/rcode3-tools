@@ -16,9 +16,10 @@
 //!   `discarded_asn`). Only `ipv4`/`ipv6` records are queried.
 //! - **Round-robin + rate limiting.** The claim returns one record per registry
 //!   each round (rotating so no tail registry starves), so registries interleave;
-//!   the in-memory [`HostRateLimiter`] additionally spaces queries by
-//!   `min_interval`, keyed on the registry name — which maps 1:1 to the RDAP
-//!   host in practice (the geofeed host is tracked under its own key).
+//!   the in-memory [`HostRateLimiter`] additionally applies a per-host token
+//!   bucket (`requests_per_min` sustained rate, `burst` capacity), keyed on the
+//!   registry name — which maps 1:1 to the RDAP host in practice (the geofeed
+//!   host is tracked under its own key).
 //! - **Dry-run restores the queue.** It claims (to exercise scheduling), counts,
 //!   and then releases every claimed row back to `pending` with its `attempts`
 //!   restored — no network, no stores.
@@ -26,11 +27,12 @@
 //!   `failed` and the row is retried with backoff until `max_attempts`; the run
 //!   continues so a long drain is not aborted by one bad record.
 
-use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::time::{Duration, Instant};
+use std::num::NonZeroU32;
+use std::time::Duration;
 
 use db::{Db, queue, results};
+use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
 use icann_rdap_common::prelude::RdapResponse;
@@ -49,6 +51,10 @@ pub enum DequeueError {
     /// A queue read/claim/mark operation failed.
     #[error("database error: {0}")]
     Db(#[from] db::DbError),
+    /// The rate/burst passed to the limiter (sourced from [`DequeueConfig`])
+    /// is zero.
+    #[error("invalid rate limit configuration: {0}")]
+    RateLimit(#[from] RateLimitError),
 }
 
 /// Running counts for a single dequeue pass.
@@ -144,61 +150,79 @@ pub fn geofeed_href(rdap: &RdapResponse) -> Option<String> {
 }
 
 /// The host portion of a URL (scheme and path stripped).
-fn host_of(url: &str) -> String {
+fn host_of(url: &str) -> &str {
     let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
     without_scheme
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
-        .to_string()
 }
 
-/// Per-host minimum-interval rate limiter.
+/// Errors from building a [`HostRateLimiter`] with an impossible rate/burst
+/// combination.
+#[derive(Debug, Error)]
+pub enum RateLimitError {
+    /// `requests_per_min` was zero.
+    #[error("requests_per_min must be at least 1")]
+    ZeroRate,
+    /// `burst` was zero.
+    #[error("burst must be at least 1")]
+    ZeroBurst,
+}
+
+/// Build the governor quota: `requests_per_min` cells/minute with a bucket
+/// capacity of `burst` cells.
+fn quota_for(requests_per_min: u32, burst: u32) -> Result<Quota, RateLimitError> {
+    let rate = NonZeroU32::new(requests_per_min).ok_or(RateLimitError::ZeroRate)?;
+    let burst = NonZeroU32::new(burst).ok_or(RateLimitError::ZeroBurst)?;
+    Ok(Quota::per_minute(rate).allow_burst(burst))
+}
+
+/// Per-host token-bucket rate limiter backed by `governor` (GCRA).
 ///
-/// Tracks the last time each host was queried; [`wait_for`](Self::wait_for)
-/// sleeps until the host is eligible again, then records the query time.
+/// Each host gets a bucket holding `burst` cells, refilled at
+/// `requests_per_min` cells/minute. [`wait_for`](Self::wait_for) blocks until
+/// a cell is available, so a host may burst up to `burst` queries instantly
+/// and then settles to the sustained rate.
+///
+/// The limiter is `Send + Sync` and cheap to share by reference; a single
+/// instance tracks every host seen (keyed by the host string).
 #[derive(Debug)]
 pub struct HostRateLimiter {
-    min_interval: Duration,
-    last_queried: HashMap<String, Instant>,
+    limiter: DefaultKeyedRateLimiter<String>,
 }
 
 impl HostRateLimiter {
-    /// Create a limiter with the given minimum interval between queries to the
-    /// same host.
-    pub fn new(min_interval: Duration) -> Self {
-        Self {
-            min_interval,
-            last_queried: HashMap::new(),
-        }
-    }
-
-    /// The instant at which `host` next becomes eligible to be queried.
+    /// Create a limiter with the given sustained rate and burst capacity.
     ///
-    /// A never-queried host is eligible immediately (returns `now`).
-    pub fn next_allowed(&self, host: &str) -> Instant {
-        match self.last_queried.get(host) {
-            Some(last) => *last + self.min_interval,
-            None => Instant::now(),
-        }
+    /// # Errors
+    ///
+    /// Returns [`RateLimitError`] if the rate or burst is zero.
+    pub fn new(requests_per_min: u32, burst: u32) -> Result<Self, RateLimitError> {
+        Ok(Self {
+            limiter: RateLimiter::keyed(quota_for(requests_per_min, burst)?),
+        })
     }
 
-    /// Sleep until `host` is eligible, then mark it as queried now.
-    pub async fn wait_for(&mut self, host: &str) {
-        let next = self.next_allowed(host);
-        let now = Instant::now();
-        if now < next {
-            tokio::time::sleep(next - now).await;
-        }
-        self.last_queried.insert(host.to_string(), Instant::now());
+    /// Sleep until `host` has a token, then consume it.
+    pub async fn wait_for(&self, host: &str) {
+        self.limiter.until_key_ready(&host.to_string()).await;
     }
 }
 
 /// Tunables for a dequeue run.
 pub struct DequeueConfig {
-    /// Minimum interval between queries to the same host.
-    pub min_interval: Duration,
+    /// Sustained queries per host per minute (token-bucket refill rate).
+    pub requests_per_min: u32,
+    /// Token-bucket burst capacity per host.
+    pub burst: u32,
     /// How long a claimed job's lease is held before it becomes reclaimable.
+    ///
+    /// The lease is renewed after the registry rate-limit wait, but a claimed
+    /// row also covers the RDAP query, the geofeed host's rate-limit wait
+    /// (up to `60s / requests_per_min` when that bucket is drained) and the
+    /// geofeed download. Choose a lease comfortably larger than that total,
+    /// otherwise a slow item can be re-claimed mid-processing.
     pub lease: Duration,
     /// Attempts allowed before a failing job goes terminal `failed`.
     pub max_attempts: i32,
@@ -219,9 +243,10 @@ pub struct DequeueConfig {
 ///
 /// # Errors
 ///
-/// Returns [`DequeueError::Db`] if a queue read/claim/mark fails. Per-item RDAP
-/// or store failures do **not** abort the run; they are logged, counted in
-/// [`DequeueStats::failed`] and retried with backoff.
+/// Returns [`DequeueError::Db`] if a queue read/claim/mark fails, or
+/// [`DequeueError::RateLimit`] if the limiter tunables are zero. Per-item
+/// RDAP or store failures do **not** abort the run; they are logged, counted
+/// in [`DequeueStats::failed`] and retried with backoff.
 pub async fn dequeue_all(
     db: &Db,
     client: &RdapClient,
@@ -230,7 +255,7 @@ pub async fn dequeue_all(
     config: &DequeueConfig,
 ) -> Result<DequeueStats, DequeueError> {
     let mut stats = DequeueStats::default();
-    let mut limiter = HostRateLimiter::new(config.min_interval);
+    let limiter = HostRateLimiter::new(config.requests_per_min, config.burst)?;
     // Rotating cursor: the last partition served, so the claim's cut-off advances
     // each round and no tail partition starves when `claim_batch` is small.
     let mut start_after: Option<String> = None;
@@ -288,7 +313,7 @@ pub async fn dequeue_all(
                         client,
                         store,
                         geofeed_client,
-                        &mut limiter,
+                        &limiter,
                         &mut stats,
                     )
                     .await
@@ -361,7 +386,7 @@ async fn process_item(
     client: &RdapClient,
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
-    limiter: &mut HostRateLimiter,
+    limiter: &HostRateLimiter,
     stats: &mut DequeueStats,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let query = match addr {
@@ -384,7 +409,7 @@ async fn process_item(
     let href = geofeed_href(&response.rdap);
     let mut csv: Option<Vec<u8>> = None;
     if let Some(href) = href.as_deref() {
-        limiter.wait_for(&host_of(href)).await;
+        limiter.wait_for(host_of(href)).await;
         let bytes = geofeed_client.get(href).send().await?.bytes().await?;
         stats.geofeeds += 1;
         csv = Some(bytes.to_vec());
@@ -409,6 +434,11 @@ async fn process_item(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use governor::clock::FakeRelativeClock;
+    use governor::middleware::NoOpMiddleware;
+    use governor::nanos::Nanos;
+    use governor::state::keyed::DashMapStateStore;
+    use std::time::Instant;
 
     #[test]
     fn classify_resolves_ip_records() {
@@ -523,26 +553,124 @@ mod tests {
         assert_eq!(geofeed_href(&rdap), None);
     }
 
+    /// Build a fake-clock keyed limiter with the same shape as `HostRateLimiter`
+    /// so burst/refill semantics can be tested deterministically.
+    fn mock_limiter(
+        requests_per_min: u32,
+        burst: u32,
+    ) -> (
+        FakeRelativeClock,
+        RateLimiter<String, DashMapStateStore<String>, FakeRelativeClock, NoOpMiddleware<Nanos>>,
+    ) {
+        let clock = FakeRelativeClock::default();
+        let limiter = RateLimiter::dashmap_with_clock(
+            quota_for(requests_per_min, burst).expect("valid quota"),
+            clock.clone(),
+        );
+        (clock, limiter)
+    }
+
+    #[test]
+    fn quota_rejects_zero_rate_or_burst() {
+        // GIVEN a zero rate and a zero burst
+        // WHEN building the quota
+        // THEN each is rejected with the matching error
+        assert!(matches!(quota_for(0, 1), Err(RateLimitError::ZeroRate)));
+        assert!(matches!(quota_for(1, 0), Err(RateLimitError::ZeroBurst)));
+        // AND a valid pair is accepted
+        assert!(quota_for(6, 1).is_ok());
+    }
+
+    #[test]
+    fn burst_allows_immediate_queries_then_blocks_until_refill() {
+        // GIVEN a 60/min (1 per second) limiter with burst 3 on a mock clock
+        let (clock, limiter) = mock_limiter(60, 3);
+        // WHEN the host is queried three times back to back
+        // THEN all pass on the initial burst
+        for _ in 0..3 {
+            assert!(limiter.check_key(&"h".to_string()).is_ok());
+        }
+        // AND an immediate fourth query is blocked
+        assert!(limiter.check_key(&"h".to_string()).is_err());
+        // AND after one refill period a query passes again
+        clock.advance(Duration::from_secs(1));
+        assert!(limiter.check_key(&"h".to_string()).is_ok());
+    }
+
+    #[test]
+    fn sustained_rate_holds_over_many_queries() {
+        // GIVEN a 60/min burst-1 limiter on a mock clock
+        let (clock, limiter) = mock_limiter(60, 1);
+        // WHEN ten queries are made, advancing the clock one second at a time
+        // only while blocked
+        let mut advances = 0;
+        for _ in 0..10 {
+            while limiter.check_key(&"h".to_string()).is_err() {
+                clock.advance(Duration::from_secs(1));
+                advances += 1;
+            }
+        }
+        // THEN exactly 9 one-second refill periods were needed (the first
+        // query rides on the initial cell)
+        assert_eq!(advances, 9);
+    }
+
+    #[test]
+    fn buckets_are_isolated_per_host() {
+        // GIVEN a 60/min burst-1 limiter whose only cell for host "a" is spent
+        let (_clock, limiter) = mock_limiter(60, 1);
+        assert!(limiter.check_key(&"a".to_string()).is_ok());
+        assert!(limiter.check_key(&"a".to_string()).is_err());
+        // WHEN host "b" is queried
+        // THEN it is unaffected by "a"'s exhausted bucket
+        assert!(limiter.check_key(&"b".to_string()).is_ok());
+    }
+
     #[tokio::test]
-    async fn rate_limiter_spaces_consecutive_queries_by_the_interval() {
-        // GIVEN a limiter with a 50 ms interval
-        let mut limiter = HostRateLimiter::new(Duration::from_millis(50));
+    async fn wait_for_blocks_until_the_bucket_refills() {
+        // GIVEN a real-clock 600/min (1 per 100 ms) burst-1 limiter
+        let limiter = HostRateLimiter::new(600, 1).expect("valid quota");
         // WHEN the same host is queried twice back to back
         limiter.wait_for("h").await;
         let start = Instant::now();
         limiter.wait_for("h").await;
-        // THEN the second wait was at least ~one interval
+        // THEN the second wait was at least ~one refill period
         assert!(
-            start.elapsed() >= Duration::from_millis(45),
-            "expected >= ~50ms spacing, got {:?}",
+            start.elapsed() >= Duration::from_millis(95),
+            "expected >= ~100ms spacing, got {:?}",
             start.elapsed()
         );
     }
 
     #[tokio::test]
-    async fn rate_limiter_lets_unknown_hosts_through_immediately() {
+    async fn wait_for_serves_a_burst_then_blocks_through_the_wrapper() {
+        // GIVEN a real-clock 60/min (1 per second) limiter with burst 3
+        let limiter = HostRateLimiter::new(60, 3).expect("valid quota");
+        // WHEN three queries are made back to back
+        let start = Instant::now();
+        for _ in 0..3 {
+            limiter.wait_for("h").await;
+        }
+        // THEN the burst is served near-instantly (well under one refill)
+        assert!(
+            start.elapsed() < Duration::from_millis(500),
+            "burst of 3 should be instant, got {:?}",
+            start.elapsed()
+        );
+        // AND a fourth query blocks for ~one refill period
+        let start = Instant::now();
+        limiter.wait_for("h").await;
+        assert!(
+            start.elapsed() >= Duration::from_millis(900),
+            "4th call should block ~1s, got {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_lets_unknown_hosts_through_immediately() {
         // GIVEN a fresh limiter
-        let mut limiter = HostRateLimiter::new(Duration::from_secs(60));
+        let limiter = HostRateLimiter::new(1, 1).expect("valid quota");
         // WHEN an unknown host is waited on
         let start = Instant::now();
         limiter.wait_for("fresh").await;

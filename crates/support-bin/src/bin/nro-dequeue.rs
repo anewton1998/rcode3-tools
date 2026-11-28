@@ -5,8 +5,8 @@
 //! the JSON response into the `rdap_results` table, and downloads any RFC 9877
 //! geofeed file the response advertises. AS-number (`asn`/`autnum`) records are
 //! discarded. Work is claimed one-registry-per-round with a lease (so the run is
-//! crash-safe and concurrent-safe), and queries are rate limited to one per host
-//! per `--min-interval-secs`.
+//! crash-safe and concurrent-safe), and queries are rate limited by a per-host
+//! token bucket (`--requests-per-min` sustained rate, `--burst` capacity).
 //!
 //! The classification, rate limiting and the async claim loop all live in
 //! `support_bin::nro_dequeue`; this binary is a thin CLI that wires up the
@@ -23,8 +23,10 @@ use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
 use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
 
-/// Default minimum interval (seconds) between queries to the same server.
-const DEFAULT_MIN_INTERVAL_SECS: u64 = 60;
+/// Default sustained rate (requests per minute) to the same server.
+const DEFAULT_REQUESTS_PER_MIN: u32 = 6;
+/// Default token-bucket burst capacity per server.
+const DEFAULT_BURST: u32 = 1;
 /// Default per-request timeout (seconds).
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// Default lease (seconds) a claimed job is held before it becomes reclaimable.
@@ -40,13 +42,21 @@ const DEFAULT_CLAIM_BATCH: i64 = 50;
 #[derive(Parser)]
 #[command(name = "nro-dequeue", version, about)]
 struct Cli {
-    /// Minimum interval (seconds) between queries to the same server.
+    /// Sustained rate (requests per minute) to the same server.
     #[arg(
         long,
-        default_value_t = DEFAULT_MIN_INTERVAL_SECS,
-        value_parser = clap::value_parser!(u64).range(1..=3600)
+        default_value_t = DEFAULT_REQUESTS_PER_MIN,
+        value_parser = clap::value_parser!(u32).range(1..=600)
     )]
-    min_interval_secs: u64,
+    requests_per_min: u32,
+
+    /// Token-bucket burst capacity per server (max instantaneous queries).
+    #[arg(
+        long,
+        default_value_t = DEFAULT_BURST,
+        value_parser = clap::value_parser!(u32).range(1..=100)
+    )]
+    burst: u32,
 
     /// Per-request timeout in seconds.
     #[arg(
@@ -143,7 +153,8 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let dequeue_config = DequeueConfig {
-        min_interval: Duration::from_secs(cli.min_interval_secs),
+        requests_per_min: cli.requests_per_min,
+        burst: cli.burst,
         lease: Duration::from_secs(cli.lease_secs),
         max_attempts: cli.max_attempts,
         retry_backoff: Duration::from_secs(cli.retry_backoff_secs),

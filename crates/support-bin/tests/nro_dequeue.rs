@@ -24,7 +24,10 @@ fn build_clients() -> (
 
 fn dry_config(max_items: Option<usize>) -> DequeueConfig {
     DequeueConfig {
-        min_interval: Duration::from_millis(1),
+        // Dry-run never reaches the limiter, so any valid (non-zero)
+        // rate/burst pair works here.
+        requests_per_min: 6_000,
+        burst: 1,
         lease: Duration::from_secs(30),
         max_attempts: 3,
         retry_backoff: Duration::from_secs(1),
@@ -141,7 +144,8 @@ async fn real_query_stores_a_result() {
 
     let (client, store, geofeed) = build_clients();
     let config = DequeueConfig {
-        min_interval: Duration::from_millis(1),
+        requests_per_min: 6_000,
+        burst: 1,
         lease: Duration::from_secs(60),
         max_attempts: 2,
         retry_backoff: Duration::from_secs(1),
