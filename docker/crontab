@@ -1,0 +1,21 @@
+# Default crontab for the supercronic cron container (same image as the
+# gateway, launched with a different command). Times are UTC (the container's
+# default TZ); set TZ=<zone> on the container to shift the schedule.
+#
+# Jobs inherit the container environment (DATABASE_URL, RUST_LOG, ...).
+# Output of each run is forwarded to the container's stdout/stderr.
+#
+# Run the container with:
+#   /usr/local/bin/supercronic /app/crontab
+#
+# Bind-mount a replacement without rebuilding:
+#   -v ./my-crontab:/app/crontab:ro
+
+# Daily at 01:00 UTC: enqueue NRO delegation stats jobs.
+0 1 * * * /app/bin/nro-enqueue
+
+# Daily at 02:00 UTC: refresh the PSL/RDAP TLD extracts.
+0 2 * * * /app/bin/psl-extract
+
+# Daily at 03:00 UTC: collect NRO extended stats.
+0 3 * * * /app/bin/nro-extended-stats

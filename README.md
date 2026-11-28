@@ -175,6 +175,52 @@ wasm build as part of `cargo build`. To force it standalone, use
 | `BOOTSTRAP_URL` | `https://bootstrap.rcode3.com/rdap` | RDAP bootstrap redirector for client-side lookups (injected into the page when set; otherwise the wasm default applies) |
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
 
+## Docker
+
+Released as a multi-arch (`linux/amd64`, `linux/arm64`) image at
+`ghcr.io/<owner>/rcode3-tools`. The same image serves three container roles:
+
+**Gateway** (default command):
+
+```sh
+docker run -d --env-file .env -p 8080:8080 ghcr.io/<owner>/rcode3-tools:latest
+```
+
+**Cron** — the image ships [supercronic](https://github.com/aptible/supercronic)
+and the `support-bin` job binaries (`/app/bin/{nro-enqueue,nro-dequeue,psl-extract,nro-extended-stats}`).
+Launch a second container from the same tag with supercronic as the command:
+
+```sh
+docker run -d --env-file .env \
+  ghcr.io/<owner>/rcode3-tools:latest \
+  /usr/local/bin/supercronic /app/crontab
+```
+
+The default crontab (`docker/crontab`, baked in at `/app/crontab`) runs the
+three jobs daily at 01:00/02:00/03:00 UTC. Jobs inherit the container
+environment (`DATABASE_URL`, `RUST_LOG`, ...) and their output goes to the
+container's stdout. Override the schedule without rebuilding by bind-mounting
+your own file:
+
+```sh
+  -v ./my-crontab:/app/crontab:ro
+```
+
+supercronic forwards SIGTERM to the running job and exits, so `docker stop`
+shuts the cron container down cleanly.
+
+**Dequeue worker** — `nro-dequeue` drains the Postgres job queue and exits when
+empty; the restart policy brings it back for the next batch:
+
+```sh
+docker run -d --restart=unless-stopped --env-file .env \
+  ghcr.io/<owner>/rcode3-tools:latest \
+  /app/bin/nro-dequeue
+```
+
+Jobs are claimed with a lease, so running several dequeue containers concurrently
+is safe; each paces itself at one RDAP query per registry host per minute.
+
 ## Vendored assets
 
 Committed to git so the build never needs a package manager:

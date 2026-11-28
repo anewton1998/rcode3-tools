@@ -9,6 +9,9 @@
 FROM rust:1-slim-bookworm AS build
 
 ARG WASM_PACK_VERSION=0.15.0
+# Pinned supercronic release (static Go binary, arch-specific assets).
+# SHA1 checksums are published in each release's notes by upstream.
+ARG SUPERCRONIC_VERSION=0.2.51
 # TARGETARCH is provided automatically by docker buildx (amd64 | arm64).
 ARG TARGETARCH
 
@@ -17,8 +20,11 @@ ARG TARGETARCH
 # `ring`, which compiles C for wasm32-unknown-unknown; cc-rs defaults to `clang`
 # for that target (gcc cannot target wasm32). ring uses `-nostdlibinc`, so no
 # wasm32 sysroot is required beyond clang's built-in WebAssembly backend.
+# perl + make are needed because support-bin's icann-rdap-client pulls
+# openssl-sys (native-tls-vendored), which builds OpenSSL from source and
+# requires full perl (FindBin) + make.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends curl ca-certificates clang \
+    && apt-get install -y --no-install-recommends curl ca-certificates clang perl make \
     && rm -rf /var/lib/apt/lists/*
 
 # Target required by the wasm crate + the wasm-pack binary itself.
@@ -41,17 +47,36 @@ WORKDIR /app
 # static/wasm is gitignored, so build.rs regenerates it deterministically here.
 COPY . .
 
-RUN cargo build --release -p rcode3-gateway
+# support-bin provides the queue binaries: the cron jobs (nro-enqueue,
+# psl-extract, nro-extended-stats) and the dequeue worker (nro-dequeue).
+RUN cargo build --release -p rcode3-gateway -p support-bin
+
+# Fetch the pinned supercronic release for this architecture. Upstream publishes
+# SHA1 checksums in the release notes; verify before installing. The binary is a
+# static Go executable, so it runs unmodified in the slim runtime stage.
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+        amd64) SUPERCRONIC_SHA1=1692066e350a88ff4d7d6474fe3c7a6c41ec5e89 ;; \
+        arm64) SUPERCRONIC_SHA1=9d4c2000493215a1898502b2fc2dada3e8ea8c7a ;; \
+        *) echo "unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    SUPERCRONIC="supercronic-linux-${TARGETARCH}"; \
+    curl -fsSLo "/tmp/${SUPERCRONIC}" \
+        "https://github.com/aptible/supercronic/releases/download/v${SUPERCRONIC_VERSION}/${SUPERCRONIC}"; \
+    echo "${SUPERCRONIC_SHA1}  /tmp/${SUPERCRONIC}" | sha1sum -c -; \
+    mkdir -p /payload/usr/local/bin; \
+    install -m 0755 "/tmp/${SUPERCRONIC}" /payload/usr/local/bin/supercronic
 
 # Assemble a self-contained, symlink-free payload at the exact absolute
 # CARGO_MANIFEST_DIR paths the binary was compiled against (/app/apps/...),
 # so ServeDir resolves at runtime without assets/ or symlinks.
 RUN set -eux; \
-    mkdir -p /payload/app/apps/rcode3-tools /payload/app/apps/rdap-explorer /payload/app/apps/dns-explorer; \
+    mkdir -p /payload/app/apps/rcode3-tools /payload/app/apps/rdap-explorer /payload/app/apps/dns-explorer /payload/app/bin; \
     cp -rL apps/rcode3-tools/static /payload/app/apps/rcode3-tools/static; \
     cp -rL apps/rdap-explorer/static /payload/app/apps/rdap-explorer/static; \
     cp -rL apps/dns-explorer/static /payload/app/apps/dns-explorer/static; \
-    cp target/release/rcode3-gateway /payload/app/rcode3-gateway
+    cp target/release/rcode3-gateway /payload/app/rcode3-gateway; \
+    cp target/release/nro-enqueue target/release/nro-dequeue target/release/psl-extract target/release/nro-extended-stats /payload/app/bin/
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime
@@ -72,6 +97,11 @@ RUN useradd --system --uid 10001 --user-group \
         --home-dir /app --shell /usr/sbin/nologin app
 
 COPY --from=build --chown=10001:10001 /payload/app /app
+COPY --from=build /payload/usr/local/bin/supercronic /usr/local/bin/supercronic
+
+# Default crontab for the cron container (same image, overridden CMD).
+# Operators can bind-mount their own file over /app/crontab without rebuilding.
+COPY --chown=10001:10001 docker/crontab /app/crontab
 
 WORKDIR /app
 USER 10001:10001

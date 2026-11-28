@@ -14,6 +14,7 @@ concurrency:
 
 env:
   WASM_PACK_VERSION: 0.15.0
+  SUPERCRONIC_VERSION: 0.2.51
 
 jobs:
   test:
@@ -85,6 +86,9 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
+          build-args: |
+            WASM_PACK_VERSION=${{ env.WASM_PACK_VERSION }}
+            SUPERCRONIC_VERSION=${{ env.SUPERCRONIC_VERSION }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
@@ -117,6 +121,9 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/arm64
+          build-args: |
+            WASM_PACK_VERSION=${{ env.WASM_PACK_VERSION }}
+            SUPERCRONIC_VERSION=${{ env.SUPERCRONIC_VERSION }}
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
