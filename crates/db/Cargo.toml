@@ -6,8 +6,7 @@ edition.workspace = true
 # Generic Postgres access layer for the rcode3-tools workspace. Wraps a sqlx
 # `PgPool` behind a small `Db` handle (cloneable for axum `State` sharing), owns
 # the migrations, and exposes runtime-query repositories: a generic job queue
-# (`queue`) and the RDAP result store (`results`). The `widgets` module is an
-# example schema that consumers copy for their own tables.
+# (`queue`) and the RDAP result store (`results`).
 
 [features]
 # Exposes `testutil::fresh_db()` — a testcontainers-backed Postgres helper — to
