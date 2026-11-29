@@ -45,6 +45,23 @@ pub enum Registry {
     Afrinic,
 }
 
+/// The RFC 9632 §5 RPKI authenticator extracted from a geofeed file, stored on
+/// the `rdap_results` row that advertised the feed.
+///
+/// `start`/`end` are the address range declared in the `# RPKI Signature:`
+/// markers; `base64` is the CMS blob exactly as written in the feed (the `# `
+/// prefixes stripped and the wrapped lines concatenated) — stored undecoded so a
+/// downstream verifier can re-decode the original bytes.
+#[derive(Debug, Clone)]
+pub struct NewGeofeedSignature {
+    /// Declared start of the signed address range.
+    pub start: IpAddr,
+    /// Declared end of the signed address range.
+    pub end: IpAddr,
+    /// The Base64 CMS signature blob, as written in the feed.
+    pub base64: String,
+}
+
 /// A stored RDAP result (latest per address).
 #[derive(Debug, Clone)]
 pub struct RdapResult {
@@ -62,6 +79,12 @@ pub struct RdapResult {
     pub geofeed_href: Option<String>,
     /// The downloaded geofeed bytes, if any.
     pub geofeed_csv: Option<Vec<u8>>,
+    /// Start of the feed's RPKI signature range, if the feed was signed.
+    pub geofeed_sig_start: Option<IpAddr>,
+    /// End of the feed's RPKI signature range, if the feed was signed.
+    pub geofeed_sig_end: Option<IpAddr>,
+    /// The feed's Base64 RPKI signature blob, if present.
+    pub geofeed_sig_base64: Option<String>,
     /// When this row was last written.
     pub queried_at: DateTime<Utc>,
 }
@@ -77,6 +100,9 @@ struct RdapRow {
     response: String,
     geofeed_href: Option<String>,
     geofeed_csv: Option<Vec<u8>>,
+    geofeed_sig_start: Option<IpNet>,
+    geofeed_sig_end: Option<IpNet>,
+    geofeed_sig_base64: Option<String>,
     queried_at: DateTime<Utc>,
 }
 
@@ -90,6 +116,9 @@ impl RdapRow {
             response: self.response,
             geofeed_href: self.geofeed_href,
             geofeed_csv: self.geofeed_csv,
+            geofeed_sig_start: self.geofeed_sig_start.map(|n| n.network()),
+            geofeed_sig_end: self.geofeed_sig_end.map(|n| n.network()),
+            geofeed_sig_base64: self.geofeed_sig_base64,
             queried_at: self.queried_at,
         }
     }
@@ -107,15 +136,22 @@ async fn upsert_exec<'e, Ex>(
     response_json: &str,
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
+    signature: Option<&NewGeofeedSignature>,
 ) -> Result<()>
 where
     Ex: Executor<'e, Database = Postgres>,
 {
     let addr = IpNet::from(address);
+    // The signature range is stored as `inet` host routes; bind via `IpNet` and
+    // let the read path narrow back to `IpAddr`.
+    let sig_start = signature.map(|s| IpNet::from(s.start));
+    let sig_end = signature.map(|s| IpNet::from(s.end));
+    let sig_b64 = signature.map(|s| s.base64.as_str());
     sqlx::query(
         "INSERT INTO rdap_results
-             (address, registry, job_id, request_url, response, geofeed_href, geofeed_csv)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7)
+             (address, registry, job_id, request_url, response, geofeed_href, geofeed_csv,
+              geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
          ON CONFLICT (address) DO UPDATE SET
              registry     = EXCLUDED.registry,
              job_id       = EXCLUDED.job_id,
@@ -123,6 +159,9 @@ where
              response     = EXCLUDED.response,
              geofeed_href = EXCLUDED.geofeed_href,
              geofeed_csv  = EXCLUDED.geofeed_csv,
+             geofeed_sig_start  = EXCLUDED.geofeed_sig_start,
+             geofeed_sig_end    = EXCLUDED.geofeed_sig_end,
+             geofeed_sig_base64 = EXCLUDED.geofeed_sig_base64,
              queried_at   = now()",
     )
     .bind(addr)
@@ -132,6 +171,9 @@ where
     .bind(response_json)
     .bind(geofeed_href)
     .bind(geofeed_csv)
+    .bind(sig_start)
+    .bind(sig_end)
+    .bind(sig_b64)
     .execute(exec)
     .await?;
     Ok(())
@@ -153,6 +195,7 @@ pub async fn upsert_rdap_result(
     response_json: &str,
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
+    signature: Option<&NewGeofeedSignature>,
 ) -> Result<()> {
     upsert_exec(
         db.pool(),
@@ -163,6 +206,7 @@ pub async fn upsert_rdap_result(
         response_json,
         geofeed_href,
         geofeed_csv,
+        signature,
     )
     .await
 }
@@ -184,6 +228,7 @@ pub async fn upsert_rdap_result_tx(
     response_json: &str,
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
+    signature: Option<&NewGeofeedSignature>,
 ) -> Result<()> {
     upsert_exec(
         &mut **tx,
@@ -194,6 +239,7 @@ pub async fn upsert_rdap_result_tx(
         response_json,
         geofeed_href,
         geofeed_csv,
+        signature,
     )
     .await
 }
@@ -222,7 +268,8 @@ pub async fn get_rdap_result(db: &Db, address: IpAddr) -> Result<Option<RdapResu
     let addr = IpNet::from(address);
     let row = sqlx::query_as::<_, RdapRow>(
         "SELECT address, registry, job_id, request_url, response::text AS response,
-                geofeed_href, geofeed_csv, queried_at
+                geofeed_href, geofeed_csv,
+                geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64, queried_at
          FROM rdap_results WHERE address = $1",
     )
     .bind(addr)

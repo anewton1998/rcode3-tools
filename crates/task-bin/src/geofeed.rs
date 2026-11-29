@@ -14,6 +14,10 @@
 //! - Comments / blanks: a line whose first non-whitespace character is `#` is a
 //!   comment; blank lines are ignored (RFC 8805 §2.1). A `#` appearing *inside*
 //!   a line (e.g. in a quoted city) is **not** a comment and is preserved.
+//! - RPKI signature: comment lines are additionally scanned for the RFC 9632 §5
+//!   authenticator block (`# RPKI Signature:` … `# End Signature:`). A
+//!   well-formed block is captured on [`GeofeedReport::signature`] and never
+//!   affects the entry counts.
 //! - Each remaining line is RFC 4180 CSV of the form
 //!   `ip_prefix,alpha2code,region,city,postal_code`.
 //!   - `ip_prefix` (field 0) is REQUIRED: a bare IPv4/IPv6 address, or a CIDR
@@ -50,6 +54,14 @@ const VALUE_SAMPLE_LIMIT: usize = 120;
 /// growth. When exceeded, [`GeofeedReport::failures_truncated`] is set and the
 /// caller's log summary reports that more were dropped.
 const MAX_TRACKED_FAILURES: usize = 20;
+
+/// Opening marker of the RFC 9632 RPKI signature block, as it appears after the
+/// leading `#` and whitespace are stripped (`# RPKI Signature: <start> - <end>`).
+const SIG_OPEN: &str = "RPKI Signature:";
+
+/// Closing marker of the RFC 9632 RPKI signature block (`# End Signature:
+/// <start> - <end>`).
+const SIG_CLOSE: &str = "End Signature:";
 
 /// Hard failures that make the bytes unusable as a geofeed regardless of
 /// per-line content.
@@ -89,6 +101,32 @@ pub struct ValidEntry {
     pub postal_code: String,
 }
 
+/// The RFC 9632 §5 RPKI authenticator extracted from a geofeed's trailing
+/// comment block.
+///
+/// The block is bracketed by `# RPKI Signature: <start> - <end>` and
+/// `# End Signature: <start> - <end>`, with the Base64 CMS blob wrapped across
+/// the `#`-comment lines in between. Only a block whose declared range is
+/// same-family and ordered (`start <= end`) and whose blob is non-empty is
+/// captured; anything else is treated as absent. The closing marker's range is
+/// not cross-checked against the opening range (extraction-only scope).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpkiSignature {
+    /// Declared start of the signed address range (from the opening marker).
+    pub start: IpAddr,
+    /// Declared end of the signed address range (from the opening marker).
+    pub end: IpAddr,
+    /// The raw comment text between the markers, `# ` prefixes stripped and
+    /// lines concatenated. **Not validated as Base64**: a feed with stray
+    /// non-Base64 comment lines inside the block yields a blob that cannot be
+    /// decoded. The blob is bounded by the feed size (which is itself stored).
+    pub base64: String,
+    /// 1-based line of the opening `# RPKI Signature:` marker.
+    pub start_line: usize,
+    /// 1-based line of the closing `# End Signature:` marker.
+    pub end_line: usize,
+}
+
 /// Outcome of validating a geofeed's bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeofeedReport {
@@ -104,6 +142,9 @@ pub struct GeofeedReport {
     /// `true` if more failures occurred than [`MAX_TRACKED_FAILURES`] (so
     /// `failures` is a truncated view).
     pub failures_truncated: bool,
+    /// The RFC 9632 RPKI signature extracted from the trailing comment block,
+    /// if the feed carried a well-formed one.
+    pub signature: Option<RpkiSignature>,
 }
 
 impl GeofeedReport {
@@ -138,13 +179,22 @@ pub fn validate_geofeed(bytes: &[u8]) -> Result<GeofeedReport, GeofeedError> {
     // Strip a leading UTF-8 BOM so it cannot poison the first entry's prefix.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut report = GeofeedReport::default();
+    let mut sig = SigState::default();
 
     for (idx, raw) in text.lines().enumerate() {
         let line = idx + 1;
         // A line is a comment only when its first non-whitespace char is `#`
         // (RFC 8805 §2.1); a `#` inside a field is data, not a comment.
         let content = raw.trim();
-        if content.is_empty() || content.starts_with('#') {
+        if content.is_empty() {
+            continue;
+        }
+        if let Some(comment) = content.strip_prefix('#') {
+            // Comments may carry the RFC 9632 RPKI signature block; every
+            // comment line is fed to the extractor. Non-marker comments outside
+            // a block are ignored; inside a block they are accumulated as the
+            // signature blob (see `SigState`).
+            sig.feed(comment.trim(), line);
             continue;
         }
         match parse_csv_line(content) {
@@ -161,7 +211,103 @@ pub fn validate_geofeed(bytes: &[u8]) -> Result<GeofeedReport, GeofeedError> {
         }
     }
 
+    report.signature = sig.finish();
     Ok(report)
+}
+
+/// Accumulates the RFC 9632 RPKI signature block across comment lines.
+///
+/// A block is opened by a `# RPKI Signature:` marker, accumulates the following
+/// `#`-comment lines as Base64, and is closed by a `# End Signature:` marker.
+/// The block is captured only when it is well-formed: the opening range parses to
+/// a same-family, ordered pair and at least one Base64 chunk was seen before the
+/// closing marker. A second opening marker, a malformed range, an empty blob, or
+/// an unclosed block all poison the state so nothing is reported.
+#[derive(Default)]
+struct SigState {
+    /// `true` between the opening and closing markers.
+    open: bool,
+    /// `true` once an unrecoverable structural error is seen.
+    malformed: bool,
+    start: Option<IpAddr>,
+    end: Option<IpAddr>,
+    start_line: usize,
+    base64: String,
+    done: Option<RpkiSignature>,
+}
+
+impl SigState {
+    /// Feed one comment line's body (the text after the leading `#`, trimmed).
+    fn feed(&mut self, body: &str, line: usize) {
+        // Once poisoned, the block can never recover.
+        if self.malformed {
+            return;
+        }
+        if let Some(rest) = body.strip_prefix(SIG_OPEN) {
+            // Only one signature per file is supported (RFC 9632 §5).
+            if self.open || self.done.is_some() {
+                self.malformed = true;
+                return;
+            }
+            match parse_sig_range(rest) {
+                Some((s, e)) if same_family_ordered(s, e) => {
+                    self.open = true;
+                    self.start = Some(s);
+                    self.end = Some(e);
+                    self.start_line = line;
+                }
+                _ => self.malformed = true,
+            }
+        } else if body.starts_with(SIG_CLOSE) {
+            if self.open {
+                if let (Some(start), Some(end)) = (self.start, self.end) {
+                    if self.base64.is_empty() {
+                        self.malformed = true;
+                    } else {
+                        self.done = Some(RpkiSignature {
+                            start,
+                            end,
+                            base64: std::mem::take(&mut self.base64),
+                            start_line: self.start_line,
+                            end_line: line,
+                        });
+                    }
+                }
+                self.open = false;
+            }
+            // A closing marker with no matching opening is just a comment.
+        } else if self.open {
+            // A `#` line inside the block is a Base64 chunk.
+            self.base64.push_str(body);
+        }
+    }
+
+    /// Consume the state, yielding the signature only if it completed cleanly.
+    fn finish(self) -> Option<RpkiSignature> {
+        if self.malformed || self.open {
+            None
+        } else {
+            self.done
+        }
+    }
+}
+
+/// Parse the `<start> - <end>` range that follows a signature marker.
+///
+/// Splitting on `-` is safe because neither IPv4 nor IPv6 addresses contain a
+/// hyphen (IPv6 uses `:`), so the first `-` is always the separator.
+fn parse_sig_range(rest: &str) -> Option<(IpAddr, IpAddr)> {
+    let (a, b) = rest.split_once('-')?;
+    let start = a.trim().parse::<IpAddr>().ok()?;
+    let end = b.trim().parse::<IpAddr>().ok()?;
+    Some((start, end))
+}
+
+/// A range is usable only when both ends share an address family and
+/// `start <= end`. Shared discipline between the signature extractor here and
+/// the dequeue's `query_network`.
+pub(crate) fn same_family_ordered(start: IpAddr, end: IpAddr) -> bool {
+    start.is_ipv4() == end.is_ipv4() && start <= end
 }
 
 /// Validate one CSV record against the RFC 8805 field rules, folding the result
@@ -551,5 +697,213 @@ mod tests {
         assert_eq!(report.entries.len(), 2);
         assert_eq!(report.entries[0].line, 1);
         assert_eq!(report.entries[1].line, 3);
+    }
+
+    #[test]
+    fn extracts_the_rfc9632_signature_block() {
+        // GIVEN a feed whose trailing comments carry a well-formed signature
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # MIIGlwYJKoZIhvcNAQcC\n\
+             # aGVsbG8=\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN the entry is still valid and the signature is captured verbatim
+        assert_eq!(report.valid_entries, 1);
+        let sig = report.signature.expect("signature present");
+        assert_eq!(sig.start, "192.0.2.0".parse::<IpAddr>().unwrap());
+        assert_eq!(sig.end, "192.0.2.255".parse::<IpAddr>().unwrap());
+        assert_eq!(sig.base64, "MIIGlwYJKoZIhvcNAQcCaGVsbG8=");
+        assert_eq!(sig.start_line, 2);
+        assert_eq!(sig.end_line, 5);
+    }
+
+    #[test]
+    fn signature_block_does_not_affect_entry_counts() {
+        // GIVEN two entries followed by a signature block
+        let report = validate(
+            "192.0.2.0/24,US,,,\n2001:db8::/32,DE,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # QUJD\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN both entries are valid and the signature lines are not counted
+        assert_eq!(report.valid_entries, 2);
+        assert_eq!(report.invalid_entries, 0);
+        assert!(report.signature.is_some());
+    }
+
+    #[test]
+    fn no_signature_when_there_are_no_markers() {
+        // GIVEN a feed with ordinary comments but no signature markers
+        let report = validate("# just a comment\n192.0.2.0/24,US,,,\n# another\n");
+        // THEN there is no signature
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn no_signature_when_block_is_unclosed() {
+        // GIVEN an opening marker with base64 but no End marker
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # QUJD\n",
+        );
+        // THEN the unclosed block is dropped
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn no_signature_when_blob_is_empty() {
+        // GIVEN markers with no base64 between them
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN an empty blob is treated as absent
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn no_signature_when_range_is_cross_family() {
+        // GIVEN a signature whose declared range mixes address families
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 2001:db8::1\n\
+             # QUJD\n\
+             # End Signature: 192.0.2.0 - 2001:db8::1\n",
+        );
+        // THEN the malformed range yields no signature
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn no_signature_when_range_is_inverted() {
+        // GIVEN a signature whose end precedes its start
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.200 - 192.0.2.10\n\
+             # QUJD\n\
+             # End Signature: 192.0.2.200 - 192.0.2.10\n",
+        );
+        // THEN the inverted range yields no signature
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn second_opening_marker_poisons_the_block() {
+        // GIVEN two opening markers before any close
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # QUJD\n\
+             # RPKI Signature: 198.51.100.0 - 198.51.100.255\n\
+             # End Signature: 198.51.100.0 - 198.51.100.255\n",
+        );
+        // THEN the second opening poisons the block
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn signature_with_ipv6_range_is_captured() {
+        // GIVEN a well-formed v6 signature range
+        let report = validate(
+            "2001:db8::/32,DE,,,\n\
+             # RPKI Signature: 2001:db8:: - 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff\n\
+             # QUJD\n\
+             # End Signature: 2001:db8:: - 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff\n",
+        );
+        // THEN the v6 range is captured
+        let sig = report.signature.expect("v6 signature present");
+        assert_eq!(sig.start, "2001:db8::".parse::<IpAddr>().unwrap());
+        assert_eq!(
+            sig.end,
+            "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff"
+                .parse::<IpAddr>()
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn no_signature_when_open_range_is_unparseable() {
+        // GIVEN an opening marker whose range is not two addresses
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: hello\n\
+             # QUJD\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN the unparseable range poisons the block
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn stray_close_marker_without_open_is_ignored() {
+        // GIVEN a close marker with no preceding open marker
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN it is just a comment — no signature
+        assert!(report.signature.is_none());
+        assert_eq!(report.valid_entries, 1);
+    }
+
+    #[test]
+    fn two_complete_blocks_poison_the_second() {
+        // GIVEN two fully-formed signature blocks
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # QUJD\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n\
+             # RPKI Signature: 198.51.100.0 - 198.51.100.255\n\
+             # QUJD\n\
+             # End Signature: 198.51.100.0 - 198.51.100.255\n",
+        );
+        // THEN the second opening poisons the whole thing (one signature max)
+        assert!(report.signature.is_none());
+    }
+
+    #[test]
+    fn non_base64_comment_inside_block_is_captured_verbatim() {
+        // GIVEN a stray non-Base64 comment line inside the block
+        let report = validate(
+            "192.0.2.0/24,US,,,\n\
+             # RPKI Signature: 192.0.2.0 - 192.0.2.255\n\
+             # QUJD\n\
+             # Generated by foobar\n\
+             # End Signature: 192.0.2.0 - 192.0.2.255\n",
+        );
+        // THEN the blob is the raw concatenated comment text, NOT validated as
+        // Base64 (documents the `RpkiSignature::base64` contract)
+        let sig = report.signature.expect("signature present");
+        assert_eq!(sig.base64, "QUJDGenerated by foobar");
+    }
+
+    #[test]
+    fn parse_sig_range_splits_on_first_hyphen() {
+        // GIVEN a `<start> - <end>` remainder
+        let (s, e) = parse_sig_range(" 192.0.2.0 - 192.0.2.255").expect("parses");
+        // THEN both ends parse (IPv6 has no hyphen, so the first `-` is the sep)
+        assert_eq!(s, "192.0.2.0".parse::<IpAddr>().unwrap());
+        assert_eq!(e, "192.0.2.255".parse::<IpAddr>().unwrap());
+        // AND a missing separator or unparseable address yields None
+        assert!(parse_sig_range("hello").is_none());
+        assert!(parse_sig_range("").is_none());
+    }
+
+    #[test]
+    fn same_family_ordered_rejects_mixed_and_inverted() {
+        // GIVEN v4 and v6 addresses
+        let v4a: IpAddr = "192.0.2.0".parse().unwrap();
+        let v4b: IpAddr = "192.0.2.255".parse().unwrap();
+        let v6: IpAddr = "2001:db8::1".parse().unwrap();
+        // THEN only same-family, ordered pairs pass
+        assert!(same_family_ordered(v4a, v4b));
+        assert!(!same_family_ordered(v4b, v4a));
+        assert!(!same_family_ordered(v4a, v6));
     }
 }

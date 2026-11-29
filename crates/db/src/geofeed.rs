@@ -12,6 +12,12 @@
 //! optional query range; the caller (the dequeue) extracts the range from the
 //! RDAP response and assigns the claim before persisting.
 //!
+//! A second [`GeofeedClaim`], `sig_claim`, records how the line's prefix relates
+//! to the address range declared by the feed's RFC 9632 RPKI signature (the
+//! `# RPKI Signature:` start–end). It is computed the same way — the signature
+//! range plays the role of the query range — and is `NotApplicable` when the feed
+//! is unsigned or its signature block is malformed.
+//!
 //! Writes go through [`replace_entries`], which deletes an address's existing
 //! entries and inserts the new set inside the caller's transaction — so the
 //! dequeue can make the result upsert and the entry refresh atomic. The same
@@ -101,6 +107,9 @@ pub struct NewGeofeedEntry {
     pub prefix: IpNet,
     /// How the prefix relates to the referencing RDAP query network.
     pub claim: GeofeedClaim,
+    /// How the prefix relates to the feed's RPKI signature range
+    /// (`NotApplicable` when the feed is unsigned).
+    pub sig_claim: GeofeedClaim,
     /// ISO 3166-1 alpha-2 country code, if present.
     pub alpha2code: Option<String>,
     /// ISO 3166-2 region, if present.
@@ -124,6 +133,8 @@ pub struct GeofeedEntryRow {
     pub prefix: IpNet,
     /// How the prefix relates to the referencing RDAP query network.
     pub claim: GeofeedClaim,
+    /// How the prefix relates to the feed's RPKI signature range.
+    pub sig_claim: GeofeedClaim,
     /// Country code, if stored.
     pub alpha2code: Option<String>,
     /// Region, if stored.
@@ -144,6 +155,7 @@ struct EntryRow {
     rdap_result_address: IpNet,
     prefix: IpNet,
     claim: GeofeedClaim,
+    sig_claim: GeofeedClaim,
     alpha2code: Option<String>,
     region: Option<String>,
     city: Option<String>,
@@ -158,6 +170,7 @@ impl EntryRow {
             rdap_result_address: self.rdap_result_address.network(),
             prefix: self.prefix,
             claim: self.claim,
+            sig_claim: self.sig_claim,
             alpha2code: self.alpha2code,
             region: self.region,
             city: self.city,
@@ -197,6 +210,7 @@ pub async fn replace_entries(
 
     let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
     let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
+    let sig_claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.sig_claim).collect();
     let alpha2: Vec<Option<String>> = entries.iter().map(|e| e.alpha2code.clone()).collect();
     let region: Vec<Option<String>> = entries.iter().map(|e| e.region.clone()).collect();
     let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
@@ -205,14 +219,15 @@ pub async fn replace_entries(
 
     let res = sqlx::query(
         "INSERT INTO geofeed_entries
-             (rdap_result_address, prefix, claim, alpha2code, region, city, postal_code, line_number)
-         SELECT $1, v.prefix, v.claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number
-         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[])
-             AS v(prefix, claim, alpha2code, region, city, postal_code, line_number)",
+             (rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number)
+         SELECT $1, v.prefix, v.claim, v.sig_claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number
+         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::geofeed_claim[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[])
+             AS v(prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number)",
     )
     .bind(addr)
     .bind(&prefixes)
     .bind(&claims)
+    .bind(&sig_claims)
     .bind(&alpha2)
     .bind(&region)
     .bind(&city)
@@ -232,7 +247,7 @@ pub async fn replace_entries(
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRow>> {
     let rows = sqlx::query_as::<_, EntryRow>(
-        "SELECT id, rdap_result_address, prefix, claim, alpha2code, region, city, postal_code, line_number
+        "SELECT id, rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number
          FROM geofeed_entries
          WHERE prefix >>= $1",
     )

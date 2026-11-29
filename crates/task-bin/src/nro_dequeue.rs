@@ -56,7 +56,7 @@ use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrap
 use icann_rdap_common::prelude::RdapResponse;
 use thiserror::Error;
 
-use crate::geofeed::{GeofeedReport, validate_geofeed};
+use crate::geofeed::{GeofeedReport, same_family_ordered, validate_geofeed};
 use crate::nro::should_skip_line;
 use crate::nro_queue::NRO_TOPIC;
 use crate::shutdown::Shutdown;
@@ -100,6 +100,17 @@ pub struct DequeueStats {
     pub geofeed_not_applicable: usize,
     /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
     pub geofeeds_invalid: usize,
+    /// Downloaded geofeed files that carried a well-formed RFC 9632 RPKI
+    /// signature (stored on the result row).
+    pub geofeeds_signed: usize,
+    /// Persisted lines whose prefix is wholly inside the feed's signature range.
+    pub sig_contained: usize,
+    /// Persisted lines whose prefix overlaps the signature range but spills out.
+    pub sig_partially_overclaimed: usize,
+    /// Persisted lines whose prefix is wholly outside the signature range.
+    pub sig_overclaimed: usize,
+    /// Persisted lines from an unsigned feed (no signature range to compare).
+    pub sig_not_applicable: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
     pub discarded_asn: usize,
     /// Serial / summary / iana records skipped.
@@ -209,9 +220,9 @@ pub fn query_network(rdap: &RdapResponse) -> Option<(IpAddr, IpAddr)> {
     };
     let start = network.start_address()?.parse::<IpAddr>().ok()?;
     let end = network.end_address()?.parse::<IpAddr>().ok()?;
-    // Reject mixed-family and inverted ranges as undeterminable.
-    let well_formed = start.is_ipv4() == end.is_ipv4() && start <= end;
-    well_formed.then_some((start, end))
+    // Reject mixed-family and inverted ranges as undeterminable (the same
+    // discipline the geofeed validator applies to a signature's declared range).
+    same_family_ordered(start, end).then_some((start, end))
 }
 
 /// The host portion of a URL (scheme and path stripped).
@@ -591,6 +602,7 @@ async fn process_item(
     let qnet = query_network(&response.rdap);
     let mut csv: Option<Vec<u8>> = None;
     let mut entries: Vec<geofeed::NewGeofeedEntry> = Vec::new();
+    let mut signature: Option<results::NewGeofeedSignature> = None;
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
         let resp = geofeed_client.get(href).send().await?;
@@ -608,33 +620,38 @@ async fn process_item(
         // dropped — but the advertised `href` is kept and the job is not
         // retried (an invalid feed is a permanent condition, not transient).
         match validate_geofeed(&bytes) {
-            Ok(report) => {
+            Ok(mut report) => {
                 log_geofeed_failures(href, addr, &report);
                 if report.is_geofeed() {
                     stats.geofeeds += 1;
                     csv = Some(bytes.to_vec());
+                    // Take the file-level signature before consuming
+                    // `report.entries` (which moves out of `report`). Its range
+                    // classifies each line's `sig_claim`; the blob is stored on
+                    // the result row.
+                    let sig = report.signature.take();
+                    let sig_range = sig.as_ref().map(|s| (s.start, s.end));
+                    if let Some(s) = sig {
+                        stats.geofeeds_signed += 1;
+                        signature = Some(results::NewGeofeedSignature {
+                            start: s.start,
+                            end: s.end,
+                            base64: s.base64,
+                        });
+                    }
                     // Project each valid line into a queryable row; empty geo
                     // fields are stored as NULL. Each line's prefix is classified
-                    // against this query's network and tallied by claim class.
+                    // against this query's network (`claim`) and against the
+                    // feed's signature range (`sig_claim`), each tallied by class.
                     for e in report.entries {
                         let claim = geofeed::classify_prefix(e.prefix, qnet);
-                        match claim {
-                            geofeed::GeofeedClaim::Contained => {
-                                stats.geofeed_contained += 1;
-                            }
-                            geofeed::GeofeedClaim::PartiallyOverclaimed => {
-                                stats.geofeed_partially_overclaimed += 1;
-                            }
-                            geofeed::GeofeedClaim::Overclaimed => {
-                                stats.geofeed_overclaimed += 1;
-                            }
-                            geofeed::GeofeedClaim::NotApplicable => {
-                                stats.geofeed_not_applicable += 1;
-                            }
-                        }
+                        tally_claim(stats, claim, false);
+                        let sig_claim = geofeed::classify_prefix(e.prefix, sig_range);
+                        tally_claim(stats, sig_claim, true);
                         entries.push(geofeed::NewGeofeedEntry {
                             prefix: e.prefix,
                             claim,
+                            sig_claim,
                             alpha2code: non_empty(e.alpha2code),
                             region: non_empty(e.region),
                             city: non_empty(e.city),
@@ -671,6 +688,7 @@ async fn process_item(
         &json,
         href.as_deref(),
         csv.as_deref(),
+        signature.as_ref(),
     )
     .await?;
     let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
@@ -684,6 +702,23 @@ async fn process_item(
 /// Map an empty geofeed field to `NULL` so absent values aren't stored as `""`.
 fn non_empty(s: String) -> Option<String> {
     (!s.is_empty()).then_some(s)
+}
+
+/// Tally a geofeed line's [`GeofeedClaim`] into the matching [`DequeueStats`]
+/// counter. `sig` selects the signature-range counters (`sig_*`) over the
+/// query-network counters (`geofeed_*`).
+fn tally_claim(stats: &mut DequeueStats, claim: geofeed::GeofeedClaim, sig: bool) {
+    use geofeed::GeofeedClaim::*;
+    match (claim, sig) {
+        (Contained, false) => stats.geofeed_contained += 1,
+        (PartiallyOverclaimed, false) => stats.geofeed_partially_overclaimed += 1,
+        (Overclaimed, false) => stats.geofeed_overclaimed += 1,
+        (NotApplicable, false) => stats.geofeed_not_applicable += 1,
+        (Contained, true) => stats.sig_contained += 1,
+        (PartiallyOverclaimed, true) => stats.sig_partially_overclaimed += 1,
+        (Overclaimed, true) => stats.sig_overclaimed += 1,
+        (NotApplicable, true) => stats.sig_not_applicable += 1,
+    }
 }
 
 /// Log each RFC 8805 field-level failure (field name + offending value) as a
@@ -952,6 +987,45 @@ mod tests {
         assert_eq!(
             geofeed::classify_prefix("192.0.3.0/24".parse().unwrap(), qnet),
             geofeed::GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn signature_range_composes_with_classify_prefix_per_entry() {
+        // GIVEN a feed signature over 192.0.2.64..191 and three entry prefixes
+        // (mirrors the dequeue's `sig_range = signature.map(|s| (s.start, s.end))`)
+        let sig = crate::geofeed::RpkiSignature {
+            start: "192.0.2.64".parse().unwrap(),
+            end: "192.0.2.191".parse().unwrap(),
+            base64: "QUJD".into(),
+            start_line: 2,
+            end_line: 4,
+        };
+        let sig_range = Some((sig.start, sig.end));
+        // WHEN each entry prefix is classified against the signature range
+        // THEN the per-entry sig_claim matches the containment contract
+        assert_eq!(
+            geofeed::classify_prefix("192.0.2.100/32".parse().unwrap(), sig_range),
+            geofeed::GeofeedClaim::Contained
+        );
+        assert_eq!(
+            geofeed::classify_prefix("192.0.2.0/25".parse().unwrap(), sig_range),
+            geofeed::GeofeedClaim::PartiallyOverclaimed
+        );
+        assert_eq!(
+            geofeed::classify_prefix("192.0.3.0/24".parse().unwrap(), sig_range),
+            geofeed::GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn unsigned_feed_yields_not_applicable_sig_claim() {
+        // GIVEN an unsigned feed (sig_range is None)
+        // WHEN an entry prefix is classified
+        // THEN the sig_claim is not applicable
+        assert_eq!(
+            geofeed::classify_prefix("192.0.2.0/24".parse().unwrap(), None),
+            geofeed::GeofeedClaim::NotApplicable
         );
     }
 

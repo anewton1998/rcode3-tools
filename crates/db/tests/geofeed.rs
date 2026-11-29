@@ -17,6 +17,25 @@ fn entry_with_claim(prefix: &str, line: i64, claim: GeofeedClaim) -> NewGeofeedE
     NewGeofeedEntry {
         prefix: prefix.parse().expect("prefix parses"),
         claim,
+        sig_claim: GeofeedClaim::NotApplicable,
+        alpha2code: Some("US".into()),
+        region: Some("US-CA".into()),
+        city: None,
+        postal_code: None,
+        line_number: line,
+    }
+}
+
+fn entry_with_claims(
+    prefix: &str,
+    line: i64,
+    claim: GeofeedClaim,
+    sig_claim: GeofeedClaim,
+) -> NewGeofeedEntry {
+    NewGeofeedEntry {
+        prefix: prefix.parse().expect("prefix parses"),
+        claim,
+        sig_claim,
         alpha2code: Some("US".into()),
         region: Some("US-CA".into()),
         city: None,
@@ -26,9 +45,19 @@ fn entry_with_claim(prefix: &str, line: i64, claim: GeofeedClaim) -> NewGeofeedE
 }
 
 async fn seed_result(ctx: &TestDb, addr: IpAddr) {
-    results::upsert_rdap_result(&ctx.db, addr, Registry::Arin, None, None, "{}", None, None)
-        .await
-        .expect("seed result");
+    results::upsert_rdap_result(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        None,
+        "{}",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed result");
 }
 
 async fn store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> u64 {
@@ -222,6 +251,7 @@ async fn combined_tx_stores_result_and_entries_atomically() {
         "{}",
         Some("https://example.com/geo.csv"),
         Some(b"192.0.2.0/24,US,,"),
+        None,
     )
     .await
     .expect("upsert result tx");
@@ -249,6 +279,14 @@ async fn large_batch_preserves_positional_alignment() {
         .map(|i| NewGeofeedEntry {
             prefix: format!("10.0.{i}.0/24").parse().expect("prefix parses"),
             claim: match i % 4 {
+                0 => GeofeedClaim::Contained,
+                1 => GeofeedClaim::PartiallyOverclaimed,
+                2 => GeofeedClaim::Overclaimed,
+                _ => GeofeedClaim::NotApplicable,
+            },
+            // Cycle sig_claim on an offset pattern so it is an independent
+            // positional witness from `claim`.
+            sig_claim: match (i + 1) % 4 {
                 0 => GeofeedClaim::Contained,
                 1 => GeofeedClaim::PartiallyOverclaimed,
                 2 => GeofeedClaim::Overclaimed,
@@ -302,6 +340,14 @@ async fn large_batch_preserves_positional_alignment() {
             _ => GeofeedClaim::NotApplicable,
         };
         assert_eq!(row.claim, expected, "row {i} claim");
+        // AND sig_claim cycles on its own (i + 1) % 4 pattern
+        let expected_sig = match (i + 1) % 4 {
+            0 => GeofeedClaim::Contained,
+            1 => GeofeedClaim::PartiallyOverclaimed,
+            2 => GeofeedClaim::Overclaimed,
+            _ => GeofeedClaim::NotApplicable,
+        };
+        assert_eq!(row.sig_claim, expected_sig, "row {i} sig_claim");
     }
 }
 
@@ -333,5 +379,56 @@ async fn claim_round_trips_per_prefix() {
         let hits = geofeed::find_containing(&ctx.db, q).await.expect("find");
         assert_eq!(hits.len(), 1, "prefix {prefix} should match one row");
         assert_eq!(hits[0].claim, expected, "prefix {prefix} claim");
+    }
+}
+
+#[tokio::test]
+async fn sig_claim_round_trips_per_prefix() {
+    // GIVEN three entries under one result, each with a distinct sig_claim
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_with_claims(
+                "198.51.100.0/24",
+                1,
+                GeofeedClaim::Contained,
+                GeofeedClaim::Contained,
+            ),
+            entry_with_claims(
+                "203.0.113.0/24",
+                2,
+                GeofeedClaim::Contained,
+                GeofeedClaim::Overclaimed,
+            ),
+            entry_with_claims(
+                "203.0.114.0/24",
+                3,
+                GeofeedClaim::Contained,
+                GeofeedClaim::NotApplicable,
+            ),
+        ],
+    )
+    .await;
+    // WHEN each prefix is queried back
+    // THEN each row carries the sig_claim it was stored with (independent of claim)
+    let cases = [
+        ("198.51.100.0/24", GeofeedClaim::Contained),
+        ("203.0.113.0/24", GeofeedClaim::Overclaimed),
+        ("203.0.114.0/24", GeofeedClaim::NotApplicable),
+    ];
+    for (prefix, expected_sig) in cases {
+        let q: IpNet = prefix.parse().unwrap();
+        let hits = geofeed::find_containing(&ctx.db, q).await.expect("find");
+        assert_eq!(hits.len(), 1, "prefix {prefix} should match one row");
+        assert_eq!(
+            hits[0].claim,
+            GeofeedClaim::Contained,
+            "prefix {prefix} claim"
+        );
+        assert_eq!(hits[0].sig_claim, expected_sig, "prefix {prefix} sig_claim");
     }
 }

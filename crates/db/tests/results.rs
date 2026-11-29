@@ -22,6 +22,7 @@ async fn upsert_then_get_roundtrips_an_ipv4() {
         r#"{"objectClassName":"ip network"}"#,
         Some("https://example.com/geo.csv"),
         Some(b"prefix,geo\n"),
+        None,
     )
     .await
     .expect("upsert");
@@ -55,6 +56,7 @@ async fn upsert_roundtrips_an_ipv6() {
         "{}",
         None,
         None,
+        None,
     )
     .await
     .expect("upsert v6");
@@ -81,6 +83,7 @@ async fn upsert_overwrites_latest_per_address() {
         r#"{"v":1}"#,
         None,
         None,
+        None,
     )
     .await
     .expect("first upsert");
@@ -92,6 +95,7 @@ async fn upsert_overwrites_latest_per_address() {
         Some(2),
         Some("https://new/url"),
         r#"{"v":2}"#,
+        None,
         None,
         None,
     )
@@ -124,4 +128,88 @@ async fn get_missing_returns_none() {
         .expect("get");
     // THEN nothing is returned
     assert!(got.is_none());
+}
+
+#[tokio::test]
+async fn upsert_roundtrips_a_geofeed_signature() {
+    // GIVEN a result carrying an RFC 9632 RPKI signature
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.20".parse().unwrap();
+    let sig = results::NewGeofeedSignature {
+        start: "192.0.2.0".parse().unwrap(),
+        end: "192.0.2.255".parse().unwrap(),
+        base64: "MIIGlwYJKoZIhvcNAQcC...base64...G6Kk=".into(),
+    };
+    // WHEN upserted and read back
+    results::upsert_rdap_result(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        None,
+        "{}",
+        Some("https://example.com/geo.csv"),
+        Some(b"192.0.2.0/24,US,,"),
+        Some(&sig),
+    )
+    .await
+    .expect("upsert with signature");
+    let got = results::get_rdap_result(&ctx.db, addr)
+        .await
+        .expect("get")
+        .expect("present");
+    // THEN the signature range (narrowed to host addresses) and blob round-trip
+    assert_eq!(got.geofeed_sig_start, Some("192.0.2.0".parse().unwrap()));
+    assert_eq!(got.geofeed_sig_end, Some("192.0.2.255".parse().unwrap()));
+    assert_eq!(
+        got.geofeed_sig_base64.as_deref(),
+        Some("MIIGlwYJKoZIhvcNAQcC...base64...G6Kk=")
+    );
+}
+
+#[tokio::test]
+async fn upsert_clears_signature_when_feed_becomes_unsigned() {
+    // GIVEN a result that previously carried a signature
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.21".parse().unwrap();
+    let sig = results::NewGeofeedSignature {
+        start: "192.0.2.0".parse().unwrap(),
+        end: "192.0.2.255".parse().unwrap(),
+        base64: "AAAA".into(),
+    };
+    results::upsert_rdap_result(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        None,
+        "{}",
+        None,
+        None,
+        Some(&sig),
+    )
+    .await
+    .expect("first upsert");
+    // WHEN the same address is re-upserted without a signature
+    results::upsert_rdap_result(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        None,
+        "{}",
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("second upsert");
+    // THEN the signature columns are cleared (latest-wins)
+    let got = results::get_rdap_result(&ctx.db, addr)
+        .await
+        .expect("get")
+        .expect("present");
+    assert_eq!(got.geofeed_sig_start, None);
+    assert_eq!(got.geofeed_sig_end, None);
+    assert_eq!(got.geofeed_sig_base64, None);
 }
