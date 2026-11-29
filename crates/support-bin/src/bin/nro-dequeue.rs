@@ -26,12 +26,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
-use db::Db;
+use db::{Db, task_runs};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
 use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
 use support_bin::shutdown::{Shutdown, wait_for_termination};
+use support_bin::taskrun;
+
+/// The `task_runs` task name this binary records under.
+const TASK_NAME: &str = "nro-dequeue";
 
 /// Default sustained rate (requests per minute) to the same server.
 const DEFAULT_REQUESTS_PER_MIN: u32 = 6;
@@ -138,6 +142,11 @@ struct Cli {
     /// worker that idles until SIGTERM.
     #[arg(long)]
     once: bool,
+
+    /// Days of this task's own completed/failed run history to keep; older
+    /// terminal runs are pruned at startup. Live runs are never touched.
+    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    keep_days: u64,
 }
 
 #[tokio::main]
@@ -188,6 +197,11 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     // Connect (and migrate) before any network work.
     let db = Db::connect_from_env().await?;
 
+    // Open the run-history row and prune this task's old terminal runs. The
+    // run id is threaded into the loop so it can heartbeat idle/running each
+    // round — the signal `nro-enqueue` gates on.
+    let run_id = taskrun::start(&db, TASK_NAME, cli.keep_days).await?;
+
     if !cli.dry_run {
         warm_up_bootstrap(&client, &store).await?;
     }
@@ -213,9 +227,10 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         dry_run: cli.dry_run,
         max_items: cli.max_items,
         idle_poll,
+        run_id: Some(run_id),
     };
 
-    let stats = dequeue_all(
+    let result = dequeue_all(
         &db,
         &client,
         &store,
@@ -223,11 +238,46 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         &dequeue_config,
         &shutdown,
     )
-    .await?;
+    .await;
 
     // The drain returned (queue drained, `--max-items` hit, or graceful
     // shutdown); stop the parked signal task before exiting.
     signal_task.abort();
+
+    let stats = match result {
+        Ok(stats) => {
+            let detail = serde_json::json!({
+                "processed": stats.processed,
+                "queried": stats.queried,
+                "saved": stats.saved,
+                "geofeeds": stats.geofeeds,
+                "geofeed_rows": stats.geofeed_rows,
+                "geofeeds_invalid": stats.geofeeds_invalid,
+                "discarded_asn": stats.discarded_asn,
+                "skipped": stats.skipped,
+                "failed": stats.failed,
+                "dry_run": cli.dry_run,
+            })
+            .to_string();
+            taskrun::finish(&db, run_id, task_runs::status::COMPLETED, &detail, None).await?;
+            stats
+        }
+        Err(err) => {
+            // Record the failure best-effort, then surface the original error.
+            if let Err(rec_err) = taskrun::finish(
+                &db,
+                run_id,
+                task_runs::status::FAILED,
+                "{}",
+                Some(&err.to_string()),
+            )
+            .await
+            {
+                tracing::warn!(%rec_err, "failed to record dequeue failure");
+            }
+            return Err(err.into());
+        }
+    };
 
     tracing::info!(
         processed = stats.processed,

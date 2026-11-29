@@ -23,11 +23,15 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
+use db::task_runs;
 use support_bin::cli::{download_to_file, http_client, read_first_line, run_or_exit};
 use support_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
+use support_bin::taskrun;
 
 /// How long to wait for the ~57 MB download before giving up.
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// The `task_runs` task name this binary records under.
+const TASK_NAME: &str = "nro-extended-stats";
 
 /// Download the NRO extended stats file into the work directory, stamping the
 /// file name with the download time.
@@ -53,6 +57,12 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..)
     )]
     timeout: u64,
+
+    /// Days of this task's own completed/failed run history to keep; older
+    /// terminal runs are pruned at startup. Recording is best-effort: with no
+    /// `DATABASE_URL` configured the binary runs exactly as before.
+    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    keep_days: u64,
 }
 
 fn main() -> ExitCode {
@@ -60,8 +70,38 @@ fn main() -> ExitCode {
     run_or_exit("nro-extended-stats", || run(&cli))
 }
 
-/// Run the download → guard → atomic-publish pipeline.
+/// Run the download → guard → atomic-publish pipeline, recording the outcome
+/// in `task_runs` best-effort (a no-op when no database is configured).
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days);
+    match publish(cli) {
+        Ok((bytes, out_path, stamp)) => {
+            let detail = serde_json::json!({
+                "bytes": bytes,
+                "path": out_path.display().to_string(),
+                "url": cli.url,
+                "downloaded": stamp,
+            })
+            .to_string();
+            rec.finish(task_runs::status::COMPLETED, &detail, None);
+            println!(
+                "wrote {bytes} bytes to {} (source {}, downloaded {stamp})",
+                out_path.display(),
+                cli.url
+            );
+            Ok(())
+        }
+        Err(err) => {
+            rec.finish(task_runs::status::FAILED, "{}", Some(&err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+/// The download → guard → atomic-publish pipeline proper. Returns the byte
+/// count, the published path and the download stamp so the caller can record
+/// and report them.
+fn publish(cli: &Cli) -> Result<(u64, PathBuf, String), Box<dyn std::error::Error>> {
     let client = http_client(Duration::from_secs(cli.timeout))?;
 
     // Stream into a per-process staging file so a failed or rejected download
@@ -92,12 +132,5 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let out_path = nro::default_output_path(&cli.out_dir, &cli.base_name, when);
     std::fs::rename(&staging, &out_path)?;
 
-    println!(
-        "wrote {} bytes to {} (source {}, downloaded {})",
-        bytes,
-        out_path.display(),
-        cli.url,
-        when.format(STAMP_FORMAT)
-    );
-    Ok(())
+    Ok((bytes, out_path, when.format(STAMP_FORMAT).to_string()))
 }

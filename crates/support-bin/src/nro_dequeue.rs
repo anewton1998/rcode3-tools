@@ -32,12 +32,17 @@
 //!   binary) is observed at safe points: the loop stops claiming new rounds,
 //!   releases every claimed-but-unstarted row back to `pending`, and lets the
 //!   one in-flight item finish before returning.
+//! - **Idle reporting.** When `config.run_id` names a `task_runs` row, the loop
+//!   heartbeats that row each round — `idle` after an empty claim, `running`
+//!   after a productive one — so `nro-enqueue` can gate itself on the worker
+//!   having drained (see [`crate::taskrun`] and [`db::task_runs::worker_is_idle`]).
+//!   A heartbeat failure is logged and never aborts the run.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use db::{Db, geofeed, queue, results};
+use db::{Db, geofeed, queue, results, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
@@ -253,6 +258,14 @@ pub struct DequeueConfig {
     /// persistent worker: an empty round sleeps `d` and re-checks instead of
     /// exiting, waking early if [`Shutdown`] fires.
     pub idle_poll: Option<Duration>,
+    /// The `task_runs` row id to heartbeat each round, or `None` to skip
+    /// reporting.
+    ///
+    /// When set, each round bumps the row's heartbeat and flips its status:
+    /// [`task_runs::status::IDLE`] after an empty claim,
+    /// [`task_runs::status::RUNNING`] after a productive one. This is the
+    /// signal `nro-enqueue` reads to decide whether the worker has drained.
+    pub run_id: Option<i64>,
 }
 
 /// Drain the queue and process every IP record round-robin by registry.
@@ -308,6 +321,9 @@ pub async fn dequeue_all(
             )
             .await?;
             if jobs.is_empty() {
+                // Report the empty round before parking, so an observer sees
+                // `idle` during the poll sleep rather than a stale `running`.
+                heartbeat(db, config, task_runs::status::IDLE).await;
                 match config.idle_poll {
                     // Serve mode: idle one poll interval, but wake the instant
                     // shutdown is requested; the loop-top check then breaks out.
@@ -322,6 +338,10 @@ pub async fn dequeue_all(
                     _ => break,
                 }
             }
+            // A productive round: re-assert `running` (we may have been `idle`
+            // on the previous round) so the worker never looks idle while it
+            // still has work in hand.
+            heartbeat(db, config, task_runs::status::RUNNING).await;
             // Advance the cursor to the last partition served this round.
             start_after = jobs.last().map(|j| j.partition_key.clone());
 
@@ -366,6 +386,13 @@ pub async fn dequeue_all(
                         // The rate-limit wait + geofeed download can be slow; renew
                         // the lease so this row isn't re-claimed mid-processing.
                         queue::renew_lease(db, job.id, config.lease).await?;
+                        // A productive round can run many minutes at the rate
+                        // limit, so refresh the `running` heartbeat periodically
+                        // — otherwise a long drain looks like a crash to an
+                        // observer watching the idle gate.
+                        if stats.processed % HEARTBEAT_EVERY == 0 {
+                            heartbeat(db, config, task_runs::status::RUNNING).await;
+                        }
                         // Finish the current item: past the cancellable waits we let
                         // the (network-bounded) query + store run to completion,
                         // then the loop-top check breaks out.
@@ -445,6 +472,23 @@ pub async fn dequeue_all(
 /// Max ids passed to a single [`queue::release`] call, to keep the
 /// `id = ANY($1)` array bounded.
 const RELEASE_CHUNK: usize = 1000;
+
+/// How often (in processed IP records) to refresh the `running` heartbeat
+/// inside a productive round, so a long rate-limited drain never looks stale.
+const HEARTBEAT_EVERY: usize = 16;
+
+/// Bump the configured `task_runs` heartbeat to `status`, if a run id is set.
+///
+/// A heartbeat failure is logged and swallowed: losing the dashboard signal must
+/// never abort a drain that is otherwise making progress.
+async fn heartbeat(db: &Db, config: &DequeueConfig, status: &str) {
+    let Some(run_id) = config.run_id else {
+        return;
+    };
+    if let Err(err) = task_runs::heartbeat(db, run_id, status).await {
+        tracing::warn!(%err, status, "dequeue heartbeat failed; continuing");
+    }
+}
 
 /// In a real run a non-IP row is marked done; in dry-run it is released so the
 /// queue is left unchanged.

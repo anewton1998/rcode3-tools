@@ -13,6 +13,8 @@
 //! - [`results`] — the RDAP result store (latest-per-address `inet` upsert).
 //! - [`geofeed`] — per-line geofeed entry store (each valid RFC 8805 line,
 //!   mapped back to its `rdap_results` row, queryable by `inet` containment).
+//! - [`task_runs`] — run-history / dashboard store: one row per run of a
+//!   named task, with live status + heartbeat so tasks can observe each other.
 //! - [`testutil`] — testcontainers-backed `fresh_db()` (only with the
 //!   `testutil` feature).
 
@@ -22,6 +24,7 @@ pub mod geofeed;
 pub mod pool;
 pub mod queue;
 pub mod results;
+pub mod task_runs;
 
 #[cfg(feature = "testutil")]
 pub mod testutil;

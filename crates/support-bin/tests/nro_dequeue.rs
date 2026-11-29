@@ -39,6 +39,8 @@ fn dry_config(max_items: Option<usize>) -> DequeueConfig {
         // One-shot drain for the dry-run tests; the graceful-shutdown test
         // overrides this to exercise serve mode.
         idle_poll: None,
+        // These tests don't exercise run-history reporting.
+        run_id: None,
     }
 }
 
@@ -172,6 +174,7 @@ async fn real_query_stores_a_result() {
         dry_run: false,
         max_items: Some(1),
         idle_poll: None,
+        run_id: None,
     };
 
     // WHEN drained for real
@@ -254,4 +257,80 @@ async fn graceful_shutdown_releases_unstarted_jobs() {
     assert_eq!(stats.queried, 0);
     assert_eq!(stats.saved, 0);
     trigger.await.expect("trigger task ran");
+}
+
+#[tokio::test]
+async fn heartbeat_reports_idle_on_empty_queue() {
+    // GIVEN a run row and an empty queue
+    let ctx = db::testutil::fresh_db().await;
+    let run_id = db::task_runs::start_run(&ctx.db, "nro-dequeue")
+        .await
+        .expect("start run");
+    let (client, store, geofeed) = build_clients();
+    let mut config = dry_config(None);
+    config.run_id = Some(run_id);
+
+    // WHEN drained one-shot against the empty queue
+    let stats = dequeue_all(
+        &ctx.db,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN nothing was processed and the run row reports idle (the empty round
+    // was heartbeated before the loop broke)
+    assert_eq!(stats.processed, 0);
+    let run = db::task_runs::latest_run(&ctx.db, "nro-dequeue")
+        .await
+        .expect("latest")
+        .expect("present");
+    assert_eq!(run.status, db::task_runs::status::IDLE);
+}
+
+#[tokio::test]
+async fn heartbeat_reports_idle_after_draining() {
+    // GIVEN a run row and one queued IP record
+    let ctx = db::testutil::fresh_db().await;
+    let run_id = db::task_runs::start_run(&ctx.db, "nro-dequeue")
+        .await
+        .expect("start run");
+    db::queue::enqueue(
+        &ctx.db,
+        NRO_TOPIC,
+        "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|A|e-stats",
+        "apnic",
+        None,
+    )
+    .await
+    .expect("enqueue");
+    let (client, store, geofeed) = build_clients();
+    let mut config = dry_config(None);
+    config.run_id = Some(run_id);
+
+    // WHEN drained one-shot in dry-run
+    let stats = dequeue_all(
+        &ctx.db,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the record was seen, the heartbeat advanced (a productive round
+    // fired), and the run ends idle once the queue drained
+    assert_eq!(stats.processed, 1);
+    let run = db::task_runs::latest_run(&ctx.db, "nro-dequeue")
+        .await
+        .expect("latest")
+        .expect("present");
+    assert_eq!(run.status, db::task_runs::status::IDLE);
+    assert!(run.heartbeat_at >= run.started_at);
 }

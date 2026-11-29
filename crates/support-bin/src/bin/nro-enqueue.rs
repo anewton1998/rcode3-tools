@@ -14,6 +14,21 @@
 //! key with the file's NRO serial instead, re-queuing every line of the
 //! snapshot for a full refresh (still idempotent per serial).
 //!
+//! **Idle gate.** Before inserting, the binary checks the `nro-dequeue`
+//! worker's live `task_runs` row: it must report `idle` with a heartbeat no
+//! older than `--dequeue-idle-max-secs`. If the worker is still draining (or
+//! has crashed, or never ran), the enqueue refuses and exits non-zero so the
+//! queue never accumulates two snapshots' worth of backlog. `--force` bypasses
+//! the gate (for bootstrap and `--once`-style setups). The observed dequeue
+//! state is recorded in this run's `detail` either way.
+//!
+//! The gate is a check-then-insert and does **not** serialize concurrent
+//! enqueuers: two overlapping `nro-enqueue` runs could both pass the gate and
+//! both insert. It assumes a single enqueuer (the shipped supercronic crontab
+//! never overlaps the same entry). `--dequeue-idle-max-secs` must stay larger
+//! than the dequeue worker's `--idle-poll-secs`, or a healthy idle worker
+//! reads as crashed.
+//!
 //! The record classification lives in `support_bin::nro` and the DB-backed
 //! pipeline in `support_bin::nro_queue`; this binary is a thin CLI that resolves
 //! the input file, connects the database and reports the result.
@@ -21,15 +36,22 @@
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 use clap::Parser;
-use db::Db;
+use db::{Db, task_runs};
 use support_bin::nro::{self, NRO_BASE_NAME, NroError};
 use support_bin::nro_queue::enqueue_stats;
+use support_bin::taskrun;
 
 /// Default number of entries buffered per insert batch (one flush per batch).
 const DEFAULT_BATCH_SIZE: usize = 1000;
+/// Default staleness ceiling for the dequeue worker's heartbeat. Comfortably
+/// larger than the dequeue's default 30 s idle poll so a healthy idle worker
+/// always passes, while a crashed one goes stale.
+const DEFAULT_DEQUEUE_IDLE_MAX_SECS: u64 = 120;
+/// The `task_runs` task name of the worker whose idle state gates this run.
+const DEQUEUE_TASK: &str = "nro-dequeue";
 
 /// Enqueue the latest NRO extended-stats file into the Postgres job queue.
 #[derive(Parser)]
@@ -61,6 +83,27 @@ struct Cli {
         value_parser = clap::value_parser!(u64).range(1..=1_000_000)
     )]
     batch_size: u64,
+
+    /// Skip the idle gate and enqueue even if the `nro-dequeue` worker has not
+    /// drained. Without it, the run refuses (exits non-zero) unless the worker
+    /// reports `idle` with a fresh heartbeat.
+    #[arg(long)]
+    force: bool,
+
+    /// How stale (seconds) the dequeue worker's heartbeat may be and still
+    /// count as idle. A heartbeat older than this means the worker died rather
+    /// than went idle.
+    #[arg(
+        long,
+        default_value_t = DEFAULT_DEQUEUE_IDLE_MAX_SECS,
+        value_parser = clap::value_parser!(u64).range(1..=86_400)
+    )]
+    dequeue_idle_max_secs: u64,
+
+    /// Days of this task's own completed/failed run history to keep; older
+    /// terminal runs are pruned at startup. Live runs are never touched.
+    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    keep_days: u64,
 }
 
 #[tokio::main]
@@ -94,22 +137,97 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let db = Db::connect_from_env().await?;
 
-    let stats = enqueue_stats(&db, reader, dedup_salt.as_deref(), cli.batch_size as usize).await?;
+    // Open the run row (and prune this task's old terminal runs) before the
+    // gate, so a refused attempt is still visible on the dashboard.
+    let run_id = taskrun::start(&db, "nro-enqueue", cli.keep_days).await?;
+
+    // Idle gate: read the dequeue worker's live state and refuse (unless
+    // --force) until it has drained. The observed state is recorded in this
+    // run's detail whether or not the gate passes.
+    let max_stale = Duration::from_secs(cli.dequeue_idle_max_secs);
+    let dequeue = match taskrun::worker_state(&db, DEQUEUE_TASK, max_stale).await {
+        Ok(state) => state,
+        Err(err) => {
+            record_failure(&db, run_id, &stats_path, &err.to_string()).await;
+            return Err(err.into());
+        }
+    };
+
+    if !cli.force && !dequeue.idle {
+        let msg = format!(
+            "nro-dequeue is not idle ({}); pass --force to enqueue anyway",
+            dequeue.description
+        );
+        let detail = serde_json::json!({
+            "gate": "refused",
+            "source": stats_path.display().to_string(),
+            "dequeue_state": dequeue.description,
+        })
+        .to_string();
+        // Best-effort: a failed record must not mask the refusal.
+        if let Err(err) =
+            taskrun::finish(&db, run_id, task_runs::status::FAILED, &detail, Some(&msg)).await
+        {
+            eprintln!("nro-enqueue: failed to record refusal: {err}");
+        }
+        return Err(msg.into());
+    }
+
+    let stats =
+        match enqueue_stats(&db, reader, dedup_salt.as_deref(), cli.batch_size as usize).await {
+            Ok(stats) => stats,
+            Err(err) => {
+                record_failure(&db, run_id, &stats_path, &err.to_string()).await;
+                return Err(err.into());
+            }
+        };
 
     let mode = match &dedup_salt {
         Some(salt) => format!("refresh: salt {salt}"),
         None => "content-addressed dedup".to_string(),
     };
+
+    let detail = serde_json::json!({
+        "enqueued": stats.enqueued,
+        "deduped": stats.deduped,
+        "skipped_serial": stats.skipped_serial,
+        "skipped_summary": stats.skipped_summary,
+        "skipped_iana": stats.skipped_iana,
+        "mode": mode,
+        "source": stats_path.display().to_string(),
+        "dequeue_state": dequeue.description,
+        "dequeue_idle": dequeue.idle,
+        "forced": cli.force,
+    })
+    .to_string();
+    taskrun::finish(&db, run_id, task_runs::status::COMPLETED, &detail, None).await?;
+
     println!(
-        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana)",
+        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana; dequeue {})",
         stats.enqueued,
         stats_path.display(),
         stats.deduped,
         stats.skipped_serial,
         stats.skipped_summary,
         stats.skipped_iana,
+        dequeue.description,
     );
     Ok(())
+}
+
+/// Record a terminal `failed` run for a mid-pipeline error, best-effort.
+///
+/// Without this the run row would stay `running` forever (pruning never
+/// touches live rows), poisoning the dashboard's "latest run" for the task.
+/// A failure to record is logged, never propagated — it must not mask the
+/// original error the caller is about to return.
+async fn record_failure(db: &Db, run_id: i64, source: &Path, msg: &str) {
+    let detail = serde_json::json!({ "source": source.display().to_string() }).to_string();
+    if let Err(err) =
+        taskrun::finish(db, run_id, task_runs::status::FAILED, &detail, Some(msg)).await
+    {
+        eprintln!("nro-enqueue: failed to record failure: {err}");
+    }
 }
 
 /// Derive the refresh salt from the NRO serial record (field 3 of the

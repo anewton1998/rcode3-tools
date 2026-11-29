@@ -21,6 +21,9 @@
 //!   the dequeue pipeline to reject non-geofeed payloads before storing them.
 //! - [`shutdown`] — the cooperative [`shutdown::Shutdown`] flag and termination
 //!   signal handler that let a long-running worker drain gracefully on SIGTERM.
+//! - [`taskrun`] — run-history recording over [`db::task_runs`]: each binary
+//!   publishes a summary row, and `nro-enqueue` reads `nro-dequeue`'s live
+//!   state to gate itself on the worker being idle.
 //! - [`cli`] — shared plumbing (HTTP client, one-shot fetch, streaming
 //!   download, exit-code wrapper) reused by every binary so they stay thin.
 
@@ -31,3 +34,4 @@ pub mod nro_dequeue;
 pub mod nro_queue;
 pub mod psl;
 pub mod shutdown;
+pub mod taskrun;

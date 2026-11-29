@@ -17,14 +17,18 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
+use db::task_runs;
 use support_bin::cli::{fetch_text, http_client, run_or_exit};
 use support_bin::psl::{
     PSL_URL, RDAP_BOOTSTRAP_URL, extract_icann, filter_by_rdap, filter_entries, rdap_publication,
     rdap_tlds, render, render_icann_psl, render_rdap_tlds,
 };
+use support_bin::taskrun;
 
 /// How long to wait for the list download before giving up.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// The `task_runs` task name this binary records under.
+const TASK_NAME: &str = "psl-extract";
 
 /// Download the Public Suffix List and emit a compact ICANN-only suffix list.
 #[derive(Parser)]
@@ -54,6 +58,12 @@ struct Cli {
     /// Source URL of the IANA RDAP bootstrap file used to gate TLDs.
     #[arg(long, default_value = RDAP_BOOTSTRAP_URL)]
     rdap_url: String,
+
+    /// Days of this task's own completed/failed run history to keep; older
+    /// terminal runs are pruned at startup. Recording is best-effort: with no
+    /// `DATABASE_URL` configured the binary runs exactly as before.
+    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    keep_days: u64,
 }
 
 fn main() -> ExitCode {
@@ -61,8 +71,47 @@ fn main() -> ExitCode {
     run_or_exit("psl-extract", || run(&cli))
 }
 
-/// Run the download → extract → filter → render → write pipeline.
+/// Run the download → extract → filter → render → write pipeline, recording
+/// the outcome in `task_runs` best-effort (a no-op with no database).
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
+    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days);
+    match extract(cli) {
+        Ok(summary) => {
+            let detail = serde_json::json!({
+                "gated_entries": summary.gated,
+                "full_entries": summary.full,
+                "rdap_tlds": summary.tlds,
+                "dropped": summary.dropped,
+                "min_labels": cli.min_labels,
+                "source_version": summary.version,
+                "source_commit": summary.commit,
+                "rdap_published": summary.publication,
+            })
+            .to_string();
+            rec.finish(task_runs::status::COMPLETED, &detail, None);
+            Ok(())
+        }
+        Err(err) => {
+            rec.finish(task_runs::status::FAILED, "{}", Some(&err.to_string()));
+            Err(err)
+        }
+    }
+}
+
+/// The counts and provenance of a successful extract, for the run detail and
+/// the console report.
+struct Summary {
+    gated: usize,
+    full: usize,
+    tlds: usize,
+    dropped: usize,
+    version: String,
+    commit: String,
+    publication: String,
+}
+
+/// The download → extract → filter → render → write pipeline proper.
+fn extract(cli: &Cli) -> Result<Summary, Box<dyn std::error::Error>> {
     let client = http_client(HTTP_TIMEOUT)?;
 
     let dat = fetch_text(&client, &cli.url)?;
@@ -126,7 +175,16 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         cli.rdap_url
     );
     println!("  dropped by RDAP filter: {dropped}");
-    Ok(())
+
+    Ok(Summary {
+        gated: entries.len(),
+        full: full.len(),
+        tlds: tlds.len(),
+        dropped,
+        version: extracted.version.clone(),
+        commit: extracted.commit.clone(),
+        publication,
+    })
 }
 
 /// Create the parent directory if needed and write `text` to `path`.
