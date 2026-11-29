@@ -165,8 +165,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         })
         .to_string();
         // Best-effort: a failed record must not mask the refusal.
-        if let Err(err) =
-            taskrun::finish(&db, run_id, task_runs::status::FAILED, &detail, Some(&msg)).await
+        if let Err(err) = taskrun::finish(
+            &db,
+            run_id,
+            task_runs::TaskRunStatus::Failed,
+            &detail,
+            Some(&msg),
+        )
+        .await
         {
             eprintln!("nro-enqueue: failed to record refusal: {err}");
         }
@@ -200,7 +206,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "forced": cli.force,
     })
     .to_string();
-    taskrun::finish(&db, run_id, task_runs::status::COMPLETED, &detail, None).await?;
+    taskrun::finish(
+        &db,
+        run_id,
+        task_runs::TaskRunStatus::Completed,
+        &detail,
+        None,
+    )
+    .await?;
 
     println!(
         "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana; dequeue {})",
@@ -223,8 +236,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 /// original error the caller is about to return.
 async fn record_failure(db: &Db, run_id: i64, source: &Path, msg: &str) {
     let detail = serde_json::json!({ "source": source.display().to_string() }).to_string();
-    if let Err(err) =
-        taskrun::finish(db, run_id, task_runs::status::FAILED, &detail, Some(msg)).await
+    if let Err(err) = taskrun::finish(
+        db,
+        run_id,
+        task_runs::TaskRunStatus::Failed,
+        &detail,
+        Some(msg),
+    )
+    .await
     {
         eprintln!("nro-enqueue: failed to record failure: {err}");
     }

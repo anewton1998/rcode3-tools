@@ -259,7 +259,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "dry_run": cli.dry_run,
             })
             .to_string();
-            taskrun::finish(&db, run_id, task_runs::status::COMPLETED, &detail, None).await?;
+            taskrun::finish(
+                &db,
+                run_id,
+                task_runs::TaskRunStatus::Completed,
+                &detail,
+                None,
+            )
+            .await?;
             stats
         }
         Err(err) => {
@@ -267,7 +274,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             if let Err(rec_err) = taskrun::finish(
                 &db,
                 run_id,
-                task_runs::status::FAILED,
+                task_runs::TaskRunStatus::Failed,
                 "{}",
                 Some(&err.to_string()),
             )

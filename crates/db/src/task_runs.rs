@@ -21,21 +21,38 @@
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::FromRow;
+use sqlx::{FromRow, Type};
+use strum::{Display, EnumIter, EnumString};
 
 use crate::error::Result;
 use crate::pool::Db;
 
-/// Run lifecycle status values stored in `task_runs.status`.
-pub mod status {
+/// Run lifecycle status (the `task_runs.status` Postgres enum).
+///
+/// The `sqlx` mapping stores each variant as its lowercase name, matching the
+/// `task_run_status` enum in the migration; `strum` adds the string conversions
+/// (`Display` / `EnumString`) and `EnumIter` for exhaustive iteration.
+///
+/// Two run shapes share the table:
+/// - **One-shot tasks** (enqueue, download, extract) go
+///   `Running → Completed | Failed` around the work.
+/// - **Persistent workers** (`nro-dequeue` serve mode) keep a single live row
+///   that flips between `Running` (claimed work this round) and `Idle` (an
+///   empty round), bumping `heartbeat_at` every round. A crashed worker stops
+///   heartbeating, so `Idle` + a stale heartbeat is distinguishable from a
+///   genuinely idle one — which is exactly what [`worker_is_idle`] checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter)]
+#[sqlx(type_name = "task_run_status", rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum TaskRunStatus {
     /// Actively working (or a one-shot task in progress).
-    pub const RUNNING: &str = "running";
+    Running,
     /// A persistent worker's reported state after an empty claim round.
-    pub const IDLE: &str = "idle";
+    Idle,
     /// A one-shot task finished successfully.
-    pub const COMPLETED: &str = "completed";
+    Completed,
     /// A run that ended in failure.
-    pub const FAILED: &str = "failed";
+    Failed,
 }
 
 /// A recorded run of a support task.
@@ -45,8 +62,8 @@ pub struct TaskRun {
     pub id: i64,
     /// The task name this row belongs to (e.g. `nro-dequeue`).
     pub task: String,
-    /// Lifecycle status — see [`status`].
-    pub status: String,
+    /// Lifecycle status — see [`TaskRunStatus`].
+    pub status: TaskRunStatus,
     /// When the run started.
     pub started_at: DateTime<Utc>,
     /// Last time the run asserted liveness (status transition or worker round).
@@ -71,7 +88,7 @@ pub async fn start_run(db: &Db, task: &str) -> Result<i64> {
          RETURNING id",
     )
     .bind(task)
-    .bind(status::RUNNING)
+    .bind(TaskRunStatus::Running)
     .fetch_one(db.pool())
     .await?;
     Ok(id)
@@ -79,9 +96,9 @@ pub async fn start_run(db: &Db, task: &str) -> Result<i64> {
 
 /// Bump `heartbeat_at` to `now()` and move the run to `status`.
 ///
-/// A persistent worker calls this every round with [`status::IDLE`] after an
-/// empty claim and [`status::RUNNING`] after a productive one; the heartbeat
-/// is what lets observers tell "idle" apart from "dead".
+/// A persistent worker calls this every round with [`TaskRunStatus::Idle`] after
+/// an empty claim and [`TaskRunStatus::Running`] after a productive one; the
+/// heartbeat is what lets observers tell "idle" apart from "dead".
 ///
 /// The update is guarded by `finished_at IS NULL`: a late or retried heartbeat
 /// can never resurrect a run that has already reached a terminal state.
@@ -89,7 +106,7 @@ pub async fn start_run(db: &Db, task: &str) -> Result<i64> {
 /// # Errors
 ///
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
-pub async fn heartbeat(db: &Db, run_id: i64, status: &str) -> Result<()> {
+pub async fn heartbeat(db: &Db, run_id: i64, status: TaskRunStatus) -> Result<()> {
     sqlx::query(
         "UPDATE task_runs
          SET status = $2, heartbeat_at = now()
@@ -115,7 +132,7 @@ pub async fn heartbeat(db: &Db, run_id: i64, status: &str) -> Result<()> {
 pub async fn finish_run(
     db: &Db,
     run_id: i64,
-    status: &str,
+    status: TaskRunStatus,
     detail_json: &str,
     error: Option<&str>,
 ) -> Result<()> {
@@ -205,7 +222,7 @@ pub async fn latest_run_idle(
          ) t",
     )
     .bind(task)
-    .bind(status::IDLE)
+    .bind(TaskRunStatus::Idle)
     .bind(stale_secs)
     .fetch_optional(db.pool())
     .await?;
@@ -221,7 +238,7 @@ pub async fn latest_run_idle(
 struct IdleRow {
     id: i64,
     task: String,
-    status: String,
+    status: TaskRunStatus,
     started_at: DateTime<Utc>,
     heartbeat_at: DateTime<Utc>,
     finished_at: Option<DateTime<Utc>>,
@@ -265,7 +282,7 @@ pub async fn worker_is_idle(db: &Db, task: &str, max_stale: Duration) -> Result<
          LIMIT 1",
     )
     .bind(task)
-    .bind(status::IDLE)
+    .bind(TaskRunStatus::Idle)
     .bind(stale_secs)
     .fetch_optional(db.pool())
     .await?;
@@ -290,8 +307,8 @@ pub async fn prune_terminal(db: &Db, task: &str, older_than: Duration) -> Result
            AND finished_at < now() - make_interval(secs => $4::double precision)",
     )
     .bind(task)
-    .bind(status::COMPLETED)
-    .bind(status::FAILED)
+    .bind(TaskRunStatus::Completed)
+    .bind(TaskRunStatus::Failed)
     .bind(secs)
     .execute(db.pool())
     .await?;

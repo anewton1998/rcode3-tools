@@ -79,7 +79,7 @@ async fn re_enqueue_same_dedup_key_is_a_noop() {
     let counts = queue::count_by_status(&ctx.db, TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Pending), Some(&1));
 }
 
 #[tokio::test]
@@ -172,7 +172,7 @@ async fn mark_failed_requeues_until_max_then_fails() {
     let counts = queue::count_by_status(&ctx.db, TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("failed"), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Failed), Some(&1));
 }
 
 #[tokio::test]
@@ -195,7 +195,7 @@ async fn release_returns_running_jobs_to_pending() {
     let counts = queue::count_by_status(&ctx.db, TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&2));
+    assert_eq!(counts.get(&queue::JobStatus::Pending), Some(&2));
 }
 
 #[tokio::test]
@@ -215,8 +215,8 @@ async fn peek_does_not_change_status() {
     let counts = queue::count_by_status(&ctx.db, TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&1));
-    assert_eq!(counts.get("running"), None);
+    assert_eq!(counts.get(&queue::JobStatus::Pending), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Running), None);
 }
 
 #[tokio::test]

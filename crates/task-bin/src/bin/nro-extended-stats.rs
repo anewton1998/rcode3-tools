@@ -83,7 +83,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "downloaded": stamp,
             })
             .to_string();
-            rec.finish(task_runs::status::COMPLETED, &detail, None);
+            rec.finish(task_runs::TaskRunStatus::Completed, &detail, None);
             println!(
                 "wrote {bytes} bytes to {} (source {}, downloaded {stamp})",
                 out_path.display(),
@@ -92,7 +92,11 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             Ok(())
         }
         Err(err) => {
-            rec.finish(task_runs::status::FAILED, "{}", Some(&err.to_string()));
+            rec.finish(
+                task_runs::TaskRunStatus::Failed,
+                "{}",
+                Some(&err.to_string()),
+            );
             Err(err)
         }
     }

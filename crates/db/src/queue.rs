@@ -17,10 +17,31 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::FromRow;
+use sqlx::{FromRow, Type};
+use strum::{Display, EnumIter, EnumString};
 
 use crate::error::Result;
 use crate::pool::Db;
+
+/// Lifecycle status of a queued job (the `queue_jobs.status` Postgres enum).
+///
+/// The `sqlx` mapping stores each variant as its lowercase name, matching the
+/// `job_status` enum created in the migration; `strum` adds the string
+/// conversions (`Display` / `EnumString`) and `EnumIter` for exhaustive
+/// iteration (e.g. dashboards).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter)]
+#[sqlx(type_name = "job_status", rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum JobStatus {
+    /// Waiting to be claimed.
+    Pending,
+    /// Claimed by a worker (holds a lease).
+    Running,
+    /// Completed successfully.
+    Done,
+    /// Attempts exhausted; terminal failure.
+    Failed,
+}
 
 /// A claimed or peeked queue row.
 #[derive(Debug, Clone, FromRow)]
@@ -276,9 +297,9 @@ pub async fn mark_failed(
     error: &str,
 ) -> Result<JobOutcome> {
     let retry_secs = retry_after.as_secs_f64();
-    let status: String = sqlx::query_scalar(
+    let status: JobStatus = sqlx::query_scalar(
         "UPDATE queue_jobs
-         SET status = CASE WHEN attempts >= $2 THEN 'failed' ELSE 'pending' END,
+         SET status = (CASE WHEN attempts >= $2 THEN 'failed' ELSE 'pending' END)::job_status,
              locked_until = CASE
                  WHEN attempts >= $2 THEN NULL
                  ELSE now() + make_interval(secs => $3::double precision)
@@ -295,7 +316,7 @@ pub async fn mark_failed(
     .fetch_one(db.pool())
     .await?;
 
-    Ok(if status == "failed" {
+    Ok(if status == JobStatus::Failed {
         JobOutcome::Failed
     } else {
         JobOutcome::Requeued
@@ -355,8 +376,8 @@ pub async fn release(db: &Db, ids: &[i64]) -> Result<u64> {
 /// # Errors
 ///
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
-pub async fn count_by_status(db: &Db, topic: &str) -> Result<HashMap<String, i64>> {
-    let rows: Vec<(String, i64)> =
+pub async fn count_by_status(db: &Db, topic: &str) -> Result<HashMap<JobStatus, i64>> {
+    let rows: Vec<(JobStatus, i64)> =
         sqlx::query_as("SELECT status, COUNT(*) FROM queue_jobs WHERE topic = $1 GROUP BY status")
             .bind(topic)
             .fetch_all(db.pool())

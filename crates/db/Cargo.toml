@@ -27,6 +27,10 @@ ipnet = "2"
 # Runtime queries only (no compile-time DATABASE_URL needed). rustls TLS keeps the
 # workspace off native-tls/openssl for this crate. `ipnet` adds the inet mapping.
 sqlx = { workspace = true, features = ["ipnet"] }
+# String <-> enum conversion for the Postgres enum column types (Display,
+# EnumString, AsRefStr, EnumIter). The DB mapping itself is `sqlx::Type`; strum
+# adds the human-facing conversions used at API boundaries and in tests.
+strum = { workspace = true }
 # Structured logging for connect/migrate lifecycle events.
 tracing = { workspace = true }
 # Domain error enum (mirrors the workspace's thiserror-based error style).

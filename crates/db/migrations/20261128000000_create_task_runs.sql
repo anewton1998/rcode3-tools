@@ -18,10 +18,14 @@
 --
 -- No `IF NOT EXISTS`: sqlx tracks applied migrations and runs each file once.
 
+-- Lifecycle of a task run. Mirrors the Rust `task_runs::TaskRunStatus` enum
+-- (`#[sqlx(rename_all = "lowercase")]`).
+CREATE TYPE task_run_status AS ENUM ('running', 'idle', 'completed', 'failed');
+
 CREATE TABLE task_runs (
     id           bigserial     PRIMARY KEY,
     task         text          NOT NULL,
-    status       text          NOT NULL DEFAULT 'running',
+    status       task_run_status NOT NULL DEFAULT 'running',
     started_at   timestamptz   NOT NULL DEFAULT now(),
     heartbeat_at timestamptz   NOT NULL DEFAULT now(),
     finished_at  timestamptz,

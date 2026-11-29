@@ -62,13 +62,13 @@ pub async fn worker_state(
     };
     // Display-only age; the verdict above is computed by Postgres.
     let age_secs = (Utc::now() - run.heartbeat_at).num_seconds().max(0);
-    let description = match run.status.as_str() {
-        task_runs::status::IDLE if !idle => format!(
+    let description = match run.status {
+        task_runs::TaskRunStatus::Idle if !idle => format!(
             "idle but heartbeat stale ({age_secs}s > {}s)",
             max_stale.as_secs()
         ),
-        task_runs::status::IDLE => format!("idle ({age_secs}s ago)"),
-        task_runs::status::RUNNING => format!("draining (heartbeat {age_secs}s ago)"),
+        task_runs::TaskRunStatus::Idle => format!("idle ({age_secs}s ago)"),
+        task_runs::TaskRunStatus::Running => format!("draining (heartbeat {age_secs}s ago)"),
         other => format!("last run {other}"),
     };
     Ok(WorkerState { idle, description })
@@ -110,7 +110,7 @@ pub async fn start(db: &Db, task: &str, keep_days: u64) -> db::Result<i64> {
 pub async fn finish(
     db: &Db,
     run_id: i64,
-    status: &str,
+    status: task_runs::TaskRunStatus,
     detail_json: &str,
     error: Option<&str>,
 ) -> db::Result<()> {
@@ -186,7 +186,7 @@ impl SyncRecorder {
     /// async context, where `block_on` would panic. A no-op if recording was
     /// disabled at `begin`. A failed terminal write is logged, not surfaced —
     /// recording must never change the binary's exit status.
-    pub fn finish(self, status: &str, detail_json: &str, error: Option<&str>) {
+    pub fn finish(self, status: task_runs::TaskRunStatus, detail_json: &str, error: Option<&str>) {
         let Self { rt, db, run_id } = self;
         let (Some(rt), Some(db), Some(run_id)) = (rt, db, run_id) else {
             return;

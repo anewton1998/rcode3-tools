@@ -34,7 +34,7 @@ async fn enqueue_counts_skips_and_inserts() {
     let counts = db::queue::count_by_status(&ctx.db, nro_queue::NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&2));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&2));
 }
 
 #[tokio::test]
@@ -54,7 +54,7 @@ async fn re_enqueue_same_lines_is_deduped() {
     let counts = db::queue::count_by_status(&ctx.db, nro_queue::NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&2));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&2));
 }
 
 #[tokio::test]
@@ -78,7 +78,7 @@ async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
     let counts = db::queue::count_by_status(&ctx.db, nro_queue::NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&3));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&3));
 }
 
 #[tokio::test]
@@ -98,7 +98,7 @@ async fn refresh_salt_requeues_seen_lines() {
     let counts = db::queue::count_by_status(&ctx.db, nro_queue::NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&4));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&4));
 }
 
 #[tokio::test]

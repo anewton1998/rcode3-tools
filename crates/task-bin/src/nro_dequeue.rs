@@ -42,7 +42,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
 
-use db::{Db, geofeed, queue, results, task_runs};
+use db::{Db, geofeed, queue, results, results::Registry, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
@@ -103,7 +103,7 @@ pub enum ItemKind {
     /// An IPv4 or IPv6 delegation record.
     Ip {
         /// The RIR registry field (rate-limit / bucket key).
-        registry: String,
+        registry: Registry,
         /// The start address parsed from the record.
         addr: IpAddr,
     },
@@ -113,6 +113,10 @@ pub enum ItemKind {
 ///
 /// Field layout (extended stats): `registry|country|type|start|count|…`, so
 /// the type is field 2 and the start address is field 3.
+///
+/// The registry (field 0) must parse to a known [`Registry`]; a record whose
+/// registry is not one of the five RIRs is treated as `Skip` (it cannot be
+/// stored against the `rir_registry` enum column).
 pub fn classify_line(line: &str) -> ItemKind {
     if should_skip_line(line) {
         return ItemKind::Skip;
@@ -121,7 +125,9 @@ pub fn classify_line(line: &str) -> ItemKind {
     if fields.len() < 4 {
         return ItemKind::Skip;
     }
-    let registry = fields[0].to_string();
+    let Ok(registry) = fields[0].parse::<Registry>() else {
+        return ItemKind::Skip;
+    };
     match fields[2] {
         "asn" | "autnum" => ItemKind::Asn,
         "ipv4" => match fields[3].parse::<Ipv4Addr>() {
@@ -262,8 +268,8 @@ pub struct DequeueConfig {
     /// reporting.
     ///
     /// When set, each round bumps the row's heartbeat and flips its status:
-    /// [`task_runs::status::IDLE`] after an empty claim,
-    /// [`task_runs::status::RUNNING`] after a productive one. This is the
+    /// [`task_runs::TaskRunStatus::Idle`] after an empty claim,
+    /// [`task_runs::TaskRunStatus::Running`] after a productive one. This is the
     /// signal `nro-enqueue` reads to decide whether the worker has drained.
     pub run_id: Option<i64>,
 }
@@ -323,7 +329,7 @@ pub async fn dequeue_all(
             if jobs.is_empty() {
                 // Report the empty round before parking, so an observer sees
                 // `idle` during the poll sleep rather than a stale `running`.
-                heartbeat(db, config, task_runs::status::IDLE).await;
+                heartbeat(db, config, task_runs::TaskRunStatus::Idle).await;
                 match config.idle_poll {
                     // Serve mode: idle one poll interval, but wake the instant
                     // shutdown is requested; the loop-top check then breaks out.
@@ -341,7 +347,7 @@ pub async fn dequeue_all(
             // A productive round: re-assert `running` (we may have been `idle`
             // on the previous round) so the worker never looks idle while it
             // still has work in hand.
-            heartbeat(db, config, task_runs::status::RUNNING).await;
+            heartbeat(db, config, task_runs::TaskRunStatus::Running).await;
             // Advance the cursor to the last partition served this round.
             start_after = jobs.last().map(|j| j.partition_key.clone());
 
@@ -377,7 +383,7 @@ pub async fn dequeue_all(
                         // consumes no token): if shutdown lands while parked,
                         // release this job and stop rather than starting the query.
                         tokio::select! {
-                            _ = limiter.wait_for(&registry) => {}
+                            _ = limiter.wait_for(registry.as_ref()) => {}
                             _ = shutdown.wait() => {
                                 to_release.push(job.id);
                                 continue;
@@ -391,7 +397,7 @@ pub async fn dequeue_all(
                         // — otherwise a long drain looks like a crash to an
                         // observer watching the idle gate.
                         if stats.processed % HEARTBEAT_EVERY == 0 {
-                            heartbeat(db, config, task_runs::status::RUNNING).await;
+                            heartbeat(db, config, task_runs::TaskRunStatus::Running).await;
                         }
                         // Finish the current item: past the cancellable waits we let
                         // the (network-bounded) query + store run to completion,
@@ -400,7 +406,7 @@ pub async fn dequeue_all(
                             db,
                             job.id,
                             addr,
-                            &registry,
+                            registry,
                             client,
                             store,
                             geofeed_client,
@@ -481,12 +487,12 @@ const HEARTBEAT_EVERY: usize = 16;
 ///
 /// A heartbeat failure is logged and swallowed: losing the dashboard signal must
 /// never abort a drain that is otherwise making progress.
-async fn heartbeat(db: &Db, config: &DequeueConfig, status: &str) {
+async fn heartbeat(db: &Db, config: &DequeueConfig, status: task_runs::TaskRunStatus) {
     let Some(run_id) = config.run_id else {
         return;
     };
     if let Err(err) = task_runs::heartbeat(db, run_id, status).await {
-        tracing::warn!(%err, status, "dequeue heartbeat failed; continuing");
+        tracing::warn!(%err, %status, "dequeue heartbeat failed; continuing");
     }
 }
 
@@ -512,7 +518,7 @@ async fn process_item(
     db: &Db,
     job_id: i64,
     addr: IpAddr,
-    registry: &str,
+    registry: Registry,
     client: &RdapClient,
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
@@ -663,14 +669,14 @@ mod tests {
         assert_eq!(
             classify_line(v4),
             ItemKind::Ip {
-                registry: "apnic".to_string(),
+                registry: Registry::Apnic,
                 addr: IpAddr::V4(Ipv4Addr::new(1, 0, 0, 0)),
             }
         );
         assert_eq!(
             classify_line(v6),
             ItemKind::Ip {
-                registry: "ripencc".to_string(),
+                registry: Registry::Ripencc,
                 addr: IpAddr::V6("2001:db8::".parse().unwrap()),
             }
         );

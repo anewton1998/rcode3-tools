@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use db::task_runs::{self, status};
+use db::task_runs::{self, TaskRunStatus};
 use db::testutil::fresh_db;
 use task_bin::taskrun::{self, WorkerState};
 
@@ -51,7 +51,7 @@ async fn worker_state_fresh_idle_is_idle() {
     // GIVEN a worker that just reported idle
     let ctx = fresh_db().await;
     let id = task_runs::start_run(&ctx.db, WORKER).await.expect("start");
-    task_runs::heartbeat(&ctx.db, id, status::IDLE)
+    task_runs::heartbeat(&ctx.db, id, TaskRunStatus::Idle)
         .await
         .expect("heartbeat");
     // WHEN its state is read with a generous window
@@ -73,7 +73,7 @@ async fn worker_state_stale_idle_is_not_idle() {
     // the staleness window so its heartbeat ages out)
     let ctx = fresh_db().await;
     let id = task_runs::start_run(&ctx.db, WORKER).await.expect("start");
-    task_runs::heartbeat(&ctx.db, id, status::IDLE)
+    task_runs::heartbeat(&ctx.db, id, TaskRunStatus::Idle)
         .await
         .expect("heartbeat");
     tokio::time::sleep(Duration::from_millis(1_100)).await;
@@ -100,7 +100,7 @@ async fn start_prunes_old_terminal_runs() {
     let old = task_runs::start_run(&ctx.db, WORKER)
         .await
         .expect("start old");
-    task_runs::finish_run(&ctx.db, old, status::COMPLETED, "{}", None)
+    task_runs::finish_run(&ctx.db, old, TaskRunStatus::Completed, "{}", None)
         .await
         .expect("finish old");
     // WHEN a new run is started with retention

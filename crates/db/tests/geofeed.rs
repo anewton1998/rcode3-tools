@@ -5,7 +5,7 @@
 use std::net::IpAddr;
 
 use db::geofeed::{self, NewGeofeedEntry};
-use db::results;
+use db::results::{self, Registry};
 use db::testutil::{TestDb, fresh_db};
 use ipnet::IpNet;
 
@@ -21,7 +21,7 @@ fn entry(prefix: &str, line: i64) -> NewGeofeedEntry {
 }
 
 async fn seed_result(ctx: &TestDb, addr: IpAddr) {
-    results::upsert_rdap_result(&ctx.db, addr, "test", None, None, "{}", None, None)
+    results::upsert_rdap_result(&ctx.db, addr, Registry::Arin, None, None, "{}", None, None)
         .await
         .expect("seed result");
 }
@@ -211,7 +211,7 @@ async fn combined_tx_stores_result_and_entries_atomically() {
     results::upsert_rdap_result_tx(
         &mut tx,
         addr,
-        "arin",
+        Registry::Arin,
         Some(7),
         None,
         "{}",

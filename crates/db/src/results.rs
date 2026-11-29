@@ -13,10 +13,37 @@ use std::net::IpAddr;
 
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
-use sqlx::{Executor, FromRow, Postgres, Transaction};
+use sqlx::{Executor, FromRow, Postgres, Transaction, Type};
+use strum::{AsRefStr, Display, EnumIter, EnumString};
 
 use crate::error::Result;
 use crate::pool::Db;
+
+/// A Regional Internet Registry that serves RDAP (the `rdap_results.registry`
+/// Postgres enum).
+///
+/// The `sqlx` mapping stores each variant as its lowercase RIR handle, matching
+/// the `rir_registry` enum in the migration. `strum`'s `EnumString` parses the
+/// handle as it appears in the NRO delegated-stats feed (note `ripencc`), and
+/// `AsRefStr` lets callers key rate-limit buckets by the handle without an
+/// allocation.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter, AsRefStr,
+)]
+#[sqlx(type_name = "rir_registry", rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum Registry {
+    /// American Registry for Internet Numbers.
+    Arin,
+    /// Réseaux IP Européens Network Coordination Centre.
+    Ripencc,
+    /// Asia-Pacific Network Information Centre.
+    Apnic,
+    /// Latin American and Caribbean Internet Addresses Registry.
+    Lacnic,
+    /// African Network Information Center.
+    Afrinic,
+}
 
 /// A stored RDAP result (latest per address).
 #[derive(Debug, Clone)]
@@ -24,7 +51,7 @@ pub struct RdapResult {
     /// The queried address.
     pub address: IpAddr,
     /// The RIR registry that served it.
-    pub registry: String,
+    pub registry: Registry,
     /// The queue job that last wrote this row, if recorded.
     pub job_id: Option<i64>,
     /// The request URI the response came from, if known.
@@ -44,7 +71,7 @@ pub struct RdapResult {
 #[derive(Debug, FromRow)]
 struct RdapRow {
     address: IpNet,
-    registry: String,
+    registry: Registry,
     job_id: Option<i64>,
     request_url: Option<String>,
     response: String,
@@ -74,7 +101,7 @@ impl RdapRow {
 async fn upsert_exec<'e, Ex>(
     exec: Ex,
     address: IpAddr,
-    registry: &str,
+    registry: Registry,
     job_id: Option<i64>,
     request_url: Option<&str>,
     response_json: &str,
@@ -120,7 +147,7 @@ where
 pub async fn upsert_rdap_result(
     db: &Db,
     address: IpAddr,
-    registry: &str,
+    registry: Registry,
     job_id: Option<i64>,
     request_url: Option<&str>,
     response_json: &str,
@@ -151,7 +178,7 @@ pub async fn upsert_rdap_result(
 pub async fn upsert_rdap_result_tx(
     tx: &mut Transaction<'_, Postgres>,
     address: IpAddr,
-    registry: &str,
+    registry: Registry,
     job_id: Option<i64>,
     request_url: Option<&str>,
     response_json: &str,

@@ -99,8 +99,8 @@ async fn dry_run_counts_and_restores_the_queue() {
     let counts = db::queue::count_by_status(&ctx.db, NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&3));
-    assert_eq!(counts.get("done"), None);
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&3));
+    assert_eq!(counts.get(&db::queue::JobStatus::Done), None);
 }
 
 #[tokio::test]
@@ -145,7 +145,7 @@ async fn max_items_releases_the_remainder() {
     let counts = db::queue::count_by_status(&ctx.db, NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&2));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&2));
 }
 
 #[tokio::test]
@@ -196,7 +196,7 @@ async fn real_query_stores_a_result() {
         .await
         .expect("get result")
         .expect("result present");
-    assert_eq!(stored.registry, "apnic");
+    assert_eq!(stored.registry, db::results::Registry::Apnic);
 }
 
 #[tokio::test]
@@ -251,8 +251,8 @@ async fn graceful_shutdown_releases_unstarted_jobs() {
     let counts = db::queue::count_by_status(&ctx.db, NRO_TOPIC)
         .await
         .expect("counts");
-    assert_eq!(counts.get("pending"), Some(&3));
-    assert_eq!(counts.get("running"), None);
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&3));
+    assert_eq!(counts.get(&db::queue::JobStatus::Running), None);
     // AND in dry-run nothing was queried or stored regardless of how many were seen.
     assert_eq!(stats.queried, 0);
     assert_eq!(stats.saved, 0);
@@ -289,7 +289,7 @@ async fn heartbeat_reports_idle_on_empty_queue() {
         .await
         .expect("latest")
         .expect("present");
-    assert_eq!(run.status, db::task_runs::status::IDLE);
+    assert_eq!(run.status, db::task_runs::TaskRunStatus::Idle);
 }
 
 #[tokio::test]
@@ -331,6 +331,6 @@ async fn heartbeat_reports_idle_after_draining() {
         .await
         .expect("latest")
         .expect("present");
-    assert_eq!(run.status, db::task_runs::status::IDLE);
+    assert_eq!(run.status, db::task_runs::TaskRunStatus::Idle);
     assert!(run.heartbeat_at >= run.started_at);
 }

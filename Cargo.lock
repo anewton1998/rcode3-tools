@@ -803,6 +803,7 @@ dependencies = [
  "dotenvy",
  "ipnet",
  "sqlx",
+ "strum",
  "testcontainers",
  "testcontainers-modules",
  "thiserror",

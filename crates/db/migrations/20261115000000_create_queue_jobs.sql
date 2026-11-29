@@ -14,13 +14,18 @@
 --
 -- No `IF NOT EXISTS`: sqlx tracks applied migrations and runs each file once.
 
+-- Lifecycle of a queued job. Mirrors the Rust `queue::JobStatus` enum
+-- (`#[sqlx(rename_all = "lowercase")]`), so the variant names here are the
+-- canonical wire values.
+CREATE TYPE job_status AS ENUM ('pending', 'running', 'done', 'failed');
+
 CREATE TABLE queue_jobs (
     id            bigserial     PRIMARY KEY,
     topic         text          NOT NULL,
     payload       text          NOT NULL,
     partition_key text          NOT NULL DEFAULT '',
     dedup_key     text,
-    status        text          NOT NULL DEFAULT 'pending',
+    status        job_status    NOT NULL DEFAULT 'pending',
     attempts      integer       NOT NULL DEFAULT 0,
     locked_until  timestamptz,
     last_error    text,

@@ -4,7 +4,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use db::results::{self, RdapResult};
+use db::results::{self, RdapResult, Registry};
 use db::testutil::fresh_db;
 
 #[tokio::test]
@@ -16,7 +16,7 @@ async fn upsert_then_get_roundtrips_an_ipv4() {
     results::upsert_rdap_result(
         &ctx.db,
         addr,
-        "arin",
+        Registry::Arin,
         Some(42),
         Some("https://rdap.example/ip/192.0.2.10"),
         r#"{"objectClassName":"ip network"}"#,
@@ -31,7 +31,7 @@ async fn upsert_then_get_roundtrips_an_ipv4() {
         .expect("present");
     // THEN the inet column round-trips to the same address and fields persist
     assert_eq!(got.address, addr);
-    assert_eq!(got.registry, "arin");
+    assert_eq!(got.registry, Registry::Arin);
     assert_eq!(got.job_id, Some(42));
     assert_eq!(
         got.geofeed_href.as_deref(),
@@ -46,16 +46,25 @@ async fn upsert_roundtrips_an_ipv6() {
     let ctx = fresh_db().await;
     let addr: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
     // WHEN a v6 result is stored and read back
-    results::upsert_rdap_result(&ctx.db, addr, "ripencc", None, None, "{}", None, None)
-        .await
-        .expect("upsert v6");
+    results::upsert_rdap_result(
+        &ctx.db,
+        addr,
+        Registry::Ripencc,
+        None,
+        None,
+        "{}",
+        None,
+        None,
+    )
+    .await
+    .expect("upsert v6");
     let got = results::get_rdap_result(&ctx.db, addr)
         .await
         .expect("get")
         .expect("present");
     // THEN the address survives the inet round-trip
     assert_eq!(got.address, addr);
-    assert_eq!(got.registry, "ripencc");
+    assert_eq!(got.registry, Registry::Ripencc);
 }
 
 #[tokio::test]
@@ -66,7 +75,7 @@ async fn upsert_overwrites_latest_per_address() {
     results::upsert_rdap_result(
         &ctx.db,
         addr,
-        "old-reg",
+        Registry::Arin,
         Some(1),
         None,
         r#"{"v":1}"#,
@@ -79,7 +88,7 @@ async fn upsert_overwrites_latest_per_address() {
     results::upsert_rdap_result(
         &ctx.db,
         addr,
-        "new-reg",
+        Registry::Apnic,
         Some(2),
         Some("https://new/url"),
         r#"{"v":2}"#,
@@ -93,7 +102,7 @@ async fn upsert_overwrites_latest_per_address() {
         .await
         .expect("get")
         .expect("present");
-    assert_eq!(got.registry, "new-reg");
+    assert_eq!(got.registry, Registry::Apnic);
     assert_eq!(got.job_id, Some(2));
     assert_eq!(got.request_url.as_deref(), Some("https://new/url"));
     // jsonb normalises whitespace, so assert on content rather than exact text:
