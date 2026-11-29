@@ -29,8 +29,8 @@
 //! than the dequeue worker's `--idle-poll-secs`, or a healthy idle worker
 //! reads as crashed.
 //!
-//! The record classification lives in `support_bin::nro` and the DB-backed
-//! pipeline in `support_bin::nro_queue`; this binary is a thin CLI that resolves
+//! The record classification lives in `task_bin::nro` and the DB-backed
+//! pipeline in `task_bin::nro_queue`; this binary is a thin CLI that resolves
 //! the input file, connects the database and reports the result.
 
 use std::io::BufReader;
@@ -40,9 +40,9 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use clap::Parser;
 use db::{Db, task_runs};
-use support_bin::nro::{self, NRO_BASE_NAME, NroError};
-use support_bin::nro_queue::enqueue_stats;
-use support_bin::taskrun;
+use task_bin::nro::{self, NRO_BASE_NAME, NroError};
+use task_bin::nro_queue::enqueue_stats;
+use task_bin::taskrun;
 
 /// Default number of entries buffered per insert batch (one flush per batch).
 const DEFAULT_BATCH_SIZE: usize = 1000;
@@ -234,7 +234,7 @@ async fn record_failure(db: &Db, run_id: i64, source: &Path, msg: &str) {
 /// `2|nro|<date>|<serial>|…` first line), falling back to the file name
 /// plus its mtime so an in-place replaced file still yields a fresh salt.
 fn derive_source_serial(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let first = support_bin::cli::read_first_line(path)?;
+    let first = task_bin::cli::read_first_line(path)?;
     if nro::is_serial_line(&first)
         && let Some(serial) = first.split('|').nth(3)
         && !serial.is_empty()

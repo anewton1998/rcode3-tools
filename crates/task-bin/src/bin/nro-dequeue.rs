@@ -17,7 +17,7 @@
 //! behaviour.
 //!
 //! The classification, rate limiting and the async claim loop all live in
-//! `support_bin::nro_dequeue`; this binary is a thin CLI that wires up the
+//! `task_bin::nro_dequeue`; this binary is a thin CLI that wires up the
 //! clients, the database, the shutdown signal and the tracing subscriber.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -30,9 +30,9 @@ use db::{Db, task_runs};
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
-use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
-use support_bin::shutdown::{Shutdown, wait_for_termination};
-use support_bin::taskrun;
+use task_bin::nro_dequeue::{DequeueConfig, dequeue_all};
+use task_bin::shutdown::{Shutdown, wait_for_termination};
+use task_bin::taskrun;
 
 /// The `task_runs` task name this binary records under.
 const TASK_NAME: &str = "nro-dequeue";
@@ -115,7 +115,7 @@ struct Cli {
     claim_batch: i64,
 
     /// String appended to the RDAP client user-agent.
-    #[arg(long, default_value = "support-bin-nro-dequeue")]
+    #[arg(long, default_value = "task-bin-nro-dequeue")]
     user_agent_suffix: String,
 
     /// Resolve and schedule only — make no network calls and store no results;

@@ -52,7 +52,7 @@ jobs:
 
       - name: Test
         # `db/testutil` enables the testcontainers-backed `fresh_db()` helper the
-        # db and support-bin integration tests need (Docker socket is mounted above).
+        # db and task-bin integration tests need (Docker socket is mounted above).
         run: cargo test --workspace --features db/testutil
 
   # Each architecture is built natively (no QEMU) and pushed under a temporary

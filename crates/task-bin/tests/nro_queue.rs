@@ -1,7 +1,7 @@
 //! Integration tests for the DB-backed enqueue pipeline, against a real
-//! Postgres via `db::testutil`. Run with `cargo test -p support-bin` (Docker).
+//! Postgres via `db::testutil`. Run with `cargo test -p task-bin` (Docker).
 
-use support_bin::nro_queue::{self, EnqueueStats};
+use task_bin::nro_queue::{self, EnqueueStats};
 
 /// A fixture with one of each skipped record kind plus two RIR entries.
 const FIXTURE: &str = "2|nro|20261108|775178|19821213|20261108|+0000\n\

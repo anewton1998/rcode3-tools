@@ -1,4 +1,4 @@
-//! Shared plumbing for the `support-bin` CLI binaries.
+//! Shared plumbing for the `task-bin` CLI binaries.
 //!
 //! Each binary in `src/bin/` stays thin by leaning on these helpers instead of
 //! re-implementing them: a blocking HTTP client builder, a one-shot text fetcher
@@ -128,7 +128,7 @@ mod tests {
     /// Write `content` to a uniquely-named temp file and return its path.
     fn temp_file(content: &[u8]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "support-bin-cli-test-{}-{}",
+            "task-bin-cli-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

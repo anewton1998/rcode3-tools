@@ -187,7 +187,7 @@ docker run -d --env-file .env -p 8080:8080 ghcr.io/<owner>/rcode3-tools:latest
 ```
 
 **Cron** — the image ships [supercronic](https://github.com/aptible/supercronic)
-and the `support-bin` job binaries (`/app/bin/{nro-enqueue,nro-dequeue,psl-extract,nro-extended-stats}`).
+and the `task-bin` job binaries (`/app/bin/{nro-enqueue,nro-dequeue,psl-extract,nro-extended-stats}`).
 Launch a second container from the same tag with supercronic as the command:
 
 ```sh

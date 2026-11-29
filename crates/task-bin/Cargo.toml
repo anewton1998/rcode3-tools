@@ -1,9 +1,9 @@
 [package]
-name = "support-bin"
+name = "task-bin"
 version.workspace = true
 edition.workspace = true
 
-# Support binaries for the rcode3-tools workspace. The library half (src/lib.rs)
+# Task binaries for the rcode3-tools workspace. The library half (src/lib.rs)
 # holds the pure logic + shared CLI plumbing; each binary is auto-discovered from
 # src/bin/<name>.rs, so adding a new tool needs no Cargo.toml changes.
 

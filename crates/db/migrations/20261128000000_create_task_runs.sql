@@ -1,4 +1,4 @@
--- Run-history / dashboard table for the support-bin task binaries.
+-- Run-history / dashboard table for the task-bin task binaries.
 --
 -- One row per run of a named task ('nro-enqueue', 'nro-dequeue', ...):
 --   * `task`          — the binary/task name; the dashboard groups by it.

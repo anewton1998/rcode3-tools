@@ -292,11 +292,11 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "hits the network; run explicitly with `cargo test -p support-bin -- --ignored`"]
+    #[ignore = "hits the network; run explicitly with `cargo test -p task-bin -- --ignored`"]
     fn downloads_and_validates_the_real_extended_stats() {
         // GIVEN a uniquely-named temp output dir and the live NRO extended stats
         let dir = TempDir(std::env::temp_dir().join(format!(
-            "support-bin-nro-stats-test-{}-{}",
+            "task-bin-nro-stats-test-{}-{}",
             std::process::id(),
             Utc::now().timestamp_nanos_opt().unwrap_or_default()
         )));

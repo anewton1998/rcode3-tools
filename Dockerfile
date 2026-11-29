@@ -20,7 +20,7 @@ ARG TARGETARCH
 # `ring`, which compiles C for wasm32-unknown-unknown; cc-rs defaults to `clang`
 # for that target (gcc cannot target wasm32). ring uses `-nostdlibinc`, so no
 # wasm32 sysroot is required beyond clang's built-in WebAssembly backend.
-# perl + make are needed because support-bin's icann-rdap-client pulls
+# perl + make are needed because task-bin's icann-rdap-client pulls
 # openssl-sys (native-tls-vendored), which builds OpenSSL from source and
 # requires full perl (FindBin) + make.
 RUN apt-get update \
@@ -47,9 +47,9 @@ WORKDIR /app
 # static/wasm is gitignored, so build.rs regenerates it deterministically here.
 COPY . .
 
-# support-bin provides the queue binaries: the cron jobs (nro-enqueue,
+# task-bin provides the queue binaries: the cron jobs (nro-enqueue,
 # psl-extract, nro-extended-stats) and the dequeue worker (nro-dequeue).
-RUN cargo build --release -p rcode3-gateway -p support-bin
+RUN cargo build --release -p rcode3-gateway -p task-bin
 
 # Fetch the pinned supercronic release for this architecture. Upstream publishes
 # SHA1 checksums in the release notes; verify before installing. The binary is a

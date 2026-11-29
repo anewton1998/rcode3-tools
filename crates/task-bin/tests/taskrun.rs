@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use db::task_runs::{self, status};
 use db::testutil::fresh_db;
-use support_bin::taskrun::{self, WorkerState};
+use task_bin::taskrun::{self, WorkerState};
 
 const WORKER: &str = "nro-dequeue";
 

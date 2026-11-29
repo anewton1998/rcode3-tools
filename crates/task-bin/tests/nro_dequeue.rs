@@ -1,5 +1,5 @@
 //! Integration tests for the DB-backed dequeue pipeline, against a real
-//! Postgres via `db::testutil`. Run with `cargo test -p support-bin` (Docker).
+//! Postgres via `db::testutil`. Run with `cargo test -p task-bin` (Docker).
 //!
 //! The dry-run tests exercise the claim / classify / release path with no
 //! network. The real-RDAP test is `#[ignore]`d (it hits the live internet).
@@ -8,9 +8,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, create_client};
-use support_bin::nro_dequeue::{DequeueConfig, dequeue_all};
-use support_bin::nro_queue::NRO_TOPIC;
-use support_bin::shutdown::Shutdown;
+use task_bin::nro_dequeue::{DequeueConfig, dequeue_all};
+use task_bin::nro_queue::NRO_TOPIC;
+use task_bin::shutdown::Shutdown;
 
 /// Build the RDAP + geofeed clients the dequeue needs (unused in dry-run).
 fn build_clients() -> (

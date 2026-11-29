@@ -17,7 +17,7 @@ members = [
     "crates/ui-components",
     "crates/rdap-wasm",
     "crates/dns-wasm",
-    "crates/support-bin",
+    "crates/task-bin",
     "crates/db",
     "apps/rdap-explorer",
     "apps/dns-explorer",

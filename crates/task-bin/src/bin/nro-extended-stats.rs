@@ -15,8 +15,8 @@
 //! name consumers glob for.
 //!
 //! The pure logic (URL, filename stamp, payload guard) lives in the
-//! `support_bin::nro` library; the streaming download and first-line read are
-//! shared plumbing in `support_bin::cli`. This binary is a thin CLI over both.
+//! `task_bin::nro` library; the streaming download and first-line read are
+//! shared plumbing in `task_bin::cli`. This binary is a thin CLI over both.
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -24,9 +24,9 @@ use std::time::Duration;
 
 use clap::Parser;
 use db::task_runs;
-use support_bin::cli::{download_to_file, http_client, read_first_line, run_or_exit};
-use support_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
-use support_bin::taskrun;
+use task_bin::cli::{download_to_file, http_client, read_first_line, run_or_exit};
+use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
+use task_bin::taskrun;
 
 /// How long to wait for the ~57 MB download before giving up.
 const DEFAULT_TIMEOUT_SECS: u64 = 300;

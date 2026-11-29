@@ -8,7 +8,7 @@
 //! 3. the **RDAP-covered TLD set** — the positive signal for whether a TLD has
 //!    RDAP service (a TLD absent here, e.g. `de`, has none).
 //!
-//! The heavy lifting lives in the `support_bin` library; this binary is a thin CLI
+//! The heavy lifting lives in the `task_bin` library; this binary is a thin CLI
 //! that downloads the payloads, runs the extract/filter/render pipeline, and
 //! writes the results to disk for `include_str!` by a consuming crate.
 
@@ -18,12 +18,12 @@ use std::time::Duration;
 
 use clap::Parser;
 use db::task_runs;
-use support_bin::cli::{fetch_text, http_client, run_or_exit};
-use support_bin::psl::{
+use task_bin::cli::{fetch_text, http_client, run_or_exit};
+use task_bin::psl::{
     PSL_URL, RDAP_BOOTSTRAP_URL, extract_icann, filter_by_rdap, filter_entries, rdap_publication,
     rdap_tlds, render, render_icann_psl, render_rdap_tlds,
 };
-use support_bin::taskrun;
+use task_bin::taskrun;
 
 /// How long to wait for the list download before giving up.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
