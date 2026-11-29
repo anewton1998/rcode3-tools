@@ -6,6 +6,12 @@
 //! networks equal or contain this IP/CIDR" via `prefix >>= $1` (GiST
 //! `inet_ops`).
 //!
+//! Each row also carries a [`GeofeedClaim`] recording how the line's prefix
+//! relates to the IP network of the RDAP query that referenced the feed (its
+//! start–end range). [`classify_prefix`] computes it from the prefix and the
+//! optional query range; the caller (the dequeue) extracts the range from the
+//! RDAP response and assigns the claim before persisting.
+//!
 //! Writes go through [`replace_entries`], which deletes an address's existing
 //! entries and inserts the new set inside the caller's transaction — so the
 //! dequeue can make the result upsert and the entry refresh atomic. The same
@@ -16,16 +22,85 @@
 use std::net::IpAddr;
 
 use ipnet::IpNet;
-use sqlx::{FromRow, Postgres, Transaction};
+use sqlx::{FromRow, Postgres, Transaction, Type};
+use strum::{AsRefStr, Display, EnumIter, EnumString};
 
 use crate::error::Result;
 use crate::pool::Db;
+
+/// How a geofeed line's prefix relates to the IP network of the RDAP query
+/// that referenced the feed (the network object's start–end range).
+///
+/// Mirrors the `geofeed_claim` Postgres enum. The four cases partition the
+/// relationship between the line's network `prefix` and the query network
+/// `[qs, qe]`:
+///
+/// - [`GeofeedClaim::Contained`]: `prefix` lies wholly inside the query
+///   network (`ps >= qs && pe <= qe`).
+/// - [`GeofeedClaim::PartiallyOverclaimed`]: `prefix` overlaps the query
+///   network but spills outside it.
+/// - [`GeofeedClaim::Overclaimed`]: `prefix` lies wholly outside the query
+///   network (disjoint). An address-family mismatch lands here, since a v4
+///   network never overlaps a v6 one.
+/// - [`GeofeedClaim::NotApplicable`]: the referencing query is not an
+///   ip-network query, or its network range is absent/undeterminable, so no
+///   containment comparison is possible.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter, AsRefStr,
+)]
+#[sqlx(type_name = "geofeed_claim", rename_all = "snake_case")]
+#[strum(serialize_all = "snake_case")]
+pub enum GeofeedClaim {
+    /// The line's prefix is wholly inside the query network.
+    Contained,
+    /// The line's prefix overlaps the query network but extends outside it.
+    PartiallyOverclaimed,
+    /// The line's prefix is wholly outside the query network (disjoint).
+    Overclaimed,
+    /// No comparison is possible (the referencing query is not an ip network).
+    NotApplicable,
+}
+
+/// Classify `prefix` against the RDAP query network `[qs, qe]`.
+///
+/// `query` is the referencing RDAP query's network as a start/end address
+/// pair. `None` means the query is not an ip-network query (or its range is
+/// absent/undeterminable), yielding [`GeofeedClaim::NotApplicable`].
+///
+/// The comparison is pure address-range arithmetic on the prefix's network and
+/// broadcast addresses versus `[qs, qe]`, so it works for query ranges that are
+/// not CIDR-aligned (which the `inet` containment operators cannot express).
+/// Cross-family pairs (a v4 prefix against a v6 range, or vice versa) are
+/// disjoint and classify as [`GeofeedClaim::Overclaimed`] via `IpAddr`'s
+/// ordering (all v4 precede all v6).
+///
+/// Assumes `query` is ordered (`qs <= qe`); callers must enforce this (see the
+/// dequeue's `query_network`, which rejects inverted and mixed-family ranges).
+/// An inverted range is not re-checked here and would classify as overclaimed or
+/// partially-overclaimed rather than [`GeofeedClaim::NotApplicable`].
+#[must_use]
+pub fn classify_prefix(prefix: IpNet, query: Option<(IpAddr, IpAddr)>) -> GeofeedClaim {
+    let Some((qs, qe)) = query else {
+        return GeofeedClaim::NotApplicable;
+    };
+    let ps = prefix.network();
+    let pe = prefix.broadcast();
+    if ps >= qs && pe <= qe {
+        GeofeedClaim::Contained
+    } else if pe < qs || ps > qe {
+        GeofeedClaim::Overclaimed
+    } else {
+        GeofeedClaim::PartiallyOverclaimed
+    }
+}
 
 /// A parsed, valid geofeed line to persist.
 #[derive(Debug, Clone)]
 pub struct NewGeofeedEntry {
     /// The line's IP network (a bare address is a host route).
     pub prefix: IpNet,
+    /// How the prefix relates to the referencing RDAP query network.
+    pub claim: GeofeedClaim,
     /// ISO 3166-1 alpha-2 country code, if present.
     pub alpha2code: Option<String>,
     /// ISO 3166-2 region, if present.
@@ -47,6 +122,8 @@ pub struct GeofeedEntryRow {
     pub rdap_result_address: IpAddr,
     /// The line's network.
     pub prefix: IpNet,
+    /// How the prefix relates to the referencing RDAP query network.
+    pub claim: GeofeedClaim,
     /// Country code, if stored.
     pub alpha2code: Option<String>,
     /// Region, if stored.
@@ -66,6 +143,7 @@ struct EntryRow {
     id: i64,
     rdap_result_address: IpNet,
     prefix: IpNet,
+    claim: GeofeedClaim,
     alpha2code: Option<String>,
     region: Option<String>,
     city: Option<String>,
@@ -79,6 +157,7 @@ impl EntryRow {
             id: self.id,
             rdap_result_address: self.rdap_result_address.network(),
             prefix: self.prefix,
+            claim: self.claim,
             alpha2code: self.alpha2code,
             region: self.region,
             city: self.city,
@@ -117,6 +196,7 @@ pub async fn replace_entries(
     }
 
     let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
+    let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
     let alpha2: Vec<Option<String>> = entries.iter().map(|e| e.alpha2code.clone()).collect();
     let region: Vec<Option<String>> = entries.iter().map(|e| e.region.clone()).collect();
     let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
@@ -125,13 +205,14 @@ pub async fn replace_entries(
 
     let res = sqlx::query(
         "INSERT INTO geofeed_entries
-             (rdap_result_address, prefix, alpha2code, region, city, postal_code, line_number)
-         SELECT $1, v.prefix, v.alpha2code, v.region, v.city, v.postal_code, v.line_number
-         FROM UNNEST($2::inet[], $3::text[], $4::text[], $5::text[], $6::text[], $7::bigint[])
-             AS v(prefix, alpha2code, region, city, postal_code, line_number)",
+             (rdap_result_address, prefix, claim, alpha2code, region, city, postal_code, line_number)
+         SELECT $1, v.prefix, v.claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number
+         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::text[], $5::text[], $6::text[], $7::text[], $8::bigint[])
+             AS v(prefix, claim, alpha2code, region, city, postal_code, line_number)",
     )
     .bind(addr)
     .bind(&prefixes)
+    .bind(&claims)
     .bind(&alpha2)
     .bind(&region)
     .bind(&city)
@@ -151,7 +232,7 @@ pub async fn replace_entries(
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRow>> {
     let rows = sqlx::query_as::<_, EntryRow>(
-        "SELECT id, rdap_result_address, prefix, alpha2code, region, city, postal_code, line_number
+        "SELECT id, rdap_result_address, prefix, claim, alpha2code, region, city, postal_code, line_number
          FROM geofeed_entries
          WHERE prefix >>= $1",
     )
@@ -174,4 +255,126 @@ pub async fn count_for_result(db: &Db, rdap_address: IpAddr) -> Result<i64> {
             .fetch_one(db.pool())
             .await?;
     Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn net(s: &str) -> IpNet {
+        s.parse().expect("prefix parses")
+    }
+
+    fn range(s: &str) -> (IpAddr, IpAddr) {
+        let n: IpNet = s.parse().expect("range parses");
+        (n.network(), n.broadcast())
+    }
+
+    #[test]
+    fn equal_network_is_contained() {
+        // GIVEN a prefix equal to the query network
+        // WHEN classified
+        // THEN it is contained
+        assert_eq!(
+            classify_prefix(net("192.0.2.0/24"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Contained
+        );
+    }
+
+    #[test]
+    fn subnet_is_contained() {
+        // GIVEN a prefix wholly inside the query network
+        // WHEN classified
+        // THEN it is contained
+        assert_eq!(
+            classify_prefix(net("192.0.2.128/25"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Contained
+        );
+        // AND a single host route inside the network is contained too
+        assert_eq!(
+            classify_prefix(net("192.0.2.7/32"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Contained
+        );
+    }
+
+    #[test]
+    fn straddling_prefix_is_partially_overclaimed() {
+        // GIVEN a query range that is not the whole /24 and a prefix that
+        // overlaps it but spills outside on one side
+        // WHEN classified
+        // THEN it is partially overclaimed
+        // query = 192.0.2.64..191; prefix = 192.0.2.0..127 (overlaps 64..127)
+        let q = (
+            "192.0.2.64".parse::<IpAddr>().unwrap(),
+            "192.0.2.191".parse::<IpAddr>().unwrap(),
+        );
+        assert_eq!(
+            classify_prefix(net("192.0.2.0/25"), Some(q)),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn enclosing_prefix_is_partially_overclaimed() {
+        // GIVEN a prefix that strictly contains the query network (so it
+        // overlaps but is not contained)
+        // WHEN classified
+        // THEN it is partially overclaimed
+        assert_eq!(
+            classify_prefix(net("192.0.0.0/22"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn disjoint_prefix_is_overclaimed() {
+        // GIVEN prefixes entirely below and entirely above the query network
+        // WHEN classified
+        // THEN both are overclaimed
+        assert_eq!(
+            classify_prefix(net("192.0.1.128/25"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Overclaimed
+        );
+        assert_eq!(
+            classify_prefix(net("192.0.3.0/24"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn cross_family_prefix_is_overclaimed() {
+        // GIVEN a v6 prefix against a v4 query network (and the reverse)
+        // WHEN classified
+        // THEN both are overclaimed (the families never overlap)
+        assert_eq!(
+            classify_prefix(net("2001:db8::/32"), Some(range("192.0.2.0/24"))),
+            GeofeedClaim::Overclaimed
+        );
+        assert_eq!(
+            classify_prefix(net("192.0.2.0/24"), Some(range("2001:db8::/32"))),
+            GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn same_family_v6_containment_is_contained() {
+        // GIVEN a v6 subnet inside a v6 query network
+        // WHEN classified
+        // THEN it is contained (family matching works both ways)
+        assert_eq!(
+            classify_prefix(net("2001:db8:0:1::/64"), Some(range("2001:db8::/32"))),
+            GeofeedClaim::Contained
+        );
+    }
+
+    #[test]
+    fn absent_query_network_is_not_applicable() {
+        // GIVEN no query network (not an ip-network query)
+        // WHEN classified with any prefix
+        // THEN it is not applicable
+        assert_eq!(
+            classify_prefix(net("192.0.2.0/24"), None),
+            GeofeedClaim::NotApplicable
+        );
+    }
 }

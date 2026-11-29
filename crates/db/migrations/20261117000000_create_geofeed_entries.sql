@@ -11,11 +11,31 @@
 -- a feed containing it (deliberate: each entry keeps its own provenance). The
 -- dequeue replaces an address's whole entry set atomically with its result
 -- upsert, so re-processing never duplicates within one result.
+--
+-- `claim` records how the line's `prefix` relates to the IP network of the RDAP
+-- query that referenced the feed (the network object's start–end range), so a
+-- feed that geolocates networks the querying resource does not own is visible:
+--   contained            — prefix lies wholly inside the query network
+--   partially_overclaimed — prefix overlaps the query network but spills outside
+--   overclaimed          — prefix lies wholly outside the query network
+--   not_applicable       — the referencing query is not an ip-network query (or
+--                         its network range is absent/undeterminable)
+-- The value is computed in Rust at store time (the query range need not be
+-- CIDR-aligned, so the inet containment operators cannot express it).
+
+-- How a geofeed line's prefix relates to the referencing RDAP query network.
+CREATE TYPE geofeed_claim AS ENUM (
+    'contained',
+    'partially_overclaimed',
+    'overclaimed',
+    'not_applicable'
+);
 
 CREATE TABLE geofeed_entries (
     id                  bigserial   PRIMARY KEY,
     rdap_result_address inet        NOT NULL REFERENCES rdap_results(address) ON DELETE CASCADE,
     prefix              inet        NOT NULL,
+    claim               geofeed_claim NOT NULL DEFAULT 'not_applicable',
     alpha2code          text,
     region              text,
     city                text,

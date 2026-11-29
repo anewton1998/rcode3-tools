@@ -4,14 +4,19 @@
 
 use std::net::IpAddr;
 
-use db::geofeed::{self, NewGeofeedEntry};
+use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry};
 use db::results::{self, Registry};
 use db::testutil::{TestDb, fresh_db};
 use ipnet::IpNet;
 
 fn entry(prefix: &str, line: i64) -> NewGeofeedEntry {
+    entry_with_claim(prefix, line, GeofeedClaim::Contained)
+}
+
+fn entry_with_claim(prefix: &str, line: i64, claim: GeofeedClaim) -> NewGeofeedEntry {
     NewGeofeedEntry {
         prefix: prefix.parse().expect("prefix parses"),
+        claim,
         alpha2code: Some("US".into()),
         region: Some("US-CA".into()),
         city: None,
@@ -243,6 +248,12 @@ async fn large_batch_preserves_positional_alignment() {
     let entries: Vec<NewGeofeedEntry> = (0..120i64)
         .map(|i| NewGeofeedEntry {
             prefix: format!("10.0.{i}.0/24").parse().expect("prefix parses"),
+            claim: match i % 4 {
+                0 => GeofeedClaim::Contained,
+                1 => GeofeedClaim::PartiallyOverclaimed,
+                2 => GeofeedClaim::Overclaimed,
+                _ => GeofeedClaim::NotApplicable,
+            },
             alpha2code: if i % 2 == 0 {
                 Some(format!("C{i}"))
             } else {
@@ -283,5 +294,44 @@ async fn large_batch_preserves_positional_alignment() {
         assert_eq!(row.region.is_some(), i % 3 == 0, "row {i} region");
         assert_eq!(row.city.is_some(), i % 5 == 0, "row {i} city");
         assert_eq!(row.postal_code.is_some(), i % 7 == 0, "row {i} postal");
+        // AND the claim cycles with the same i % 4 pattern it was written with
+        let expected = match i % 4 {
+            0 => GeofeedClaim::Contained,
+            1 => GeofeedClaim::PartiallyOverclaimed,
+            2 => GeofeedClaim::Overclaimed,
+            _ => GeofeedClaim::NotApplicable,
+        };
+        assert_eq!(row.claim, expected, "row {i} claim");
+    }
+}
+
+#[tokio::test]
+async fn claim_round_trips_per_prefix() {
+    // GIVEN three entries under one result, each with a different claim
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_with_claim("198.51.100.0/24", 1, GeofeedClaim::Contained),
+            entry_with_claim("203.0.113.0/24", 2, GeofeedClaim::PartiallyOverclaimed),
+            entry_with_claim("203.0.114.0/24", 3, GeofeedClaim::Overclaimed),
+        ],
+    )
+    .await;
+    // WHEN each prefix is queried back
+    // THEN each row carries the claim it was stored with
+    let cases = [
+        ("198.51.100.0/24", GeofeedClaim::Contained),
+        ("203.0.113.0/24", GeofeedClaim::PartiallyOverclaimed),
+        ("203.0.114.0/24", GeofeedClaim::Overclaimed),
+    ];
+    for (prefix, expected) in cases {
+        let q: IpNet = prefix.parse().unwrap();
+        let hits = geofeed::find_containing(&ctx.db, q).await.expect("find");
+        assert_eq!(hits.len(), 1, "prefix {prefix} should match one row");
+        assert_eq!(hits[0].claim, expected, "prefix {prefix} claim");
     }
 }

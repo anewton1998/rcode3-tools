@@ -14,6 +14,13 @@
 //! - **AS-number records are discarded.** A record whose type field is
 //!   `asn`/`autnum` is not an IP resource, so it is dropped (counted as
 //!   `discarded_asn`). Only `ipv4`/`ipv6` records are queried.
+//! - **Geofeed lines are classified against the query network.** Each stored
+//!   geofeed line records a [`db::geofeed::GeofeedClaim`] describing how its
+//!   prefix relates to the IP network of the RDAP query that referenced the
+//!   feed (the network object's start–end range, via [`query_network`]):
+//!   `contained`, `partially_overclaimed`, `overclaimed`, or `not_applicable`
+//!   when there is no comparable network. This surfaces feeds that geolocate
+//!   networks the queried resource does not own.
 //! - **Round-robin + rate limiting.** The claim returns one record per registry
 //!   each round (rotating so no tail registry starves), so registries interleave;
 //!   the in-memory [`HostRateLimiter`] additionally applies a per-host token
@@ -83,6 +90,14 @@ pub struct DequeueStats {
     pub geofeeds: usize,
     /// Geofeed entry rows persisted (valid lines across all stored feeds).
     pub geofeed_rows: usize,
+    /// Persisted lines whose prefix is wholly inside the query network.
+    pub geofeed_contained: usize,
+    /// Persisted lines whose prefix overlaps the query network but spills out.
+    pub geofeed_partially_overclaimed: usize,
+    /// Persisted lines whose prefix is wholly outside the query network.
+    pub geofeed_overclaimed: usize,
+    /// Persisted lines with no comparable query network (not an ip-network query).
+    pub geofeed_not_applicable: usize,
     /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
     pub geofeeds_invalid: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
@@ -170,6 +185,33 @@ pub fn geofeed_href(rdap: &RdapResponse) -> Option<String> {
             .and_then(|link| link.href.clone()),
         _ => None,
     }
+}
+
+/// Extract the IP network of the RDAP query as a start/end address pair.
+///
+/// Only an `ip network` response whose `startAddress` and `endAddress` are both
+/// present, parse to addresses of the *same* family, and are ordered
+/// (`start <= end`) yields a range. Anything else — a non-network response, a
+/// network with missing/unparseable bounds, or a malformed (mixed-family or
+/// inverted) range — returns `None`, which [`geofeed::classify_prefix`] maps
+/// to [`geofeed::GeofeedClaim::NotApplicable`].
+///
+/// The range is returned as a pair rather than an `IpNet` because an RDAP
+/// network need not be CIDR-aligned (e.g. `192.0.2.1`–`192.0.2.200`), which a
+/// `IpNet` cannot represent.
+///
+/// The `startAddress`/`endAddress` values are authoritative: the declared
+/// `ipVersion` field is not cross-checked against them (the addresses are what
+/// the containment comparison operates on).
+pub fn query_network(rdap: &RdapResponse) -> Option<(IpAddr, IpAddr)> {
+    let RdapResponse::Network(network) = rdap else {
+        return None;
+    };
+    let start = network.start_address()?.parse::<IpAddr>().ok()?;
+    let end = network.end_address()?.parse::<IpAddr>().ok()?;
+    // Reject mixed-family and inverted ranges as undeterminable.
+    let well_formed = start.is_ipv4() == end.is_ipv4() && start <= end;
+    well_formed.then_some((start, end))
 }
 
 /// The host portion of a URL (scheme and path stripped).
@@ -543,6 +585,10 @@ async fn process_item(
     let json = serde_json::to_string(&response.rdap)?;
 
     let href = geofeed_href(&response.rdap);
+    // The IP network of this RDAP query (its start–end range), used to classify
+    // each geofeed line. `None` (non-network / undeterminable) makes every line
+    // `NotApplicable`.
+    let qnet = query_network(&response.rdap);
     let mut csv: Option<Vec<u8>> = None;
     let mut entries: Vec<geofeed::NewGeofeedEntry> = Vec::new();
     if let Some(href) = href.as_deref() {
@@ -568,19 +614,34 @@ async fn process_item(
                     stats.geofeeds += 1;
                     csv = Some(bytes.to_vec());
                     // Project each valid line into a queryable row; empty geo
-                    // fields are stored as NULL.
-                    entries = report
-                        .entries
-                        .into_iter()
-                        .map(|e| geofeed::NewGeofeedEntry {
+                    // fields are stored as NULL. Each line's prefix is classified
+                    // against this query's network and tallied by claim class.
+                    for e in report.entries {
+                        let claim = geofeed::classify_prefix(e.prefix, qnet);
+                        match claim {
+                            geofeed::GeofeedClaim::Contained => {
+                                stats.geofeed_contained += 1;
+                            }
+                            geofeed::GeofeedClaim::PartiallyOverclaimed => {
+                                stats.geofeed_partially_overclaimed += 1;
+                            }
+                            geofeed::GeofeedClaim::Overclaimed => {
+                                stats.geofeed_overclaimed += 1;
+                            }
+                            geofeed::GeofeedClaim::NotApplicable => {
+                                stats.geofeed_not_applicable += 1;
+                            }
+                        }
+                        entries.push(geofeed::NewGeofeedEntry {
                             prefix: e.prefix,
+                            claim,
                             alpha2code: non_empty(e.alpha2code),
                             region: non_empty(e.region),
                             city: non_empty(e.city),
                             postal_code: non_empty(e.postal_code),
                             line_number: e.line as i64,
-                        })
-                        .collect();
+                        });
+                    }
                 } else {
                     tracing::warn!(
                         %href, %addr,
@@ -770,6 +831,128 @@ mod tests {
         // WHEN extracted
         // THEN there is no geofeed
         assert_eq!(geofeed_href(&rdap), None);
+    }
+
+    fn rdap(json: &str) -> RdapResponse {
+        serde_json::from_str(json).expect("parse rdap")
+    }
+
+    #[test]
+    fn query_network_returns_the_aligned_range() {
+        // GIVEN an ip-network response with a CIDR-aligned start/end
+        let rdap = rdap(
+            r#"{"objectClassName":"ip network","handle":"T","startAddress":"192.0.2.0","endAddress":"192.0.2.255","ipVersion":"v4"}"#,
+        );
+        // WHEN the query network is extracted
+        // THEN it is the start/end pair
+        assert_eq!(
+            query_network(&rdap),
+            Some(("192.0.2.0".parse().unwrap(), "192.0.2.255".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn query_network_accepts_a_non_aligned_range() {
+        // GIVEN a network whose bounds are not a single CIDR
+        let rdap = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.1","endAddress":"192.0.2.200","ipVersion":"v4"}"#,
+        );
+        // WHEN extracted
+        // THEN the raw range is preserved (not snapped to a CIDR)
+        assert_eq!(
+            query_network(&rdap),
+            Some(("192.0.2.1".parse().unwrap(), "192.0.2.200".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn query_network_is_none_when_bounds_missing_or_unparseable() {
+        // GIVEN networks missing a bound or with a non-address value
+        let no_start =
+            rdap(r#"{"objectClassName":"ip network","endAddress":"192.0.2.255","ipVersion":"v4"}"#);
+        let no_end =
+            rdap(r#"{"objectClassName":"ip network","startAddress":"192.0.2.0","ipVersion":"v4"}"#);
+        let bad = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"nope","endAddress":"192.0.2.255","ipVersion":"v4"}"#,
+        );
+        // WHEN extracted
+        // THEN each yields None (undeterminable -> not applicable)
+        assert_eq!(query_network(&no_start), None);
+        assert_eq!(query_network(&no_end), None);
+        assert_eq!(query_network(&bad), None);
+    }
+
+    #[test]
+    fn query_network_rejects_mixed_family_and_inverted_ranges() {
+        // GIVEN a v4-start/v6-end network and an inverted v4 range
+        let mixed = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.0","endAddress":"2001:db8::","ipVersion":"v4"}"#,
+        );
+        let inverted = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.200","endAddress":"192.0.2.10","ipVersion":"v4"}"#,
+        );
+        // WHEN extracted
+        // THEN both are rejected as malformed
+        assert_eq!(query_network(&mixed), None);
+        assert_eq!(query_network(&inverted), None);
+    }
+
+    #[test]
+    fn query_network_is_none_for_non_network_responses() {
+        // GIVEN a domain response (not an ip network)
+        let rdap = rdap(r#"{"objectClassName":"domain","ldhName":"example.com"}"#);
+        // WHEN extracted
+        // THEN there is no query network
+        assert_eq!(query_network(&rdap), None);
+    }
+
+    #[test]
+    fn query_network_handles_ipv6_and_single_address_ranges() {
+        // GIVEN a v6 network and a single-address (start == end) network
+        let v6 = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"2001:db8::","endAddress":"2001:db8:0:ffff:ffff:ffff:ffff:ffff","ipVersion":"v6"}"#,
+        );
+        let single = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.7","endAddress":"192.0.2.7","ipVersion":"v4"}"#,
+        );
+        // WHEN extracted
+        // THEN both yield a well-formed same-family ordered range
+        assert_eq!(
+            query_network(&v6),
+            Some((
+                "2001:db8::".parse().unwrap(),
+                "2001:db8:0:ffff:ffff:ffff:ffff:ffff".parse().unwrap()
+            ))
+        );
+        assert_eq!(
+            query_network(&single),
+            Some(("192.0.2.7".parse().unwrap(), "192.0.2.7".parse().unwrap()))
+        );
+    }
+
+    #[test]
+    fn query_network_composes_with_classify_prefix() {
+        // GIVEN a non-aligned RDAP network 192.0.2.64..191 and three feed
+        // prefixes: wholly inside, straddling the lower edge, wholly outside
+        let rdap = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.64","endAddress":"192.0.2.191","ipVersion":"v4"}"#,
+        );
+        let qnet = query_network(&rdap);
+        // WHEN each prefix is classified against the extracted range
+        // THEN the end-to-end contract holds across all three real classes
+        assert_eq!(
+            geofeed::classify_prefix("192.0.2.100/32".parse().unwrap(), qnet),
+            geofeed::GeofeedClaim::Contained
+        );
+        // prefix 192.0.2.0..127 overlaps 64..127 but spills below the range
+        assert_eq!(
+            geofeed::classify_prefix("192.0.2.0/25".parse().unwrap(), qnet),
+            geofeed::GeofeedClaim::PartiallyOverclaimed
+        );
+        assert_eq!(
+            geofeed::classify_prefix("192.0.3.0/24".parse().unwrap(), qnet),
+            geofeed::GeofeedClaim::Overclaimed
+        );
     }
 
     /// Build a fake-clock keyed limiter with the same shape as `HostRateLimiter`
