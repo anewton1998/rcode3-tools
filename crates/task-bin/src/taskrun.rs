@@ -180,6 +180,28 @@ impl SyncRecorder {
         }
     }
 
+    /// The connected [`Db`], if recording is enabled.
+    ///
+    /// Lets a synchronous binary reuse the recorder's connection for its own
+    /// best-effort writes (e.g. persisting the PSL) instead of opening a second
+    /// pool. `None` when recording was disabled at [`begin`](Self::begin).
+    pub fn db(&self) -> Option<&Db> {
+        self.db.as_ref()
+    }
+
+    /// Run `future` on the recorder's runtime, if recording is enabled.
+    ///
+    /// Returns `None` when recording was disabled (no runtime), so a caller's
+    /// best-effort work silently no-ops offline. Must not be called from an async
+    /// context (it `block_on`s).
+    pub fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> Option<T> {
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "SyncRecorder::block_on must not be called from an async context"
+        );
+        self.rt.as_ref().map(|rt| rt.block_on(future))
+    }
+
     /// Write the terminal state for the run begun by [`begin`](Self::begin).
     ///
     /// Consumes the recorder (and its runtime) so it can't be misused from an

@@ -21,6 +21,9 @@ chrono = "0.4"
 # Config is read from env vars (DATABASE_URL, pool sizing) via dotenvy, matching
 # the workspace convention.
 dotenvy = { workspace = true }
+# `idna` normalises domain names to punycode A-labels so the PSL store can match
+# a raw Unicode query domain against the stored (also-normalised) suffixes.
+idna = "1"
 # `ipnet::IpNet` binds to the `inet` column type (via sqlx's `ipnet` feature);
 # the results API keeps a std-only surface and converts internally.
 ipnet = "2"
