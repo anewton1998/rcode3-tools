@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
-use sqlx::{FromRow, Type};
+use sqlx::{FromRow, Postgres, Transaction, Type};
 use strum::{Display, EnumIter, EnumString};
 
 use crate::error::Result;
@@ -148,6 +148,46 @@ pub async fn enqueue_batch(
     .bind(&partitions)
     .bind(&dedups)
     .execute(db.pool())
+    .await?;
+
+    let inserted = inserted.rows_affected() as usize;
+    Ok(EnqueueSummary {
+        inserted,
+        deduped: items.len() - inserted,
+    })
+}
+
+/// [`enqueue_batch`] variant that runs inside a caller-supplied transaction, so
+/// the queue insert can be made atomic with related writes (e.g. populating the
+/// NRO delegation tables in the same batch).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn enqueue_batch_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    topic: &str,
+    items: &[QueueItem<'_>],
+) -> Result<EnqueueSummary> {
+    if items.is_empty() {
+        return Ok(EnqueueSummary::default());
+    }
+    let payloads: Vec<&str> = items.iter().map(|i| i.payload).collect();
+    let partitions: Vec<&str> = items.iter().map(|i| i.partition_key).collect();
+    let dedups: Vec<Option<&str>> = items.iter().map(|i| i.dedup_key).collect();
+
+    let inserted = sqlx::query(
+        "INSERT INTO queue_jobs (topic, payload, partition_key, dedup_key)
+         SELECT $1, v.payload, v.partition_key, v.dedup_key
+         FROM UNNEST($2::text[], $3::text[], $4::text[])
+             AS v(payload, partition_key, dedup_key)
+         ON CONFLICT (topic, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
+    )
+    .bind(topic)
+    .bind(&payloads)
+    .bind(&partitions)
+    .bind(&dedups)
+    .execute(&mut **tx)
     .await?;
 
     let inserted = inserted.rows_affected() as usize;

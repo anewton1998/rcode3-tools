@@ -16,6 +16,9 @@
 //! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
 //!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
 //!   domain is within the scope of a public suffix (and its eTLD / eTLD+1).
+//! - [`nro`] — NRO extended delegated-stats store: IP networks and ASN ranges,
+//!   each tied to its holding organization by `(registry, reg_id)`, queryable by
+//!   `inet` containment and by organization (and across the two by organization).
 //! - [`task_runs`] — run-history / dashboard store: one row per run of a
 //!   named task, with live status + heartbeat so tasks can observe each other.
 //! - [`testutil`] — testcontainers-backed `fresh_db()` (only with the
@@ -24,6 +27,7 @@
 pub mod config;
 pub mod error;
 pub mod geofeed;
+pub mod nro;
 pub mod pool;
 pub mod psl;
 pub mod queue;

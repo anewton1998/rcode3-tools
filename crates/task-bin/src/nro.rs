@@ -29,9 +29,12 @@
 //!   `summary` marker, and IANA reserved records lead with the `iana`
 //!   registry.
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
+use db::results::Registry;
+use ipnet::IpNet;
 use thiserror::Error;
 
 /// Canonical source of the NRO extended (combined) delegated-stats file.
@@ -140,6 +143,204 @@ pub fn latest_stats_file<'a>(names: impl Iterator<Item = &'a str>, base: &str) -
     names
         .filter(|name| name.starts_with(&prefix) && !name.ends_with(".part"))
         .max()
+}
+
+/// The NRO serial (field 3) of the opening serial record, if present and
+/// non-empty. Used as the snapshot provenance stamp on persisted rows.
+pub fn serial_of(line: &str) -> Option<&str> {
+    if is_serial_line(line) {
+        line.split('|').nth(3).filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+}
+
+/// A parsed delegation record from the extended-stats stream, ready to persist.
+///
+/// An IP record carries one or more **exact CIDR blocks** (`nets`): a CIDR-aligned
+/// IPv4 record yields one, a non-CIDR IPv4 record is decomposed into its canonical
+/// blocks (all sharing the original `record_count`), and an IPv6 record yields one
+/// block from its prefix length. An ASN record carries an inclusive
+/// `[start, end]` range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DelegationRecord {
+    /// An IPv4 or IPv6 delegation.
+    Ip {
+        /// The RIR registry (org identity part 1).
+        registry: Registry,
+        /// ISO 3166 country code, `None` when empty in the file.
+        cc: Option<String>,
+        /// The exact CIDR block(s) covering this record's range.
+        nets: Vec<IpNet>,
+        /// Allocation/assignment date, `None` for `00000000` / empty.
+        record_date: Option<NaiveDate>,
+        /// Record status (`assigned` / `available` / `reserved` / …).
+        status: String,
+        /// The holder's in-series id (org identity part 2), `None` when absent.
+        reg_id: Option<String>,
+        /// Original IPv4 host count (ties decomposed blocks to one record);
+        /// `None` for IPv6.
+        record_count: Option<i64>,
+    },
+    /// An ASN delegation.
+    Asn {
+        /// The RIR registry (org identity part 1).
+        registry: Registry,
+        /// ISO 3166 country code, `None` when empty in the file.
+        cc: Option<String>,
+        /// First AS number in the range.
+        start: i64,
+        /// Last AS number in the range (`start + count - 1`).
+        end: i64,
+        /// Allocation/assignment date, `None` for `00000000` / empty.
+        record_date: Option<NaiveDate>,
+        /// Record status.
+        status: String,
+        /// The holder's in-series id (org identity part 2), `None` when absent.
+        reg_id: Option<String>,
+    },
+}
+
+/// Parse one delegation line into a [`DelegationRecord`].
+///
+/// Returns `None` for a line that is not a persistable delegation record: the
+/// serial / summary / IANA-reserved records (via [`should_skip_line`]), a line
+/// with too few fields, an unknown registry, an unparseable address / AS /
+/// prefix, or a non-positive count. The caller treats `None` as "nothing to
+/// store" — the line may still have been enqueued as a queue payload elsewhere.
+///
+/// Field layout (extended stats): `registry|cc|type|start|value|date|status|reg-id[|…]`.
+pub fn parse_delegation_line(line: &str) -> Option<DelegationRecord> {
+    if should_skip_line(line) {
+        return None;
+    }
+    let f: Vec<&str> = line.split('|').collect();
+    // Need at least through the reg-id field (index 7).
+    if f.len() < 8 {
+        return None;
+    }
+    let registry = f[0].parse::<Registry>().ok()?;
+    let cc = non_empty(f[1]);
+    let record_date = parse_record_date(f[5]);
+    let status = f[6].to_string();
+    let reg_id = non_empty(f[7]);
+
+    match f[2] {
+        "ipv4" => {
+            let start: Ipv4Addr = f[3].parse().ok()?;
+            let count: u32 = f[4].parse().ok()?;
+            if count == 0 {
+                return None;
+            }
+            let nets = decompose_v4(start, count);
+            if nets.is_empty() {
+                return None;
+            }
+            Some(DelegationRecord::Ip {
+                registry,
+                cc,
+                nets,
+                record_date,
+                status,
+                reg_id,
+                record_count: Some(i64::from(count)),
+            })
+        }
+        "ipv6" => {
+            let start: Ipv6Addr = f[3].parse().ok()?;
+            let prefix: u8 = f[4].parse().ok()?;
+            // `trunc()` clears any host bits so two spellings of the same block
+            // collapse to one UNIQUE `network` row.
+            let net = IpNet::new(IpAddr::V6(start), prefix).ok()?.trunc();
+            Some(DelegationRecord::Ip {
+                registry,
+                cc,
+                nets: vec![net],
+                record_date,
+                status,
+                reg_id,
+                record_count: None,
+            })
+        }
+        "asn" | "autnum" => {
+            let start: i64 = f[3].parse().ok()?;
+            let count: i64 = f[4].parse().ok()?;
+            // AS numbers are non-negative; reject a negative start rather than
+            // persisting an invalid range.
+            if start < 0 || count <= 0 {
+                return None;
+            }
+            let end = start.checked_add(count - 1)?;
+            Some(DelegationRecord::Asn {
+                registry,
+                cc,
+                start,
+                end,
+                record_date,
+                status,
+                reg_id,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Decompose an IPv4 `[start, start + count - 1]` range into canonical CIDR
+/// blocks.
+///
+/// A non-CIDR range (count not a power of two, or start not aligned to it) is
+/// split greedily: at each cursor take the largest power-of-two block that is
+/// both address-aligned and fits the remaining span. CIDR-aligned input yields a
+/// single block. Returns an empty `Vec` if the range would spill past the end of
+/// the IPv4 space (a malformed record).
+fn decompose_v4(start: Ipv4Addr, count: u32) -> Vec<IpNet> {
+    // A zero-count range is empty; guard so the `end` subtraction below is safe.
+    if count == 0 {
+        return Vec::new();
+    }
+    let start_u = u32::from(start) as u64;
+    let end = start_u + u64::from(count) - 1;
+    // Guard against a range that runs off the end of the IPv4 address space.
+    if end >= 1 << 32 {
+        return Vec::new();
+    }
+    let mut cur = start_u;
+    // The greedy split yields at most ~64 blocks; pre-size to avoid realloc.
+    let mut out = Vec::with_capacity(32);
+    while cur <= end {
+        let remaining = end - cur + 1;
+        // Largest power-of-two block aligned at `cur` (32 when cur == 0).
+        let align_bits = if cur == 0 {
+            32
+        } else {
+            u32::trailing_zeros(cur as u32)
+        };
+        // Largest power-of-two that fits the remaining span: floor(log2).
+        let size_bits = 63 - remaining.leading_zeros();
+        let bits = align_bits.min(size_bits).min(32);
+        let size = 1u64 << bits;
+        // `bits <= 32` and `cur < 2^32`, so the prefix is in [0, 32] and the
+        // construction cannot fail.
+        let net = ipnet::Ipv4Net::new(Ipv4Addr::from(cur as u32), (32 - bits) as u8)
+            .expect("bits <= 32 => prefix in [0, 32]; construction cannot fail");
+        out.push(net.into());
+        cur += size;
+    }
+    out
+}
+
+/// Parse the `YYYYMMDD` date field, mapping the empty / `00000000` sentinels to
+/// `None` (the spec allows records with no known date).
+fn parse_record_date(s: &str) -> Option<NaiveDate> {
+    if s.is_empty() || s == "00000000" {
+        return None;
+    }
+    NaiveDate::parse_from_str(s, "%Y%m%d").ok()
+}
+
+/// Map an empty string to `None` so absent fields aren't stored as `""`.
+fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 #[cfg(test)]
@@ -280,6 +481,282 @@ mod tests {
             latest_stats_file(names.iter().copied(), NRO_BASE_NAME),
             None
         );
+    }
+
+    #[test]
+    fn serial_of_extracts_the_nro_serial() {
+        // GIVEN the opening serial record
+        let line = "2|nro|20261108|775178|19821213|20261108|+0000";
+        // WHEN the serial is read
+        // THEN it is field 3
+        assert_eq!(serial_of(line), Some("775178"));
+        // AND a non-serial line yields None
+        assert_eq!(
+            serial_of("arin|US|asn|1|1|20010920|assigned|x|e-stats"),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_an_exact_cidr_ipv4_record() {
+        // GIVEN a CIDR-aligned IPv4 delegation
+        let line = "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|A91872ED|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        // THEN it is a single /24 with the org id, date and count preserved
+        match rec {
+            DelegationRecord::Ip {
+                registry,
+                cc,
+                nets,
+                record_date,
+                status,
+                reg_id,
+                record_count,
+            } => {
+                assert_eq!(registry, Registry::Apnic);
+                assert_eq!(cc.as_deref(), Some("AU"));
+                assert_eq!(nets, vec!["1.0.0.0/24".parse::<IpNet>().unwrap()]);
+                assert_eq!(record_date, NaiveDate::from_ymd_opt(2011, 8, 11));
+                assert_eq!(status, "assigned");
+                assert_eq!(reg_id.as_deref(), Some("A91872ED"));
+                assert_eq!(record_count, Some(256));
+            }
+            other => panic!("expected Ip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_an_ipv6_record_from_its_prefix_length() {
+        // GIVEN an IPv6 delegation whose value is the prefix length
+        let line = "ripencc|DE|ipv6|2001:db8::|32|20100101|assigned|abc|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        // THEN it is a single /32 with no host count (v6 size is the prefix)
+        match rec {
+            DelegationRecord::Ip {
+                registry,
+                nets,
+                record_count,
+                reg_id,
+                ..
+            } => {
+                assert_eq!(registry, Registry::Ripencc);
+                assert_eq!(nets, vec!["2001:db8::/32".parse::<IpNet>().unwrap()]);
+                assert_eq!(record_count, None);
+                assert_eq!(reg_id.as_deref(), Some("abc"));
+            }
+            other => panic!("expected Ip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decomposes_a_non_cidr_ipv4_record_into_canonical_blocks() {
+        // GIVEN a non-CIDR IPv4 record (196608 = 0.75 * 2^18, not a power of two)
+        let line = "ripencc|US|ipv4|13.120.0.0|196608|19860425|assigned|f081bfa0|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        match rec {
+            DelegationRecord::Ip {
+                nets, record_count, ..
+            } => {
+                // THEN the blocks are canonical CIDRs that tile the original range
+                let start = u32::from(Ipv4Addr::new(13, 120, 0, 0));
+                let end = start + 196608 - 1;
+                // first block is the largest aligned block that fits the span
+                // (13.120.0.0 is /19-aligned but only 196608 = 0x30000 remains,
+                // so the greedy block is /15 = 131072)
+                assert_eq!(nets[0], "13.120.0.0/15".parse::<IpNet>().unwrap());
+                // the blocks cover exactly [start, end] with no gaps or overlaps
+                let mut cursor = start;
+                for net in &nets {
+                    let IpAddr::V4(net_start) = net.network() else {
+                        panic!("block {net} should be v4");
+                    };
+                    let IpAddr::V4(net_end) = net.broadcast() else {
+                        panic!("block {net} should be v4");
+                    };
+                    assert_eq!(
+                        u32::from(net_start),
+                        cursor,
+                        "block {net} should start at {cursor}"
+                    );
+                    cursor = u32::from(net_end) + 1;
+                }
+                assert_eq!(cursor, end + 1);
+                // AND the original count is preserved on every block
+                assert_eq!(record_count, Some(196608));
+            }
+            other => panic!("expected Ip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_an_asn_range() {
+        // GIVEN an ASN delegation with a multi-AS count
+        let line = "arin|US|asn|306|66|19890630|assigned|45fe880b|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        // THEN the range is [306, 371]
+        match rec {
+            DelegationRecord::Asn {
+                registry,
+                start,
+                end,
+                reg_id,
+                ..
+            } => {
+                assert_eq!(registry, Registry::Arin);
+                assert_eq!(start, 306);
+                assert_eq!(end, 371);
+                assert_eq!(reg_id.as_deref(), Some("45fe880b"));
+            }
+            other => panic!("expected Asn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn autnum_is_treated_as_an_asn() {
+        // GIVEN the RIPE `autnum` spelling
+        let line = "ripencc|EU|autnum|7|1|19930901|assigned|x|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        // THEN it is an ASN range of one
+        match rec {
+            DelegationRecord::Asn { start, end, .. } => {
+                assert_eq!((start, end), (7, 7));
+            }
+            other => panic!("expected Asn, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parser_skips_non_delegation_and_malformed_lines() {
+        // GIVEN the serial / summary / iana records and malformed data lines
+        let skip = [
+            "2|nro|20261108|775178|19821213|20261108|+0000",
+            "nro|*|ipv4|*|271419|summary",
+            "iana|ZZ|ipv4|0.0.0.0|16777216|19810901|reserved|ietf|iana",
+            "arin|US|ipv4",
+            "arin|US|ipv4|not-an-ip|24|20010101|assigned|x|e-stats",
+            "arin|US|ipv4|1.0.0.0|0|20010101|assigned|x|e-stats",
+            "badreg|US|ipv4|1.0.0.0|256|20010101|assigned|x|e-stats",
+            "arin|US|ipv4|1.0.0.0|256|20010101|assigned",
+        ];
+        // WHEN each is parsed
+        // THEN none yields a record
+        for line in skip {
+            assert_eq!(
+                parse_delegation_line(line),
+                None,
+                "line {line:?} should be skipped"
+            );
+        }
+    }
+
+    #[test]
+    fn empty_reg_id_parses_as_none_org() {
+        // GIVEN a reserved record with an empty reg-id field
+        let line = "apnic||ipv4|203.0.113.0|256||reserved||e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        // THEN cc, date and reg_id are all None
+        match rec {
+            DelegationRecord::Ip {
+                cc,
+                record_date,
+                status,
+                reg_id,
+                nets,
+                ..
+            } => {
+                assert_eq!(cc, None);
+                assert_eq!(record_date, None);
+                assert_eq!(status, "reserved");
+                assert_eq!(reg_id, None);
+                assert_eq!(nets, vec!["203.0.113.0/24".parse::<IpNet>().unwrap()]);
+            }
+            other => panic!("expected Ip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn decompose_v4_rejects_a_range_spilling_past_the_address_space() {
+        // GIVEN a count that would run past 255.255.255.255
+        // WHEN decomposed
+        let blocks = decompose_v4("255.255.255.0".parse().unwrap(), 1 << 16);
+        // THEN nothing is produced (malformed record)
+        assert!(blocks.is_empty());
+    }
+
+    #[test]
+    fn decompose_v4_single_block_for_aligned_input() {
+        // GIVEN an aligned /24
+        // WHEN decomposed
+        let blocks = decompose_v4("192.0.2.0".parse().unwrap(), 256);
+        // THEN it is exactly one /24
+        assert_eq!(blocks, vec!["192.0.2.0/24".parse::<IpNet>().unwrap()]);
+    }
+
+    #[test]
+    fn decompose_v4_handles_the_zero_origin() {
+        // GIVEN ranges starting at 0.0.0.0 (the `cur == 0` / align_bits = 32 path)
+        // WHEN decomposed
+        let one = decompose_v4("0.0.0.0".parse().unwrap(), 1);
+        let block = decompose_v4("0.0.0.0".parse().unwrap(), 256);
+        // THEN they are the expected canonical blocks
+        assert_eq!(one, vec!["0.0.0.0/32".parse::<IpNet>().unwrap()]);
+        assert_eq!(block, vec!["0.0.0.0/24".parse::<IpNet>().unwrap()]);
+    }
+
+    #[test]
+    fn decompose_v4_empty_for_zero_count() {
+        // GIVEN a zero-count range (the guard keeps the subtraction from underflowing)
+        // WHEN decomposed at a non-zero start
+        // THEN nothing is produced
+        assert!(decompose_v4("10.0.0.0".parse().unwrap(), 0).is_empty());
+    }
+
+    #[test]
+    fn ipv6_host_bits_are_canonicalised_away() {
+        // GIVEN an IPv6 record whose start carries host bits above the prefix
+        let line = "ripencc|DE|ipv6|2001:db8::1|32|20100101|assigned|x|e-stats";
+        // WHEN parsed
+        let rec = parse_delegation_line(line).expect("parses");
+        match rec {
+            DelegationRecord::Ip { nets, .. } => {
+                // THEN the stored block is the masked network, not the host address
+                assert_eq!(nets, vec!["2001:db8::/32".parse::<IpNet>().unwrap()]);
+            }
+            other => panic!("expected Ip, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ipv6_prefix_over_128_is_rejected() {
+        // GIVEN an IPv6 record with an impossible prefix length
+        let line = "ripencc|DE|ipv6|2001:db8::|129|20100101|assigned|x|e-stats";
+        // WHEN parsed
+        // THEN it is rejected
+        assert_eq!(parse_delegation_line(line), None);
+    }
+
+    #[test]
+    fn asn_negative_start_is_rejected() {
+        // GIVEN an ASN record with a negative start
+        let line = "arin|US|asn|-5|1|20200102|assigned|x|e-stats";
+        // WHEN parsed
+        // THEN it is rejected (AS numbers are non-negative)
+        assert_eq!(parse_delegation_line(line), None);
+    }
+
+    #[test]
+    fn asn_range_overflow_is_rejected() {
+        // GIVEN an ASN start so large that start + count - 1 overflows i64
+        let line = "arin|US|asn|9223372036854775807|2|20200102|assigned|x|e-stats";
+        // WHEN parsed
+        // THEN the checked add rejects it rather than wrapping
+        assert_eq!(parse_delegation_line(line), None);
     }
 
     /// RAII guard that removes a temp directory on drop (including on panic),

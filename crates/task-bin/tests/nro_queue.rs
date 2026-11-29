@@ -1,6 +1,7 @@
 //! Integration tests for the DB-backed enqueue pipeline, against a real
 //! Postgres via `db::testutil`. Run with `cargo test -p task-bin` (Docker).
 
+use db::results::Registry;
 use task_bin::nro_queue::{self, EnqueueStats};
 
 /// A fixture with one of each skipped record kind plus two RIR entries.
@@ -17,10 +18,11 @@ async fn enqueue_counts_skips_and_inserts() {
     // GIVEN a fresh database
     let ctx = db::testutil::fresh_db().await;
     // WHEN the fixture is enqueued with content-addressed dedup
-    let stats = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 1)
+    let stats = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 1)
         .await
         .expect("enqueue");
-    // THEN the skips and the insert count are as expected (the two RIR lines)
+    // THEN the skips and the insert count are as expected (the two RIR lines,
+    // both ASN records → two ASN rows, no networks)
     assert_eq!(
         stats,
         EnqueueStats {
@@ -29,6 +31,8 @@ async fn enqueue_counts_skips_and_inserts() {
             skipped_serial: 1,
             skipped_summary: 3,
             skipped_iana: 1,
+            networks_upserted: 0,
+            asns_upserted: 2,
         }
     );
     let counts = db::queue::count_by_status(&ctx.db, nro_queue::NRO_TOPIC)
@@ -41,11 +45,11 @@ async fn enqueue_counts_skips_and_inserts() {
 async fn re_enqueue_same_lines_is_deduped() {
     // GIVEN a fixture already enqueued with content-addressed dedup
     let ctx = db::testutil::fresh_db().await;
-    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4)
+    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 4)
         .await
         .expect("first enqueue");
     // WHEN the same lines are enqueued again
-    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 4)
         .await
         .expect("second enqueue");
     // THEN nothing new is inserted — everything deduped
@@ -61,7 +65,7 @@ async fn re_enqueue_same_lines_is_deduped() {
 async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
     // GIVEN a fixture enqueued from one snapshot (content-addressed)
     let ctx = db::testutil::fresh_db().await;
-    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4)
+    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 4)
         .await
         .expect("enqueue first snapshot");
     // WHEN a newer snapshot arrives with one record changed (status + hash)
@@ -69,7 +73,7 @@ async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
         "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c",
         "arin|US|asn|1|1|20010920|available|9f8e7d6c5b4a39281706f5e4d3c2b1a0",
     );
-    let second = nro_queue::enqueue_stats(&ctx.db, new_snapshot.as_bytes(), None, 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, new_snapshot.as_bytes(), None, None, 4)
         .await
         .expect("enqueue second snapshot");
     // THEN only the changed record inserts; the unchanged one dedups
@@ -85,11 +89,11 @@ async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
 async fn refresh_salt_requeues_seen_lines() {
     // GIVEN a fixture already enqueued content-addressed
     let ctx = db::testutil::fresh_db().await;
-    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4)
+    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 4)
         .await
         .expect("first enqueue");
     // WHEN the same lines are enqueued under a refresh salt
-    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-2"), 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-2"), None, 4)
         .await
         .expect("refresh enqueue");
     // THEN every line re-enqueues — the salted keys never collided
@@ -105,11 +109,11 @@ async fn refresh_salt_requeues_seen_lines() {
 async fn content_run_after_refresh_inserts_bare_keys() {
     // GIVEN a fixture enqueued under a refresh salt
     let ctx = db::testutil::fresh_db().await;
-    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), 4)
+    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), None, 4)
         .await
         .expect("refresh enqueue");
     // WHEN the same lines are enqueued content-addressed afterwards
-    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, None, 4)
         .await
         .expect("content enqueue");
     // THEN the bare keys are fresh — neither mode shadows the other
@@ -121,11 +125,11 @@ async fn content_run_after_refresh_inserts_bare_keys() {
 async fn same_salt_is_idempotent() {
     // GIVEN a fixture enqueued under a refresh salt
     let ctx = db::testutil::fresh_db().await;
-    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), 4)
+    nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), None, 4)
         .await
         .expect("first refresh");
     // WHEN the same salted run repeats
-    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), Some("serial-1"), None, 4)
         .await
         .expect("second refresh");
     // THEN the refresh run is idempotent per snapshot
@@ -138,19 +142,19 @@ async fn changed_line_inserts_under_content_dedup() {
     // GIVEN one record already enqueued content-addressed
     let ctx = db::testutil::fresh_db().await;
     let line = "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n";
-    nro_queue::enqueue_stats(&ctx.db, line.as_bytes(), None, 4)
+    nro_queue::enqueue_stats(&ctx.db, line.as_bytes(), None, None, 4)
         .await
         .expect("first enqueue");
     // WHEN the same record arrives with a changed integrity hash
     let changed = "arin|US|asn|1|1|20010920|assigned|ffffffffffffffffffffffffffffffff|e-stats\n";
-    let second = nro_queue::enqueue_stats(&ctx.db, changed.as_bytes(), None, 4)
+    let second = nro_queue::enqueue_stats(&ctx.db, changed.as_bytes(), None, None, 4)
         .await
         .expect("second enqueue");
     // THEN the changed record inserts as a new key
     assert_eq!(second.enqueued, 1);
     assert_eq!(second.deduped, 0);
     // AND re-running the changed line dedups against itself
-    let third = nro_queue::enqueue_stats(&ctx.db, changed.as_bytes(), None, 4)
+    let third = nro_queue::enqueue_stats(&ctx.db, changed.as_bytes(), None, None, 4)
         .await
         .expect("third enqueue");
     assert_eq!(third.enqueued, 0);
@@ -165,7 +169,7 @@ async fn enqueue_of_only_skipped_lines_yields_no_rows() {
 nro|*|asn|*|117676|summary\n\
 iana|ZZ|asn|0|1|20140311|reserved|ietf|iana\n";
     // WHEN enqueued
-    let stats = nro_queue::enqueue_stats(&ctx.db, skipped.as_bytes(), None, 4)
+    let stats = nro_queue::enqueue_stats(&ctx.db, skipped.as_bytes(), None, None, 4)
         .await
         .expect("enqueue");
     // THEN nothing is inserted
@@ -173,4 +177,60 @@ iana|ZZ|asn|0|1|20140311|reserved|ietf|iana\n";
     assert_eq!(stats.skipped_serial, 1);
     assert_eq!(stats.skipped_summary, 1);
     assert_eq!(stats.skipped_iana, 1);
+    assert_eq!(stats.networks_upserted, 0);
+    assert_eq!(stats.asns_upserted, 0);
+}
+
+#[tokio::test]
+async fn enqueue_populates_the_delegation_tables() {
+    // GIVEN a stream with one IPv4, one IPv6 and one ASN record
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|APNIC-ORG|e-stats\n\
+ripencc|DE|ipv6|2001:db8::|32|20100101|assigned|RIPE-ORG|e-stats\n\
+arin|US|asn|64496|5|20200102|assigned|ARIN-ORG|e-stats\n";
+    // WHEN enqueued with a snapshot serial
+    let stats = nro_queue::enqueue_stats(&ctx.db, stream.as_bytes(), None, Some("775178"), 4)
+        .await
+        .expect("enqueue");
+    // THEN the queue got three rows and the tables got two networks + one range
+    assert_eq!(stats.enqueued, 3);
+    assert_eq!(stats.networks_upserted, 2);
+    assert_eq!(stats.asns_upserted, 1);
+    // AND the networks are queryable by containment with the org + serial
+    let hits = db::nro::networks_containing(&ctx.db, "1.0.0.5/32".parse().expect("cidr"))
+        .await
+        .expect("containment");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].registry, Registry::Apnic);
+    assert_eq!(hits[0].reg_id.as_deref(), Some("APNIC-ORG"));
+    assert_eq!(hits[0].snapshot_serial.as_deref(), Some("775178"));
+    // AND the ASN range resolves back to its org's networks via the cross join
+    let asns = db::nro::asns_for_org(&ctx.db, Registry::Arin, "ARIN-ORG")
+        .await
+        .expect("asns for org");
+    assert_eq!(asns.len(), 1);
+    assert_eq!((asns[0].asn_start, asns[0].asn_end), (64496, 64500));
+}
+
+#[tokio::test]
+async fn enqueue_decomposes_a_non_cidr_record_into_multiple_network_rows() {
+    // GIVEN a non-CIDR IPv4 record (196608 hosts)
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "ripencc|US|ipv4|13.120.0.0|196608|19860425|assigned|RIPE-ORG|e-stats\n";
+    // WHEN enqueued
+    let stats = nro_queue::enqueue_stats(&ctx.db, stream.as_bytes(), None, None, 4)
+        .await
+        .expect("enqueue");
+    // THEN the single record became several canonical network rows
+    assert_eq!(stats.enqueued, 1);
+    assert!(
+        stats.networks_upserted > 1,
+        "expected the non-CIDR record to decompose into >1 row, got {}",
+        stats.networks_upserted
+    );
+    // AND the whole original range is covered by containment
+    let hits = db::nro::networks_contained_by(&ctx.db, "13.120.0.0/11".parse().expect("cidr"))
+        .await
+        .expect("contained");
+    assert_eq!(hits.len(), stats.networks_upserted as usize);
 }

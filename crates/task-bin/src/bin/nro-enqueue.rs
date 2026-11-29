@@ -122,10 +122,14 @@ async fn main() -> ExitCode {
 async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let stats_path = resolve_stats_file(cli)?;
 
-    // Derive the refresh salt before opening the stream: only a `--refresh`
-    // run needs it, and deriving it reads just the file's first line.
+    // Read the first line once: validate the payload is NRO extended stats
+    // before touching the queue, then derive the snapshot serial (provenance on
+    // every delegation row) and the refresh salt (only for a `--refresh` run).
+    let first_line = task_bin::cli::read_first_line(&stats_path)?;
+    nro::validate_first_line(&first_line)?;
+    let snapshot_serial = nro::serial_of(&first_line).map(str::to_string);
     let dedup_salt = if cli.refresh {
-        Some(derive_source_serial(&stats_path)?)
+        Some(derive_source_serial(&first_line, &stats_path))
     } else {
         None
     };
@@ -179,14 +183,21 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         return Err(msg.into());
     }
 
-    let stats =
-        match enqueue_stats(&db, reader, dedup_salt.as_deref(), cli.batch_size as usize).await {
-            Ok(stats) => stats,
-            Err(err) => {
-                record_failure(&db, run_id, &stats_path, &err.to_string()).await;
-                return Err(err.into());
-            }
-        };
+    let stats = match enqueue_stats(
+        &db,
+        reader,
+        dedup_salt.as_deref(),
+        snapshot_serial.as_deref(),
+        cli.batch_size as usize,
+    )
+    .await
+    {
+        Ok(stats) => stats,
+        Err(err) => {
+            record_failure(&db, run_id, &stats_path, &err.to_string()).await;
+            return Err(err.into());
+        }
+    };
 
     let mode = match &dedup_salt {
         Some(salt) => format!("refresh: salt {salt}"),
@@ -199,6 +210,9 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_serial": stats.skipped_serial,
         "skipped_summary": stats.skipped_summary,
         "skipped_iana": stats.skipped_iana,
+        "networks_upserted": stats.networks_upserted,
+        "asns_upserted": stats.asns_upserted,
+        "snapshot_serial": snapshot_serial,
         "mode": mode,
         "source": stats_path.display().to_string(),
         "dequeue_state": dequeue.description,
@@ -216,13 +230,15 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!(
-        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana; dequeue {})",
+        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana; stored {} networks + {} asn-ranges; dequeue {})",
         stats.enqueued,
         stats_path.display(),
         stats.deduped,
         stats.skipped_serial,
         stats.skipped_summary,
         stats.skipped_iana,
+        stats.networks_upserted,
+        stats.asns_upserted,
         dequeue.description,
     );
     Ok(())
@@ -252,13 +268,9 @@ async fn record_failure(db: &Db, run_id: i64, source: &Path, msg: &str) {
 /// Derive the refresh salt from the NRO serial record (field 3 of the
 /// `2|nro|<date>|<serial>|…` first line), falling back to the file name
 /// plus its mtime so an in-place replaced file still yields a fresh salt.
-fn derive_source_serial(path: &Path) -> Result<String, Box<dyn std::error::Error>> {
-    let first = task_bin::cli::read_first_line(path)?;
-    if nro::is_serial_line(&first)
-        && let Some(serial) = first.split('|').nth(3)
-        && !serial.is_empty()
-    {
-        return Ok(serial.to_string());
+fn derive_source_serial(first_line: &str, path: &Path) -> String {
+    if let Some(serial) = nro::serial_of(first_line) {
+        return serial.to_string();
     }
     // Fall back to the file name + mtime: a plain file-name fallback would keep
     // deduping unchanged lines when a file is replaced in place, silently
@@ -271,7 +283,7 @@ fn derive_source_serial(path: &Path) -> Result<String, Box<dyn std::error::Error
         .and_then(|m| m.modified())
         .map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
         .unwrap_or(0);
-    Ok(format!("{name}@{mtime}"))
+    format!("{name}@{mtime}")
 }
 
 /// Resolve which stats file to read: the explicit `--stats-file`, or the
