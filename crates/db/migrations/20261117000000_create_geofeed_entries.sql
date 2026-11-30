@@ -59,3 +59,25 @@ CREATE INDEX geofeed_entries_prefix_idx ON geofeed_entries USING gist (prefix in
 -- Backs the per-result replace (DELETE ... WHERE rdap_result_address = $1) and
 -- the join back to rdap_results.
 CREATE INDEX geofeed_entries_result_idx ON geofeed_entries (rdap_result_address);
+
+-- Keyset pagination over the contained set. A b-tree on (prefix, id) restricted
+-- to `claim = 'contained'` yields rows already in `ORDER BY prefix, id` order,
+-- so the contained-listing reads can stream straight off the index with no
+-- blocking sort. The partial predicate keeps the index small (contained rows
+-- only) and lets the `prefix > $cursor` seek land on the leading column.
+--
+-- `id` belongs in the key: `DISTINCT ON (prefix) ... ORDER BY prefix, id` needs
+-- both columns to be index-satisfiable. A `(prefix)`-only index supplies prefix
+-- order but leaves rows arbitrary within each prefix, so the `id` tiebreak would
+-- reintroduce the sort this index exists to avoid.
+--
+-- Caveat: the registry-filtered listing still walks contained prefixes across all
+-- registries, because `registry` lives on `rdap_results` and is not a column of
+-- this index. Making that read optimal would need `registry` denormalised here and
+-- a `(registry, prefix)` key.
+--
+-- This stays out of the containment path's way: `prefix >>= $q` is served only by
+-- the GiST `inet_ops` index above, since a b-tree answers only `=`/`<`/`>` and
+-- ordered scans.
+CREATE INDEX geofeed_entries_contained_prefix_idx
+    ON geofeed_entries (prefix, id) WHERE claim = 'contained';

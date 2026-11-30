@@ -24,6 +24,20 @@
 //! prefix may legitimately appear under several `rdap_result_address` values
 //! (different feeds advertising the same network); that is intended
 //! provenance, not a bug.
+//!
+//! Because of that fan-out, the contained-listing reads ([`list_contained`] and
+//! [`list_contained_for_registry`]) collapse the duplication and return **one
+//! row per distinct prefix** rather than one row per referencing query. They
+//! also carry the owning [`Registry`], which lives on
+//! `rdap_results` and so is reached by joining back through
+//! `rdap_result_address`.
+//!
+//! `claim = 'contained'` means the prefix lies wholly inside the referencing
+//! RDAP network, and NRO delegations are disjoint across RIRs, so a prefix can
+//! be contained under at most one registry. That makes the distinct-prefix set
+//! a clean partition by RIR — no prefix surfaces twice under two registries.
+//! (This does *not* hold for the overclaimed classes, where one prefix may be
+//! claimed by unrelated networks across several RIRs.)
 
 use std::net::IpAddr;
 
@@ -33,6 +47,7 @@ use strum::{AsRefStr, Display, EnumIter, EnumString};
 
 use crate::error::Result;
 use crate::pool::Db;
+use crate::results::Registry;
 
 /// How a geofeed line's prefix relates to the IP network of the RDAP query
 /// that referenced the feed (the network object's start–end range).
@@ -178,6 +193,206 @@ impl EntryRow {
             line_number: self.line_number,
         }
     }
+}
+
+/// A distinct `contained` geofeed prefix, tagged with the RIR that claimed it.
+///
+/// One row per **distinct prefix**, not one row per referencing RDAP query: the
+/// N-way duplication of a shared feed line is collapsed by `DISTINCT ON
+/// (prefix)`. Because `contained` attributes a prefix to at most one registry
+/// (NRO delegations are disjoint), the collapsed row's [`Self::registry`] is
+/// well-defined regardless of which duplicate the query happened to keep.
+///
+/// That disjointness is a domain invariant, not a database constraint. If it is
+/// ever violated — a prefix `contained` under two registries — `DISTINCT ON`
+/// silently attributes the row to whichever duplicate has the lowest `id`, with
+/// no signal that the prefix was ambiguous.
+///
+/// The provenance fields ([`Self::rdap_result_address`], [`Self::line_number`])
+/// identify the *winning* row (lowest `id`, i.e. the oldest insert) and should
+/// be treated as representative rather than authoritative — use
+/// [`find_containing`] when per-feed provenance matters.
+#[derive(Debug, Clone)]
+pub struct ContainedEntryRow {
+    /// The RIR of the RDAP query that claimed this prefix.
+    pub registry: Registry,
+    /// The line's network.
+    pub prefix: IpNet,
+    /// Country code, if stored.
+    pub alpha2code: Option<String>,
+    /// Region, if stored.
+    pub region: Option<String>,
+    /// City, if stored.
+    pub city: Option<String>,
+    /// Postal code, if stored.
+    pub postal_code: Option<String>,
+    /// Source line number of the winning row.
+    pub line_number: i64,
+    /// The `rdap_results.address` of the winning row.
+    pub rdap_result_address: IpAddr,
+}
+
+/// Private decode row for the contained-listing join. Both `inet` columns arrive
+/// as `IpNet`; `rdap_result_address` is narrowed to [`std::net::IpAddr`] in
+/// [`ContainedEntryRow`], while `prefix` stays a network.
+#[derive(Debug, FromRow)]
+struct ContainedRow {
+    registry: Registry,
+    prefix: IpNet,
+    alpha2code: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    postal_code: Option<String>,
+    line_number: i64,
+    rdap_result_address: IpNet,
+}
+
+impl ContainedRow {
+    fn into_row(self) -> ContainedEntryRow {
+        ContainedEntryRow {
+            registry: self.registry,
+            prefix: self.prefix,
+            alpha2code: self.alpha2code,
+            region: self.region,
+            city: self.city,
+            postal_code: self.postal_code,
+            line_number: self.line_number,
+            rdap_result_address: self.rdap_result_address.network(),
+        }
+    }
+}
+
+/// Shared body of [`list_contained`] and [`list_contained_for_registry`].
+///
+/// `registry = None` means "any registry"; `after` is the last
+/// [`ContainedEntryRow::prefix`] from the previous page (`None` for the first).
+///
+/// # Why four SQL texts instead of `OR` guards
+///
+/// The tempting single query writes the optional predicates as
+/// `($1::rir_registry IS NULL OR r.registry = $1)` and
+/// `($2::inet IS NULL OR e.prefix > $2)`. That is a trap for the cursor
+/// predicate: under a *generic* plan Postgres cannot fold the guard, so the
+/// cursor degrades from an index seek to a post-filter over the whole partial
+/// index. Measured on a 10k-row contained set with the cursor near the end:
+///
+/// ```text
+/// OR-guard: Filter: (($1 IS NULL) OR (prefix > $1))  Rows Removed by Filter: 9961   0.549 ms
+/// clean:    Index Cond: (prefix > $1)                                              0.023 ms
+/// ```
+///
+/// `plan_cache_mode = auto` hides this by preferring custom plans, but sqlx caches
+/// prepared statements per connection and Postgres may promote to the generic plan
+/// — so the degradation is a matter of when, not if. Emitting a SQL text per
+/// `(registry?, cursor?)` combination keeps `e.prefix > $n` a clean
+/// `Index Cond` under both plan flavours.
+///
+/// `claim = 'contained'` stays a **literal** in every variant for the same
+/// reason: a bind parameter there would break the partial index's predicate
+/// matching under a generic plan.
+async fn list_contained_exec(
+    db: &Db,
+    registry: Option<Registry>,
+    after: Option<IpNet>,
+    limit: i64,
+) -> Result<Vec<ContainedEntryRow>> {
+    const SELECT: &str = "SELECT DISTINCT ON (e.prefix)
+                                r.registry,
+                                e.prefix,
+                                e.alpha2code,
+                                e.region,
+                                e.city,
+                                e.postal_code,
+                                e.line_number,
+                                e.rdap_result_address
+                         FROM geofeed_entries e
+                         JOIN rdap_results r ON r.address = e.rdap_result_address
+                         WHERE e.claim = 'contained'";
+    const TAIL: &str = " ORDER BY e.prefix, e.id LIMIT ";
+
+    let rows = match (registry, after) {
+        (None, None) => {
+            let sql = format!("{SELECT}{TAIL}$1");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+        (None, Some(after)) => {
+            let sql = format!("{SELECT} AND e.prefix > $1{TAIL}$2");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(after)
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+        (Some(registry), None) => {
+            let sql = format!("{SELECT} AND r.registry = $1{TAIL}$2");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(registry)
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+        (Some(registry), Some(after)) => {
+            let sql = format!("{SELECT} AND r.registry = $1 AND e.prefix > $2{TAIL}$3");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(registry)
+                .bind(after)
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+    };
+    Ok(rows.into_iter().map(ContainedRow::into_row).collect())
+}
+
+/// Every distinct prefix whose claim is [`GeofeedClaim::Contained`], keyset
+/// paginated by prefix.
+///
+/// Pass `after = None` for the first page, then the last
+/// [`ContainedEntryRow::prefix`] of each page for the next. The cursor is
+/// exclusive — it never re-yields the row it names — and a page shorter than
+/// `limit` means the end of the set has been reached.
+///
+/// Prefixes come back in Postgres `inet` order: all v4 before all v6, then by
+/// address, then by mask length **ascending** (so for one address, `/8` precedes
+/// `/16` precedes `/24`).
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
+/// including `limit <= 0`, which Postgres rejects (`LIMIT must not be negative`).
+/// Note that `limit == 0` is accepted but returns an empty page, which is
+/// indistinguishable from end-of-set; pass a positive page size.
+pub async fn list_contained(
+    db: &Db,
+    after: Option<IpNet>,
+    limit: i64,
+) -> Result<Vec<ContainedEntryRow>> {
+    list_contained_exec(db, None, after, limit).await
+}
+
+/// Every distinct [`GeofeedClaim::Contained`] prefix attributed to `registry`,
+/// keyset paginated by prefix.
+///
+/// The registry lives on `rdap_results`, so this joins back through
+/// `rdap_result_address`; the filter is applied after the join, which means the
+/// scan walks contained prefixes across all registries until `limit` survive.
+///
+/// Pagination semantics and ordering are as [`list_contained`].
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
+/// including `limit <= 0`; see [`list_contained`].
+pub async fn list_contained_for_registry(
+    db: &Db,
+    registry: Registry,
+    after: Option<IpNet>,
+    limit: i64,
+) -> Result<Vec<ContainedEntryRow>> {
+    list_contained_exec(db, Some(registry), after, limit).await
 }
 
 /// Replace every geofeed entry belonging to `rdap_address` with `entries`.
