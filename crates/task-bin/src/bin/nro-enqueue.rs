@@ -14,44 +14,50 @@
 //! key with the file's NRO serial instead, re-queuing every line of the
 //! snapshot for a full refresh (still idempotent per serial).
 //!
-//! **Idle gate.** Before inserting, the binary checks the `nro-dequeue`
-//! worker's live `task_runs` row: it must report `idle` with a heartbeat no
-//! older than `--dequeue-idle-max-secs`. If the worker is still draining (or
-//! has crashed, or never ran), the enqueue refuses and exits non-zero so the
-//! queue never accumulates two snapshots' worth of backlog. `--force` bypasses
-//! the gate (for bootstrap and `--once`-style setups). The observed dequeue
-//! state is recorded in this run's `detail` either way.
+//! **Per-registry idle gate.** Before inserting, the binary reads every RIR
+//! dequeue worker's live `task_runs` row (`nro-dequeue/<registry>`). A record
+//! is enqueued only if its registry's worker reports `idle` with a heartbeat no
+//! older than `--dequeue-idle-max-secs`; records for a still-draining (or
+//! crashed, or never-run) registry are skipped (counted `skipped_busy`) so that
+//! RIR's queue never accumulates two snapshots' worth of backlog. The run
+//! refuses (exits non-zero) only when **nothing** could be enqueued — i.e. no
+//! registry is idle. `--force` enqueues to every registry regardless (for
+//! bootstrap and `--once`-style setups). The observed per-registry states are
+//! recorded in this run's `detail` either way.
 //!
 //! The gate is a check-then-insert and does **not** serialize concurrent
 //! enqueuers: two overlapping `nro-enqueue` runs could both pass the gate and
 //! both insert. It assumes a single enqueuer (the shipped supercronic crontab
 //! never overlaps the same entry). `--dequeue-idle-max-secs` must stay larger
-//! than the dequeue worker's `--idle-poll-secs`, or a healthy idle worker
+//! than the dequeue workers' `--idle-poll-secs`, or a healthy idle worker
 //! reads as crashed.
 //!
 //! The record classification lives in `task_bin::nro` and the DB-backed
 //! pipeline in `task_bin::nro_queue`; this binary is a thin CLI that resolves
 //! the input file, connects the database and reports the result.
 
+use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, UNIX_EPOCH};
 
 use clap::Parser;
-use db::{Db, task_runs};
+use db::{
+    Db,
+    results::{Registry, all_registries},
+    task_runs,
+};
 use task_bin::nro::{self, NRO_BASE_NAME, NroError};
-use task_bin::nro_queue::enqueue_stats;
-use task_bin::taskrun;
+use task_bin::nro_queue::{dequeue_task_for, enqueue_stats};
+use task_bin::taskrun::{self, WorkerState};
 
 /// Default number of entries buffered per insert batch (one flush per batch).
 const DEFAULT_BATCH_SIZE: usize = 1000;
-/// Default staleness ceiling for the dequeue worker's heartbeat. Comfortably
+/// Default staleness ceiling for a dequeue worker's heartbeat. Comfortably
 /// larger than the dequeue's default 30 s idle poll so a healthy idle worker
 /// always passes, while a crashed one goes stale.
 const DEFAULT_DEQUEUE_IDLE_MAX_SECS: u64 = 120;
-/// The `task_runs` task name of the worker whose idle state gates this run.
-const DEQUEUE_TASK: &str = "nro-dequeue";
 
 /// Enqueue the latest NRO extended-stats file into the Postgres job queue.
 #[derive(Parser)]
@@ -84,9 +90,10 @@ struct Cli {
     )]
     batch_size: u64,
 
-    /// Skip the idle gate and enqueue even if the `nro-dequeue` worker has not
-    /// drained. Without it, the run refuses (exits non-zero) unless the worker
-    /// reports `idle` with a fresh heartbeat.
+    /// Skip the per-registry idle gate and enqueue to every registry even if its
+    /// `nro-dequeue` worker has not drained. Without it, records for a registry
+    /// whose worker is not idle are skipped, and the run refuses (exits
+    /// non-zero) only if no registry's worker is idle.
     #[arg(long)]
     force: bool,
 
@@ -145,27 +152,44 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     // gate, so a refused attempt is still visible on the dashboard.
     let run_id = taskrun::start(&db, "nro-enqueue", cli.keep_days).await?;
 
-    // Idle gate: read the dequeue worker's live state and refuse (unless
-    // --force) until it has drained. The observed state is recorded in this
-    // run's detail whether or not the gate passes.
+    // Per-registry idle gate: read each RIR dequeue worker's live state. Only
+    // registries whose worker is idle are enqueued to; a still-draining RIR's
+    // records are skipped so its queue never grows by a second snapshot. The
+    // observed states are recorded in this run's detail whether or not we
+    // proceed. `--force` enqueues to every registry regardless.
     let max_stale = Duration::from_secs(cli.dequeue_idle_max_secs);
-    let dequeue = match taskrun::worker_state(&db, DEQUEUE_TASK, max_stale).await {
-        Ok(state) => state,
-        Err(err) => {
-            record_failure(&db, run_id, &stats_path, &err.to_string()).await;
-            return Err(err.into());
+    let mut allowed: HashSet<Registry> = HashSet::new();
+    let mut states: Vec<(Registry, WorkerState)> = Vec::new();
+    for registry in all_registries() {
+        let state = match taskrun::worker_state(&db, &dequeue_task_for(&registry), max_stale).await
+        {
+            Ok(state) => state,
+            Err(err) => {
+                record_failure(&db, run_id, &stats_path, &err.to_string()).await;
+                return Err(err.into());
+            }
+        };
+        if state.idle || cli.force {
+            allowed.insert(registry);
         }
-    };
+        states.push((registry, state));
+    }
 
-    if !cli.force && !dequeue.idle {
+    // Refuse only when nothing could be enqueued: not forced and no worker idle.
+    if !cli.force && allowed.is_empty() {
+        let busy: Vec<String> = states
+            .iter()
+            .filter(|(_, s)| !s.idle)
+            .map(|(r, s)| format!("{r} ({})", s.description))
+            .collect();
         let msg = format!(
-            "nro-dequeue is not idle ({}); pass --force to enqueue anyway",
-            dequeue.description
+            "no nro-dequeue worker is idle ({}); pass --force to enqueue anyway",
+            busy.join(", ")
         );
         let detail = serde_json::json!({
             "gate": "refused",
             "source": stats_path.display().to_string(),
-            "dequeue_state": dequeue.description,
+            "dequeue_states": states_json(&states),
         })
         .to_string();
         // Best-effort: a failed record must not mask the refusal.
@@ -189,6 +213,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         dedup_salt.as_deref(),
         snapshot_serial.as_deref(),
         cli.batch_size as usize,
+        &allowed,
     )
     .await
     {
@@ -210,13 +235,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_serial": stats.skipped_serial,
         "skipped_summary": stats.skipped_summary,
         "skipped_iana": stats.skipped_iana,
+        "skipped_busy": stats.skipped_busy,
         "networks_upserted": stats.networks_upserted,
         "asns_upserted": stats.asns_upserted,
         "snapshot_serial": snapshot_serial,
         "mode": mode,
         "source": stats_path.display().to_string(),
-        "dequeue_state": dequeue.description,
-        "dequeue_idle": dequeue.idle,
+        "allowed_registries": allowed.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+        "dequeue_states": states_json(&states),
         "forced": cli.force,
     })
     .to_string();
@@ -230,18 +256,32 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!(
-        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana; stored {} networks + {} asn-ranges; dequeue {})",
+        "enqueued {} entries from {} [{mode}] (deduped {}, skipped {} serial + {} summary + {} iana + {} busy; stored {} networks + {} asn-ranges; {} registries idle)",
         stats.enqueued,
         stats_path.display(),
         stats.deduped,
         stats.skipped_serial,
         stats.skipped_summary,
         stats.skipped_iana,
+        stats.skipped_busy,
         stats.networks_upserted,
         stats.asns_upserted,
-        dequeue.description,
+        allowed.len(),
     );
     Ok(())
+}
+
+/// Render the per-registry dequeue worker states as a JSON object keyed by
+/// registry handle (e.g. `{"arin": "idle (2s ago)", "apnic": "never run"}`).
+fn states_json(states: &[(Registry, WorkerState)]) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for (registry, state) in states {
+        map.insert(
+            registry.to_string(),
+            serde_json::Value::String(state.description.clone()),
+        );
+    }
+    serde_json::Value::Object(map)
 }
 
 /// Record a terminal `failed` run for a mid-pipeline error, best-effort.

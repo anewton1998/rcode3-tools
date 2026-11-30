@@ -19,3 +19,8 @@
 
 # Daily at 03:00 UTC: collect NRO extended stats.
 0 3 * * * /app/bin/nro-extended-stats
+
+# NOTE: the dequeue worker is NOT a cron job. Run it as a separate persistent
+# container: `/app/bin/nro-dequeue` launches one worker per RIR (each with its
+# own queue + rate limit) and shuts them all down gracefully on SIGTERM. See the
+# README "Dequeue worker" section for per-registry rate-limit env vars.

@@ -209,13 +209,17 @@ your own file:
 supercronic forwards SIGTERM to the running job and exits, so `docker stop`
 shuts the cron container down cleanly.
 
-**Dequeue worker** — `nro-dequeue` runs as a persistent worker: it drains the
-Postgres job queue, and when empty it idles (`--idle-poll-secs`, default 30) and
-re-checks rather than exiting, so it picks up newly enqueued work without a
-restart. It shuts down **gracefully** on `SIGTERM` (or Ctrl-C): it stops
-claiming new rounds, releases any claimed-but-unstarted rows back to `pending`,
-and lets the one in-flight RDAP/geofeed item finish before exiting — so
-`docker stop` never strands a row in `running`.
+**Dequeue worker** — `nro-dequeue` runs as a **persistent set of per-registry
+workers**: launching the binary starts one worker per RIR (or the subset given by
+`--registry`), each draining its own registry-scoped queue
+(`nro-delegations/<registry>`) and enforcing its **own** per-host rate limit, so
+one slow or heavily-limited RIR never throttles the others. When a queue is empty
+its worker idles (`--idle-poll-secs`, default 30) and re-checks rather than
+exiting, so it picks up newly enqueued work without a restart. A single `SIGTERM`
+(or Ctrl-C) shuts **all** workers down **gracefully**: each stops claiming new
+rounds, releases any claimed-but-unstarted rows back to `pending`, and lets its
+one in-flight RDAP/geofeed item finish before the process exits — so `docker
+stop` never strands a row in `running`.
 
 ```sh
 docker run -d --restart=unless-stopped --env-file .env \
@@ -223,10 +227,24 @@ docker run -d --restart=unless-stopped --env-file .env \
   /app/bin/nro-dequeue
 ```
 
-Pass `--once` for the old drain-and-exit behaviour (useful for one-shot or
+**Per-registry rate limiting.** A global `--requests-per-min`/`--burst` (env
+`NRO_REQUESTS_PER_MIN`/`NRO_BURST`) is the default for every RIR;
+`--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`, comma-separated)
+overrides it for a named registry, e.g. `--rate-limit arin=12/2` or
+`NRO_RATE_LIMITS=arin=12/2,apnic=4`. Precedence is per-registry CLI →
+per-registry env → global CLI → global env → built-in (6/min, burst 1).
+
+Pass `--once` for the drain-and-exit behaviour (useful for one-shot or
 cron-style runs). Jobs are claimed with a lease, so running several dequeue
-containers concurrently is safe; each paces itself at one RDAP query per
-registry host per minute.
+containers concurrently is safe. To keep that guarantee, each worker caps its
+effective `--claim-batch` to `requests_per_min × lease_minutes`, so a claimed
+batch always drains within one lease at the configured rate and its tail never
+sits `running` past its lease where a peer could re-claim it.
+
+**Enqueue gating.** `nro-enqueue` reads each RIR worker's idle state and only
+enqueues to registries whose worker is idle (a still-draining RIR's records are
+skipped so its queue never doubles); it refuses (exits non-zero) only when no
+registry is idle. `--force` enqueues to every registry regardless.
 
 ## Vendored assets
 

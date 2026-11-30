@@ -21,12 +21,14 @@
 //!   `contained`, `partially_overclaimed`, `overclaimed`, or `not_applicable`
 //!   when there is no comparable network. This surfaces feeds that geolocate
 //!   networks the queried resource does not own.
-//! - **Round-robin + rate limiting.** The claim returns one record per registry
-//!   each round (rotating so no tail registry starves), so registries interleave;
-//!   the in-memory [`HostRateLimiter`] additionally applies a per-host token
-//!   bucket (`requests_per_min` sustained rate, `burst` capacity), keyed on the
-//!   registry name — which maps 1:1 to the RDAP host in practice (the geofeed
-//!   host is tracked under its own key).
+//! - **Per-registry queue + rate limiting.** Each worker drains one
+//!   registry-scoped topic (`nro-delegations/<registry>`) with
+//!   [`queue::claim_many`], and its in-memory [`HostRateLimiter`] applies a
+//!   per-host token bucket (`requests_per_min` sustained rate, `burst`
+//!   capacity) keyed on the host — the registry name maps 1:1 to the RDAP host
+//!   in practice (the geofeed host is tracked under its own key). Because each
+//!   RIR has its own worker and its own limiter, one slow or heavily-limited
+//!   registry never throttles the others.
 //! - **Dry-run restores the queue.** It claims (to exercise scheduling), counts,
 //!   and then releases every claimed row back to `pending` with its `attempts`
 //!   restored — no network, no stores.
@@ -42,9 +44,10 @@
 //! - **Idle reporting.** When `config.run_id` names a `task_runs` row, the loop
 //!   heartbeats that row each round — `idle` after an empty claim, `running`
 //!   after a productive one — so `nro-enqueue` can gate itself on the worker
-//!   having drained (see [`crate::taskrun`] and [`db::task_runs::worker_is_idle`]).
+//!   having drained (see [`crate::taskrun`] and [`db::task_runs::latest_run_idle`]).
 //!   A heartbeat failure is logged and never aborts the run.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
 use std::time::Duration;
@@ -58,7 +61,6 @@ use thiserror::Error;
 
 use crate::geofeed::{GeofeedReport, same_family_ordered, validate_geofeed};
 use crate::nro::should_skip_line;
-use crate::nro_queue::NRO_TOPIC;
 use crate::shutdown::Shutdown;
 
 /// The RFC 9877 link relation type that marks a geofeed link.
@@ -117,6 +119,31 @@ pub struct DequeueStats {
     pub skipped: usize,
     /// Items that failed at the query/store stage.
     pub failed: usize,
+}
+
+impl std::ops::AddAssign for DequeueStats {
+    /// Fold another pass's counts into `self` (used to aggregate the per-registry
+    /// workers' stats into one process-level total).
+    fn add_assign(&mut self, o: Self) {
+        self.processed += o.processed;
+        self.queried += o.queried;
+        self.saved += o.saved;
+        self.geofeeds += o.geofeeds;
+        self.geofeed_rows += o.geofeed_rows;
+        self.geofeed_contained += o.geofeed_contained;
+        self.geofeed_partially_overclaimed += o.geofeed_partially_overclaimed;
+        self.geofeed_overclaimed += o.geofeed_overclaimed;
+        self.geofeed_not_applicable += o.geofeed_not_applicable;
+        self.geofeeds_invalid += o.geofeeds_invalid;
+        self.geofeeds_signed += o.geofeeds_signed;
+        self.sig_contained += o.sig_contained;
+        self.sig_partially_overclaimed += o.sig_partially_overclaimed;
+        self.sig_overclaimed += o.sig_overclaimed;
+        self.sig_not_applicable += o.sig_not_applicable;
+        self.discarded_asn += o.discarded_asn;
+        self.skipped += o.skipped;
+        self.failed += o.failed;
+    }
 }
 
 /// What a queued line resolves to.
@@ -235,7 +262,7 @@ fn host_of(url: &str) -> &str {
 }
 
 /// Errors from building a [`HostRateLimiter`] with an impossible rate/burst
-/// combination.
+/// combination, or from parsing a `--rate-limit` / `NRO_RATE_LIMITS` entry.
 #[derive(Debug, Error)]
 pub enum RateLimitError {
     /// `requests_per_min` was zero.
@@ -244,6 +271,17 @@ pub enum RateLimitError {
     /// `burst` was zero.
     #[error("burst must be at least 1")]
     ZeroBurst,
+    /// A `--rate-limit` / `NRO_RATE_LIMITS` entry was malformed.
+    #[error("invalid rate-limit entry {entry:?}: {reason}")]
+    BadEntry { entry: String, reason: String },
+    /// A global rate-limit env var (`NRO_REQUESTS_PER_MIN` / `NRO_BURST`) was
+    /// not a valid integer or was out of range.
+    #[error("invalid {key} value {value:?}: {reason}")]
+    BadValue {
+        key: String,
+        value: String,
+        reason: String,
+    },
 }
 
 /// Build the governor quota: `requests_per_min` cells/minute with a bucket
@@ -286,11 +324,195 @@ impl HostRateLimiter {
     }
 }
 
+/// A fully-resolved (rate, burst) pair for one registry's limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitSpec {
+    /// Sustained requests per minute.
+    pub requests_per_min: u32,
+    /// Token-bucket burst capacity.
+    pub burst: u32,
+}
+
+/// A per-registry override parsed from `--rate-limit` / `NRO_RATE_LIMITS`.
+///
+/// `burst` is optional: `REG=RPM` overrides only the rate (the burst falls back
+/// to the global default); `REG=RPM/BURST` overrides both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimitOverride {
+    /// Sustained requests per minute.
+    pub requests_per_min: u32,
+    /// Burst capacity, if the entry specified one.
+    pub burst: Option<u32>,
+}
+
+/// Inclusive bounds for the rate / burst knobs (mirror the CLI ranges).
+const RPM_RANGE: (u32, u32) = (1, 600);
+/// Inclusive bounds for the burst knob.
+const BURST_RANGE: (u32, u32) = (1, 100);
+
+/// Parse one `REG=RPM[/BURST]` entry into a registry + override.
+///
+/// # Errors
+///
+/// [`RateLimitError::BadEntry`] if the entry has no `=`, an unknown registry, a
+/// non-integer rate/burst, or a value outside the allowed range.
+pub fn parse_rate_limit_entry(
+    entry: &str,
+) -> Result<(Registry, RateLimitOverride), RateLimitError> {
+    let (reg_str, val_str) = entry
+        .split_once('=')
+        .ok_or_else(|| bad_entry(entry, "expected REG=RPM[/BURST]"))?;
+    let registry = reg_str.trim().parse::<Registry>().map_err(|_| {
+        bad_entry(
+            entry,
+            "unknown registry (expected arin|ripencc|apnic|lacnic|afrinic)",
+        )
+    })?;
+    let (rpm_str, burst_str) = match val_str.split_once('/') {
+        Some((r, b)) => (r, Some(b)),
+        None => (val_str, None),
+    };
+    let requests_per_min =
+        parse_bounded(rpm_str, RPM_RANGE).map_err(|reason| bad_entry(entry, reason))?;
+    let burst = burst_str
+        .map(|b| parse_bounded(b, BURST_RANGE).map_err(|reason| bad_entry(entry, reason)))
+        .transpose()?;
+    Ok((
+        registry,
+        RateLimitOverride {
+            requests_per_min,
+            burst,
+        },
+    ))
+}
+
+/// Resolve the global default and the per-registry override map from CLI values
+/// and an injected env lookup.
+///
+/// - **Global rate**: `cli_global_rpm`/`cli_global_burst` if present, else
+///   `NRO_REQUESTS_PER_MIN`/`NRO_BURST`, else the built-in `default`.
+/// - **Per-registry**: entries from `NRO_RATE_LIMITS` (comma-separated), then
+///   overridden by the matching `cli_entries` (`--rate-limit`) for the same
+///   registry, so CLI wins over env per registry.
+///
+/// The env lookup is injected (not `std::env::var`) so the resolution is pure
+/// and unit-testable without mutating the process environment.
+///
+/// # Errors
+///
+/// [`RateLimitError::BadValue`] for a bad global env value, or
+/// [`RateLimitError::BadEntry`] for a malformed per-registry entry.
+pub fn resolve_rate_limits<F: Fn(&str) -> Option<String>>(
+    cli_global_rpm: Option<u32>,
+    cli_global_burst: Option<u32>,
+    cli_entries: &[String],
+    default: RateLimitSpec,
+    env: F,
+) -> Result<(RateLimitSpec, HashMap<Registry, RateLimitOverride>), RateLimitError> {
+    let global = RateLimitSpec {
+        requests_per_min: match cli_global_rpm {
+            Some(v) => v,
+            None => env_u32(
+                &env,
+                "NRO_REQUESTS_PER_MIN",
+                default.requests_per_min,
+                RPM_RANGE,
+            )?,
+        },
+        burst: match cli_global_burst {
+            Some(v) => v,
+            None => env_u32(&env, "NRO_BURST", default.burst, BURST_RANGE)?,
+        },
+    };
+
+    let mut map: HashMap<Registry, RateLimitOverride> = HashMap::new();
+    // Env entries first, so a CLI entry for the same registry overrides it.
+    if let Some(raw) = env_present(&env, "NRO_RATE_LIMITS") {
+        for part in raw.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (reg, ov) = parse_rate_limit_entry(part)?;
+            map.insert(reg, ov);
+        }
+    }
+    for entry in cli_entries {
+        let (reg, ov) = parse_rate_limit_entry(entry)?;
+        map.insert(reg, ov);
+    }
+    Ok((global, map))
+}
+
+/// The effective rate for `registry`: its override (with the burst falling back
+/// to the global burst when the override omitted it) else the global default.
+pub fn effective_for(
+    map: &HashMap<Registry, RateLimitOverride>,
+    registry: Registry,
+    global: RateLimitSpec,
+) -> RateLimitSpec {
+    match map.get(&registry) {
+        Some(ov) => RateLimitSpec {
+            requests_per_min: ov.requests_per_min,
+            burst: ov.burst.unwrap_or(global.burst),
+        },
+        None => global,
+    }
+}
+
+/// A trimmed, non-empty env value, or `None` (whitespace counts as unset).
+fn env_present<F: Fn(&str) -> Option<String>>(env: &F, key: &str) -> Option<String> {
+    env(key)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Read a bounded u32 from the env, falling back to `default` when unset.
+fn env_u32<F: Fn(&str) -> Option<String>>(
+    env: &F,
+    key: &str,
+    default: u32,
+    range: (u32, u32),
+) -> Result<u32, RateLimitError> {
+    match env_present(env, key) {
+        Some(raw) => parse_bounded(&raw, range).map_err(|reason| RateLimitError::BadValue {
+            key: key.into(),
+            value: raw,
+            reason,
+        }),
+        None => Ok(default),
+    }
+}
+
+/// Parse a u32 and check it lies within `range`, returning a reason string on
+/// failure so callers can wrap it in their own error variant.
+fn parse_bounded(raw: &str, range: (u32, u32)) -> Result<u32, String> {
+    let v: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a valid integer: {raw:?}"))?;
+    if v < range.0 || v > range.1 {
+        return Err(format!("out of range {}..={}: {v}", range.0, range.1));
+    }
+    Ok(v)
+}
+
+/// Build a [`RateLimitError::BadEntry`] with the offending entry attached.
+fn bad_entry(entry: &str, reason: impl Into<String>) -> RateLimitError {
+    RateLimitError::BadEntry {
+        entry: entry.to_string(),
+        reason: reason.into(),
+    }
+}
+
 /// Tunables for a dequeue run.
 pub struct DequeueConfig {
     /// Sustained queries per host per minute (token-bucket refill rate).
+    ///
+    /// This is the **resolved** value for the worker's registry (see
+    /// [`resolve_rate_limits`] / [`effective_for`]), not a raw CLI flag.
     pub requests_per_min: u32,
-    /// Token-bucket burst capacity per host.
+    /// Token-bucket burst capacity per host (resolved for the worker's registry).
     pub burst: u32,
     /// How long a claimed job's lease is held before it becomes reclaimable.
     ///
@@ -327,7 +549,7 @@ pub struct DequeueConfig {
     pub run_id: Option<i64>,
 }
 
-/// Drain the queue and process every IP record round-robin by registry.
+/// Drain one per-registry `topic` and process every IP record.
 ///
 /// See the module docs for the claim / rate-limiting / dry-run model. When
 /// `config.idle_poll` is `Some`, an empty round sleeps for that interval and
@@ -345,6 +567,7 @@ pub struct DequeueConfig {
 /// in [`DequeueStats::failed`] and retried with backoff.
 pub async fn dequeue_all(
     db: &Db,
+    topic: &str,
     client: &RdapClient,
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
@@ -353,9 +576,6 @@ pub async fn dequeue_all(
 ) -> Result<DequeueStats, DequeueError> {
     let mut stats = DequeueStats::default();
     let limiter = HostRateLimiter::new(config.requests_per_min, config.burst)?;
-    // Rotating cursor: the last partition served, so the claim's cut-off advances
-    // each round and no tail partition starves when `claim_batch` is small.
-    let mut start_after: Option<String> = None;
     // Jobs claimed but left unfinished (dry-run, or beyond `max_items`). They are
     // released only AFTER the loop: during the loop every claimed row stays
     // `running`, so the loop keeps draining instead of re-claiming them.
@@ -371,14 +591,7 @@ pub async fn dequeue_all(
                 break;
             }
 
-            let jobs = queue::claim_one_per_partition(
-                db,
-                NRO_TOPIC,
-                config.claim_batch,
-                config.lease,
-                start_after.as_deref(),
-            )
-            .await?;
+            let jobs = queue::claim_many(db, topic, config.claim_batch, config.lease).await?;
             if jobs.is_empty() {
                 // Report the empty round before parking, so an observer sees
                 // `idle` during the poll sleep rather than a stale `running`.
@@ -401,8 +614,6 @@ pub async fn dequeue_all(
             // on the previous round) so the worker never looks idle while it
             // still has work in hand.
             heartbeat(db, config, task_runs::TaskRunStatus::Running).await;
-            // Advance the cursor to the last partition served this round.
-            start_after = jobs.last().map(|j| j.partition_key.clone());
 
             for job in jobs {
                 if config.max_items.is_some_and(|max| stats.processed >= max) {
@@ -1152,5 +1363,138 @@ mod tests {
         limiter.wait_for("fresh").await;
         // THEN it did not block
         assert!(start.elapsed() < Duration::from_millis(50));
+    }
+
+    /// A pure, in-memory env lookup so the rate-resolution tests never touch the
+    /// real process environment.
+    fn lookup<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
+        move |key: &str| map.get(key).map(|v| (*v).to_string())
+    }
+
+    const DEFAULT: RateLimitSpec = RateLimitSpec {
+        requests_per_min: 6,
+        burst: 1,
+    };
+
+    #[test]
+    fn parse_rate_limit_entry_parses_rate_only() {
+        // GIVEN an entry with just a rate
+        // WHEN parsed
+        let (reg, ov) = parse_rate_limit_entry("arin=10").expect("parse");
+        // THEN the registry and rate are set and the burst is absent
+        assert_eq!(reg, Registry::Arin);
+        assert_eq!(ov.requests_per_min, 10);
+        assert_eq!(ov.burst, None);
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_parses_rate_and_burst() {
+        // GIVEN an entry with a rate and a burst
+        // WHEN parsed
+        let (reg, ov) = parse_rate_limit_entry("apnic=20/5").expect("parse");
+        // THEN both are captured
+        assert_eq!(reg, Registry::Apnic);
+        assert_eq!(ov.requests_per_min, 20);
+        assert_eq!(ov.burst, Some(5));
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_rejects_bad_input() {
+        // GIVEN malformed / out-of-range entries
+        // THEN each is rejected
+        assert!(parse_rate_limit_entry("arin").is_err()); // no '='
+        assert!(parse_rate_limit_entry("nope=10").is_err()); // unknown registry
+        assert!(parse_rate_limit_entry("arin=abc").is_err()); // non-integer rate
+        assert!(parse_rate_limit_entry("arin=0").is_err()); // rate below min
+        assert!(parse_rate_limit_entry("arin=700").is_err()); // rate above max
+        assert!(parse_rate_limit_entry("arin=10/0").is_err()); // burst below min
+    }
+
+    #[test]
+    fn resolve_rate_limits_cli_global_beats_env() {
+        // GIVEN a CLI global and a conflicting env global
+        let env = lookup(&[("NRO_REQUESTS_PER_MIN", "3"), ("NRO_BURST", "2")]);
+        // WHEN resolved with CLI values present
+        let (global, map) =
+            resolve_rate_limits(Some(9), Some(4), &[], DEFAULT, env).expect("resolve");
+        // THEN CLI wins for the global and there are no per-registry overrides
+        assert_eq!(
+            global,
+            RateLimitSpec {
+                requests_per_min: 9,
+                burst: 4
+            }
+        );
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn resolve_rate_limits_global_falls_back_to_env_then_default() {
+        // GIVEN only `NRO_REQUESTS_PER_MIN` set in env (no CLI global, no NRO_BURST)
+        let env = lookup(&[("NRO_REQUESTS_PER_MIN", "3")]);
+        // WHEN resolved with no CLI global
+        let (global, _) = resolve_rate_limits(None, None, &[], DEFAULT, env).expect("resolve");
+        // THEN the rate comes from env and the burst from the built-in default
+        assert_eq!(
+            global,
+            RateLimitSpec {
+                requests_per_min: 3,
+                burst: 1
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_rate_limits_cli_entry_overrides_env_per_registry() {
+        // GIVEN the same registry set in both env and CLI
+        let env = lookup(&[("NRO_RATE_LIMITS", "arin=3/2,apnic=8")]);
+        let cli = vec!["arin=99".to_string()];
+        // WHEN resolved
+        let (_, map) = resolve_rate_limits(None, None, &cli, DEFAULT, env).expect("resolve");
+        // THEN arin comes from the CLI entry, apnic from the env entry
+        assert_eq!(
+            map[&Registry::Arin],
+            RateLimitOverride {
+                requests_per_min: 99,
+                burst: None
+            }
+        );
+        assert_eq!(
+            map[&Registry::Apnic],
+            RateLimitOverride {
+                requests_per_min: 8,
+                burst: None
+            }
+        );
+    }
+
+    #[test]
+    fn effective_for_falls_back_to_global_burst_when_override_omits_it() {
+        // GIVEN an override with no burst and a global with burst 7
+        let mut map = HashMap::new();
+        map.insert(
+            Registry::Arin,
+            RateLimitOverride {
+                requests_per_min: 42,
+                burst: None,
+            },
+        );
+        let global = RateLimitSpec {
+            requests_per_min: 6,
+            burst: 7,
+        };
+        // WHEN resolving the effective rate for arin
+        let eff = effective_for(&map, Registry::Arin, global);
+        // THEN the rate is the override's and the burst is the global's
+        assert_eq!(
+            eff,
+            RateLimitSpec {
+                requests_per_min: 42,
+                burst: 7
+            }
+        );
+        // AND a registry with no override gets the global wholesale
+        assert_eq!(effective_for(&map, Registry::Apnic, global), global);
     }
 }

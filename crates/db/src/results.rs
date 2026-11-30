@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use sqlx::{Executor, FromRow, Postgres, Transaction, Type};
-use strum::{AsRefStr, Display, EnumIter, EnumString};
+use strum::{AsRefStr, Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::error::Result;
 use crate::pool::Db;
@@ -43,6 +43,15 @@ pub enum Registry {
     Lacnic,
     /// African Network Information Center.
     Afrinic,
+}
+
+/// Every RIR that serves RDAP, in a stable order.
+///
+/// Lets callers iterate the registry set (e.g. to spawn one worker per RIR or to
+/// gate on each RIR's worker) without depending on `strum::IntoEnumIterator`
+/// themselves.
+pub fn all_registries() -> Vec<Registry> {
+    Registry::iter().collect()
 }
 
 /// The RFC 9632 §5 RPKI authenticator extracted from a geofeed file, stored on

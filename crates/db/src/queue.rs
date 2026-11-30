@@ -267,6 +267,53 @@ pub async fn claim_one_per_partition(
     Ok(jobs)
 }
 
+/// Claim up to `limit` jobs from a single `topic` (FIFO by `id`), taking a
+/// `lease`-long lock and incrementing `attempts`.
+///
+/// Unlike [`claim_one_per_partition`] this makes no attempt to interleave
+/// partitions: it simply drains the oldest claimable rows of one topic. Use it
+/// when the topic itself is the unit of fairness (e.g. a per-registry queue where
+/// the consumer's rate limiter, not the claim, spaces the work).
+///
+/// A row is claimable when it is `pending` (with no unexpired retry-backoff lease)
+/// **or** `running` with an expired lease, and `FOR UPDATE SKIP LOCKED` keeps this
+/// safe under concurrent consumers.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn claim_many(db: &Db, topic: &str, limit: i64, lease: Duration) -> Result<Vec<Job>> {
+    let lease_secs = lease.as_secs_f64();
+    let jobs = sqlx::query_as::<_, Job>(
+        "WITH claimed AS (
+             SELECT id
+             FROM queue_jobs
+             WHERE topic = $1
+               AND status IN ('pending', 'running')
+               AND (locked_until IS NULL OR locked_until <= now())
+             ORDER BY id
+             LIMIT $2
+             FOR UPDATE SKIP LOCKED
+         )
+         UPDATE queue_jobs
+         SET status = 'running',
+             attempts = attempts + 1,
+             locked_until = now() + make_interval(secs => $3::double precision),
+             updated_at = now()
+         FROM claimed
+         WHERE queue_jobs.id = claimed.id
+         RETURNING queue_jobs.id, queue_jobs.topic, queue_jobs.payload,
+                   queue_jobs.partition_key, queue_jobs.attempts,
+                   queue_jobs.locked_until, queue_jobs.created_at",
+    )
+    .bind(topic)
+    .bind(limit)
+    .bind(lease_secs)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(jobs)
+}
+
 /// Non-mutating counterpart of [`claim_one_per_partition`]: peek one pending job
 /// per partition without locking or changing status (for dry-run scheduling).
 ///
