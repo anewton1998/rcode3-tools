@@ -2,9 +2,11 @@
 //! Postgres via `db::testutil`. Run with `cargo test -p task-bin` (Docker).
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use db::results::{Registry, all_registries};
-use task_bin::nro_queue::{self, EnqueueStats, topic_for};
+use task_bin::nro::NRO_BASE_NAME;
+use task_bin::nro_queue::{self, EnqueueConfig, EnqueueStats, topic_for};
 
 /// A fixture with one of each skipped record kind plus two RIR entries.
 const FIXTURE: &str = "2|nro|20261108|775178|19821213|20261108|+0000\n\
@@ -354,4 +356,112 @@ async fn empty_allowed_set_skips_every_record() {
     assert_eq!(stats.skipped_busy, 2);
     assert_eq!(stats.asns_upserted, 2);
     assert_eq!(pending_across_registries(&ctx.db).await, 0);
+}
+
+/// Create a uniquely-named temp directory for an orchestrator test.
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "task-bin-enqueue-{}-{}-{}",
+        tag,
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+/// Build an [`EnqueueConfig`] pointing at `work_dir` / optional `stats_file`.
+fn config(work_dir: PathBuf, stats_file: Option<PathBuf>, force: bool) -> EnqueueConfig {
+    EnqueueConfig {
+        work_dir,
+        base_name: NRO_BASE_NAME.to_string(),
+        stats_file,
+        refresh: false,
+        batch_size: 4,
+        force,
+        dequeue_idle_max_secs: 120,
+        keep_days: 30,
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_enqueues_explicit_file_when_forced() {
+    // GIVEN a fixture file and force set (bypasses the idle gate on a fresh DB)
+    let ctx = db::testutil::fresh_db().await;
+    let dir = temp_dir("forced");
+    let file = dir.join("snapshot");
+    std::fs::write(&file, FIXTURE).expect("write fixture");
+    let cfg = config(dir.clone(), Some(file.clone()), true);
+    // WHEN the orchestrator runs
+    let report = nro_queue::run(&ctx.db, &cfg).await.expect("run");
+    // THEN it read the explicit file, forced every registry and enqueued the
+    // two RIR records (skipping serial/summary/iana)
+    assert!(!report.refused);
+    assert!(report.forced);
+    assert_eq!(report.source, file);
+    assert_eq!(report.snapshot_serial.as_deref(), Some("775178"));
+    assert_eq!(report.stats.enqueued, 2);
+    assert_eq!(report.stats.skipped_serial, 1);
+    assert_eq!(report.stats.skipped_summary, 3);
+    assert_eq!(report.stats.skipped_iana, 1);
+    assert_eq!(report.allowed.len(), 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orchestrator_refuses_when_no_worker_is_idle() {
+    // GIVEN a fixture file and no force, on a fresh DB where no dequeue worker
+    // has ever run (so none reports idle)
+    let ctx = db::testutil::fresh_db().await;
+    let dir = temp_dir("refuse");
+    let file = dir.join("snapshot");
+    std::fs::write(&file, FIXTURE).expect("write fixture");
+    let cfg = config(dir.clone(), Some(file.clone()), false);
+    // WHEN the orchestrator runs
+    let report = nro_queue::run(&ctx.db, &cfg).await.expect("run");
+    // THEN the gate refuses: nothing allowed, no counters, every registry
+    // observed as not idle
+    assert!(report.refused);
+    assert!(!report.forced);
+    assert!(report.allowed.is_empty());
+    assert_eq!(report.stats, EnqueueStats::default());
+    assert_eq!(report.dequeue_states.len(), 5);
+    assert!(report.dequeue_states.iter().all(|(_, s)| !s.idle));
+    assert_eq!(pending_across_registries(&ctx.db).await, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orchestrator_discovers_latest_file_in_work_dir() {
+    // GIVEN a timestamped snapshot in the work dir and no explicit stats_file
+    let ctx = db::testutil::fresh_db().await;
+    let dir = temp_dir("discover");
+    let named = dir.join(format!("{NRO_BASE_NAME}-20261108T145855Z"));
+    std::fs::write(&named, FIXTURE).expect("write fixture");
+    let cfg = config(dir.clone(), None, true);
+    // WHEN the orchestrator runs
+    let report = nro_queue::run(&ctx.db, &cfg).await.expect("run");
+    // THEN it discovered the timestamped file and enqueued from it
+    assert_eq!(report.source, named);
+    assert_eq!(report.stats.enqueued, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn orchestrator_errors_on_missing_stats_file() {
+    // GIVEN an explicit stats_file that does not exist
+    let ctx = db::testutil::fresh_db().await;
+    let dir = temp_dir("missing");
+    let missing = dir.join("nope");
+    let cfg = config(dir.clone(), Some(missing), true);
+    // WHEN the orchestrator runs
+    let err = nro_queue::run(&ctx.db, &cfg)
+        .await
+        .expect_err("missing file must fail");
+    // THEN it surfaces as a stats-file resolution error
+    assert!(matches!(err, nro_queue::EnqueueError::Nro(_)));
+    let _ = std::fs::remove_dir_all(&dir);
 }

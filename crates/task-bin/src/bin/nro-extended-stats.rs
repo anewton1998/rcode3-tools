@@ -35,15 +35,22 @@ const TASK_NAME: &str = "nro-extended-stats";
 
 /// Download the NRO extended stats file into the work directory, stamping the
 /// file name with the download time.
+///
+/// The output directory, base name and run-retention are shared with
+/// `nro-enqueue` via the environment (`NRO_WORK_DIR`, `NRO_BASE_NAME`,
+/// `NRO_KEEP_DAYS`), so one `.env` points the producer and the consumer at the
+/// same snapshot directory.
 #[derive(Parser)]
 #[command(name = "nro-extended-stats", version, about)]
 struct Cli {
     /// Directory to write the timestamped file into.
-    #[arg(long, default_value = "work")]
+    /// Shared with `nro-enqueue` via `NRO_WORK_DIR`.
+    #[arg(long, env = "NRO_WORK_DIR", default_value = "work")]
     out_dir: PathBuf,
 
     /// Base file name before the download timestamp is appended.
-    #[arg(long, default_value = NRO_BASE_NAME)]
+    /// Shared with `nro-enqueue` via `NRO_BASE_NAME`.
+    #[arg(long, env = "NRO_BASE_NAME", default_value = NRO_BASE_NAME)]
     base_name: String,
 
     /// Source URL of the NRO extended stats file.
@@ -61,11 +68,21 @@ struct Cli {
     /// Days of this task's own completed/failed run history to keep; older
     /// terminal runs are pruned at startup. Recording is best-effort: with no
     /// `DATABASE_URL` configured the binary runs exactly as before.
-    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Shared across the task binaries via `NRO_KEEP_DAYS`.
+    #[arg(
+        long,
+        env = "NRO_KEEP_DAYS",
+        default_value_t = taskrun::DEFAULT_KEEP_DAYS,
+        value_parser = clap::value_parser!(u64).range(1..)
+    )]
     keep_days: u64,
 }
 
 fn main() -> ExitCode {
+    // Load `.env` before clap reads the environment so the shared `NRO_*`
+    // vars reach the `env` feature. Best-effort: a missing `.env` is normal
+    // in production, where real env vars are injected instead.
+    let _ = dotenvy::dotenv();
     let cli = Cli::parse();
     run_or_exit("nro-extended-stats", || run(&cli))
 }

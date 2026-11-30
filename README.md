@@ -250,6 +250,18 @@ enqueues to registries whose worker is idle (a still-draining RIR's records are
 skipped so its queue never doubles); it refuses (exits non-zero) only when no
 registry is idle. `--force` enqueues to every registry regardless.
 
+**Enqueue configuration.** Every `nro-enqueue` flag is also readable from the
+environment (clap's `env` feature, with a local `.env` loaded first via
+`dotenvy`), so precedence is CLI flag → real env → `.env` file → built-in
+default. The work directory, base name and run-retention are shared with the
+producer `nro-extended-stats` (`NRO_WORK_DIR`, `NRO_BASE_NAME`, `NRO_KEEP_DAYS`);
+the rest are enqueue-specific: `NRO_ENQUEUE_STATS_FILE`, `NRO_ENQUEUE_REFRESH`,
+`NRO_ENQUEUE_BATCH_SIZE` (1..=1000000), `NRO_ENQUEUE_FORCE`, and
+`NRO_ENQUEUE_DEQUEUE_IDLE_MAX_SECS` (1..=86400, the heartbeat staleness ceiling
+— keep it larger than the dequeue `--idle-poll-secs`). Boolean flags take
+`true`/`false`; a blank value for any flag is an explicit startup error rather
+than a silent fallback — unset the variable to use the default.
+
 ## Vendored assets
 
 Committed to git so the build never needs a package manager:

@@ -45,17 +45,31 @@
 //!   `snapshot_serial` records which snapshot last wrote each row.
 //! - Lines are read with [`BufRead::lines`], which strips the line terminator
 //!   (LF or CRLF), so the field-based classifiers never see a stray `\r`.
+//! - **Orchestration lives here too.** [`run`] resolves the input file, runs the
+//!   per-registry idle gate and drives [`enqueue_stats`], so the `nro-enqueue`
+//!   binary stays a thin clap wrapper that only builds an [`EnqueueConfig`] from
+//!   its parsed flags (each also readable from the environment) and reports the
+//!   resulting [`EnqueueReport`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, UNIX_EPOCH};
 
-use db::{Db, nro, queue, results::Registry};
+use thiserror::Error;
 
-use crate::nro::{
-    DelegationRecord, NroError, is_iana_line, is_serial_line, is_summary_line,
-    parse_delegation_line,
+use db::{
+    Db, nro, queue,
+    results::{Registry, all_registries},
 };
+
+use crate::cli::read_first_line;
+use crate::nro::{
+    DelegationRecord, NroError, is_iana_line, is_serial_line, is_summary_line, latest_stats_file,
+    parse_delegation_line, serial_of, validate_first_line,
+};
+use crate::taskrun::{self, WorkerState};
 
 /// The base queue topic this pipeline produces to and the dequeue consumes from.
 ///
@@ -374,6 +388,206 @@ async fn flush(
     stats.networks_upserted += networks as usize;
     stats.asns_upserted += asns as usize;
     Ok(())
+}
+
+/// All CLI-resolved knobs for one `nro-enqueue` run.
+///
+/// The binary parses these (via clap, with its `env` feature) and hands the whole
+/// set here so the pipeline owns file resolution, the idle gate and the enqueue.
+/// `keep_days` is carried for the caller's `task_runs` retention; the pipeline
+/// itself does not open the run row.
+#[derive(Debug, Clone)]
+pub struct EnqueueConfig {
+    /// Work directory that holds the timestamped stats files.
+    pub work_dir: PathBuf,
+    /// Base name used to discover the latest stats file in the work directory.
+    pub base_name: String,
+    /// Explicit stats file to read instead of auto-discovering the latest.
+    pub stats_file: Option<PathBuf>,
+    /// Full-refresh: salt the per-row dedup key with the file's NRO serial so
+    /// every line of the snapshot re-enqueues.
+    pub refresh: bool,
+    /// Entries buffered per insert batch.
+    pub batch_size: usize,
+    /// Skip the per-registry idle gate and enqueue to every registry.
+    pub force: bool,
+    /// Staleness ceiling (seconds) for a dequeue worker's heartbeat to still
+    /// count as idle.
+    pub dequeue_idle_max_secs: u64,
+    /// Days of this task's own terminal run history to keep (used by the caller).
+    pub keep_days: u64,
+}
+
+/// Outcome of an [`run`] pass — either a completed enqueue or a gate refusal.
+#[derive(Debug)]
+pub struct EnqueueReport {
+    /// Per-pass counters (all zero when [`refused`](Self::refused)).
+    pub stats: EnqueueStats,
+    /// The stats file that was read (or would have been read).
+    pub source: PathBuf,
+    /// The snapshot's NRO serial, if the first line carried one.
+    pub snapshot_serial: Option<String>,
+    /// Human-readable dedup mode for the run detail / summary line.
+    pub mode: String,
+    /// Registries the gate allowed (empty when [`refused`](Self::refused)).
+    pub allowed: HashSet<Registry>,
+    /// Every registry's observed dequeue-worker state.
+    pub dequeue_states: Vec<(Registry, WorkerState)>,
+    /// `true` when the gate refused (no registry idle and `force` not set).
+    pub refused: bool,
+    /// Whether `force` was set.
+    pub forced: bool,
+}
+
+/// Errors that abort an [`run`] pass before any report is produced.
+#[derive(Debug, Error)]
+pub enum EnqueueError {
+    /// A stats-file format or queue-insert error.
+    #[error(transparent)]
+    Nro(#[from] NroError),
+    /// A database error (idle-gate read or batch transaction).
+    #[error(transparent)]
+    Db(#[from] db::DbError),
+    /// The stats file could not be opened or its first line read.
+    #[error(transparent)]
+    Io(#[from] std::io::Error),
+}
+
+/// Resolve the input file, run the per-registry idle gate, and enqueue the
+/// snapshot into the durable queue.
+///
+/// This is the orchestration the `nro-enqueue` binary used to do inline: it
+/// resolves the stats file from `config`, validates the payload, derives the
+/// snapshot serial and (for `refresh`) the dedup salt, reads each RIR dequeue
+/// worker's live state to build the `allowed` set, and streams the records
+/// through [`enqueue_stats`].
+///
+/// A gate refusal (no registry idle and `force` not set) is **not** an error: it
+/// returns `Ok(EnqueueReport { refused: true, .. })` so the caller can still
+/// record the observed states and decide the exit code. Only IO / DB / format
+/// failures return `Err`.
+///
+/// # Errors
+///
+/// [`EnqueueError::Nro`] for a stats-format or queue-insert failure,
+/// [`EnqueueError::Db`] for an idle-gate read failure, [`EnqueueError::Io`] when
+/// the file cannot be opened or its first line read.
+pub async fn run(db: &Db, config: &EnqueueConfig) -> Result<EnqueueReport, EnqueueError> {
+    let stats_path = resolve_stats_file(config)?;
+
+    // Validate the payload is NRO extended stats before touching the queue, then
+    // derive the snapshot serial (provenance on every row) and the refresh salt.
+    let first_line = read_first_line(&stats_path)?;
+    validate_first_line(&first_line)?;
+    let snapshot_serial = serial_of(&first_line).map(str::to_string);
+    let dedup_salt = if config.refresh {
+        Some(derive_source_serial(&first_line, &stats_path))
+    } else {
+        None
+    };
+
+    // Open the input before the gate so an unreadable file fails fast. A larger
+    // buffer keeps the read-syscall count low over the ~57 MB stream.
+    let file = std::fs::File::open(&stats_path)?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+
+    // Per-registry idle gate: read each RIR dequeue worker's live state. Only
+    // registries whose worker is idle are enqueued to; a still-draining RIR's
+    // records are skipped so its queue never grows by a second snapshot. The
+    // observed states are recorded in the report whether or not we proceed.
+    let max_stale = Duration::from_secs(config.dequeue_idle_max_secs);
+    let mut allowed: HashSet<Registry> = HashSet::new();
+    let mut states: Vec<(Registry, WorkerState)> = Vec::new();
+    for registry in all_registries() {
+        let state = taskrun::worker_state(db, &dequeue_task_for(&registry), max_stale).await?;
+        if state.idle || config.force {
+            allowed.insert(registry);
+        }
+        states.push((registry, state));
+    }
+
+    let mode = match &dedup_salt {
+        Some(salt) => format!("refresh: salt {salt}"),
+        None => "content-addressed dedup".to_string(),
+    };
+
+    // Refuse only when nothing could be enqueued: not forced and no worker idle.
+    if !config.force && allowed.is_empty() {
+        return Ok(EnqueueReport {
+            stats: EnqueueStats::default(),
+            source: stats_path,
+            snapshot_serial,
+            mode,
+            allowed,
+            dequeue_states: states,
+            refused: true,
+            forced: config.force,
+        });
+    }
+
+    let stats = enqueue_stats(
+        db,
+        reader,
+        dedup_salt.as_deref(),
+        snapshot_serial.as_deref(),
+        config.batch_size,
+        &allowed,
+    )
+    .await?;
+
+    Ok(EnqueueReport {
+        stats,
+        source: stats_path,
+        snapshot_serial,
+        mode,
+        allowed,
+        dequeue_states: states,
+        refused: false,
+        forced: config.force,
+    })
+}
+
+/// Resolve which stats file to read: the explicit `stats_file`, or the latest
+/// `<base>-<stamp>` file in the work directory.
+fn resolve_stats_file(config: &EnqueueConfig) -> Result<PathBuf, NroError> {
+    if let Some(path) = &config.stats_file {
+        if !path.is_file() {
+            return Err(NroError::NoStatsFile(path.clone()));
+        }
+        return Ok(path.clone());
+    }
+
+    let entries = std::fs::read_dir(&config.work_dir)
+        .map_err(|_| NroError::NoStatsFile(config.work_dir.clone()))?;
+    // Per-entry IO errors and non-UTF-8 file names are skipped during discovery.
+    let names: Vec<String> = entries
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    let latest = latest_stats_file(names.iter().map(String::as_str), &config.base_name)
+        .ok_or_else(|| NroError::NoStatsFile(config.work_dir.clone()))?;
+    Ok(config.work_dir.join(latest))
+}
+
+/// Derive the refresh salt from the NRO serial record (field 3 of the
+/// `2|nro|<date>|<serial>|…` first line), falling back to the file name
+/// plus its mtime so an in-place replaced file still yields a fresh salt.
+fn derive_source_serial(first_line: &str, path: &Path) -> String {
+    if let Some(serial) = serial_of(first_line) {
+        return serial.to_string();
+    }
+    // Fall back to the file name + mtime: a plain file-name fallback would keep
+    // deduping unchanged lines when a file is replaced in place, silently
+    // breaking the refresh "re-queue every line" guarantee.
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "unknown".to_string());
+    let mtime = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map(|t| t.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs())
+        .unwrap_or(0);
+    format!("{name}@{mtime}")
 }
 
 #[cfg(test)]
