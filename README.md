@@ -262,6 +262,15 @@ the rest are enqueue-specific: `NRO_ENQUEUE_STATS_FILE`, `NRO_ENQUEUE_REFRESH`,
 `true`/`false`; a blank value for any flag is an explicit startup error rather
 than a silent fallback — unset the variable to use the default.
 
+**Producer configuration.** `nro-extended-stats` is configured the same way
+(clap `env` + `dotenvy`, same precedence). Its producer-specific vars are
+`NRO_EXTENDED_STATS_URL` (the source file URL) and
+`NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`); the output
+directory, base name and run-retention are the shared `NRO_WORK_DIR`,
+`NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one `.env` points the producer and the
+consumer at the same snapshot directory. As with the enqueue binary, a blank
+value for any flag is rejected rather than silently defaulted.
+
 ## Vendored assets
 
 Committed to git so the build never needs a package manager:

@@ -53,6 +53,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use db::{Db, results::Registry, task_runs};
+use task_bin::cli::parse_bounded;
 use task_bin::nro::NRO_BASE_NAME;
 use task_bin::nro_queue::{self, EnqueueConfig};
 use task_bin::taskrun::{self, WorkerState};
@@ -158,35 +159,6 @@ fn parse_dequeue_idle_max_secs(raw: &str) -> Result<u64, String> {
 /// clap value parser for `--keep-days` / `NRO_KEEP_DAYS` (open-ended upper).
 fn parse_keep_days(raw: &str) -> Result<u64, String> {
     parse_bounded(raw, 1u64, None)
-}
-
-/// Parse a numeric flag bounded to `min..=max` (open-ended when `max` is
-/// `None`), trimming surrounding whitespace and rejecting a blank value.
-///
-/// Surrounding whitespace is trimmed so padded env values (`" 500 "`) behave
-/// like CLI values — but an *empty* (or whitespace-only) value is an explicit
-/// error, never a silent fallback to a default: a blank `NRO_ENQUEUE_BATCH_SIZE=`
-/// is a configuration mistake and must surface as one.
-fn parse_bounded<T>(raw: &str, min: T, max: Option<T>) -> Result<T, String>
-where
-    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
-{
-    if raw.trim().is_empty() {
-        return Err("empty value (unset the variable or provide a number)".into());
-    }
-    let v: T = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("not a valid integer: {raw:?}"))?;
-    if v < min {
-        return Err(format!("below minimum {min}: {v}"));
-    }
-    if let Some(max) = max
-        && v > max
-    {
-        return Err(format!("above maximum {max}: {v}"));
-    }
-    Ok(v)
 }
 
 #[tokio::main]

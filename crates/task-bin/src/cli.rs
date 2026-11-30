@@ -92,6 +92,48 @@ pub fn run_or_exit(name: &str, f: impl FnOnce() -> Result<(), Box<dyn Error>>) -
     }
 }
 
+/// clap value parser: parse a numeric bounded to `min..=max` (open-ended when
+/// `max` is `None`), trimming surrounding whitespace and rejecting a blank
+/// value.
+///
+/// Surrounding whitespace is trimmed so padded env values (`" 500 "`) behave
+/// like CLI values — but an *empty* (or whitespace-only) value is an explicit
+/// error, never a silent fallback to a default: a blank `NRO_ENQUEUE_BATCH_SIZE=`
+/// is a configuration mistake and must surface as one. Shared by the NRO
+/// binaries so every numeric flag trims and rejects blanks identically.
+pub fn parse_bounded<T>(raw: &str, min: T, max: Option<T>) -> Result<T, String>
+where
+    T: std::str::FromStr + PartialOrd + Copy + std::fmt::Display,
+{
+    if raw.trim().is_empty() {
+        return Err("empty value (unset the variable or provide a number)".into());
+    }
+    let v: T = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a valid integer: {raw:?}"))?;
+    if v < min {
+        return Err(format!("below minimum {min}: {v}"));
+    }
+    if let Some(max) = max
+        && v > max
+    {
+        return Err(format!("above maximum {max}: {v}"));
+    }
+    Ok(v)
+}
+
+/// clap value parser for a required string: trims surrounding whitespace and
+/// rejects an empty/blank value (e.g. a bare `NRO_EXTENDED_STATS_URL=` line),
+/// so a forgotten value fails at parse time rather than at use time.
+pub fn parse_nonempty(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty value (unset the variable or provide a value)".into());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -183,5 +225,65 @@ mod tests {
         // THEN it is bounded to the cap rather than the whole file
         assert_eq!(line.len(), 4096);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn parse_bounded_accepts_in_range_and_trims() {
+        // GIVEN an in-range value with surrounding whitespace
+        // WHEN parsed with bounds 1..=100
+        let v = parse_bounded(" 42 ", 1u64, Some(100)).expect("parse");
+        // THEN the padding is trimmed and the value returned
+        assert_eq!(v, 42);
+    }
+
+    #[test]
+    fn parse_bounded_rejects_out_of_range() {
+        // GIVEN values below the min and above the max
+        // THEN each is rejected with a reason
+        assert!(
+            parse_bounded("0", 1u64, Some(100))
+                .unwrap_err()
+                .contains("below minimum")
+        );
+        assert!(
+            parse_bounded("101", 1u64, Some(100))
+                .unwrap_err()
+                .contains("above maximum")
+        );
+    }
+
+    #[test]
+    fn parse_bounded_open_upper_rejects_only_below_min() {
+        // GIVEN an open-ended upper bound
+        // THEN a large value passes but a sub-minimum fails
+        assert_eq!(parse_bounded("999999", 1u64, None).expect("parse"), 999999);
+        assert!(parse_bounded("0", 1u64, None).is_err());
+    }
+
+    #[test]
+    fn parse_bounded_rejects_blank_and_non_numeric() {
+        // GIVEN a blank and a non-numeric value
+        // THEN both are rejected (blank never silently defaults)
+        assert!(
+            parse_bounded("   ", 1u64, None)
+                .unwrap_err()
+                .contains("empty value")
+        );
+        assert!(
+            parse_bounded("abc", 1u64, None)
+                .unwrap_err()
+                .contains("not a valid integer")
+        );
+    }
+
+    #[test]
+    fn parse_nonempty_trims_and_rejects_blank() {
+        // GIVEN a padded value and a blank value
+        // THEN the padded value is trimmed and the blank is rejected
+        assert_eq!(
+            parse_nonempty("  https://example.test  ").expect("parse"),
+            "https://example.test"
+        );
+        assert!(parse_nonempty("   ").unwrap_err().contains("empty value"));
     }
 }
