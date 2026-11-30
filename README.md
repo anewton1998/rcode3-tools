@@ -271,6 +271,16 @@ directory, base name and run-retention are the shared `NRO_WORK_DIR`,
 consumer at the same snapshot directory. As with the enqueue binary, a blank
 value for any flag is rejected rather than silently defaulted.
 
+**PSL extract configuration.** `psl-extract` is configured the same way
+(clap `env` + `dotenvy`, same precedence), but under its own self-contained
+`PSL_EXTRACT_*` namespace: `PSL_EXTRACT_URL` and `PSL_EXTRACT_RDAP_URL` (the
+two source payloads), `PSL_EXTRACT_TIMEOUT_SECS` (the download timeout, `>= 1`),
+`PSL_EXTRACT_MIN_LABELS` (the `>= n` label gate, `>= 1`), the three output paths
+`PSL_EXTRACT_OUT` / `PSL_EXTRACT_PSL_OUT` / `PSL_EXTRACT_RDAP_OUT`, and
+`PSL_EXTRACT_KEEP_DAYS` (run-retention, `>= 1`). A blank value for a URL,
+timeout, min-labels or keep-days flag is rejected rather than silently
+defaulted — unset the variable to use the built-in default.
+
 ## Vendored assets
 
 Committed to git so the build never needs a package manager:

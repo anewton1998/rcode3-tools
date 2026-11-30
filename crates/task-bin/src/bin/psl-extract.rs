@@ -11,6 +11,15 @@
 //! The heavy lifting lives in the `task_bin` library; this binary is a thin CLI
 //! that downloads the payloads, runs the extract/filter/render pipeline, and
 //! writes the results to disk for `include_str!` by a consuming crate.
+//!
+//! **Every flag is also readable from the environment** (clap's `env` feature,
+//! after a local `.env` is loaded via `dotenvy`), so precedence is
+//! CLI flag → real env → `.env` file → built-in default. The whole namespace is
+//! binary-specific (`PSL_EXTRACT_*`): the two source URLs, the request timeout,
+//! the minimum label count, the three output paths and the run-retention
+//! (`PSL_EXTRACT_KEEP_DAYS`). A blank value for a URL, timeout, min-labels or
+//! keep-days flag is an explicit startup error rather than a silent fallback —
+//! unset the variable to use the default.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -19,55 +28,119 @@ use std::time::Duration;
 use clap::Parser;
 use db::psl::{self, NewPslEntry};
 use db::task_runs;
-use task_bin::cli::{fetch_text, http_client, run_or_exit};
+use task_bin::cli::{fetch_text, http_client, parse_bounded, parse_nonempty, run_or_exit};
 use task_bin::psl::{
     PSL_URL, RDAP_BOOTSTRAP_URL, extract_icann, filter_by_rdap, filter_entries, rdap_publication,
     rdap_tlds, render, render_icann_psl, render_rdap_tlds,
 };
 use task_bin::taskrun;
 
-/// How long to wait for the list download before giving up.
-const HTTP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default request timeout in seconds for the PSL and RDAP bootstrap downloads.
+const DEFAULT_TIMEOUT_SECS: u64 = 30;
 /// The `task_runs` task name this binary records under.
 const TASK_NAME: &str = "psl-extract";
 
 /// Download the Public Suffix List and emit a compact ICANN-only suffix list.
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 #[command(name = "psl-extract", version, about)]
 struct Cli {
     /// Output path for the generated artifact (relative to the current directory).
-    #[arg(long, default_value = "work/psl_2plus.txt")]
+    /// Env: `PSL_EXTRACT_OUT`.
+    #[arg(long, env = "PSL_EXTRACT_OUT", default_value = "work/psl_2plus.txt")]
     out: PathBuf,
 
     /// Output path for the full ICANN public suffix list (all labels, wildcards
     /// and exceptions; not RDAP-gated).
-    #[arg(long, default_value = "work/icann_psl.txt")]
+    /// Env: `PSL_EXTRACT_PSL_OUT`.
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_PSL_OUT",
+        default_value = "work/icann_psl.txt"
+    )]
     psl_out: PathBuf,
 
     /// Output path for the RDAP-covered TLD set.
-    #[arg(long, default_value = "work/rdap_tlds.txt")]
+    /// Env: `PSL_EXTRACT_RDAP_OUT`.
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_RDAP_OUT",
+        default_value = "work/rdap_tlds.txt"
+    )]
     rdap_out: PathBuf,
 
     /// Minimum number of dot-separated labels an entry must have to be kept.
-    #[arg(long, default_value_t = 2)]
+    /// Env: `PSL_EXTRACT_MIN_LABELS` (>= 1).
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_MIN_LABELS",
+        default_value_t = 2,
+        value_parser = parse_min_labels
+    )]
     min_labels: usize,
 
     /// Source URL of the Public Suffix List `.dat` payload.
-    #[arg(long, default_value = PSL_URL)]
+    /// Env: `PSL_EXTRACT_URL` (a blank value is rejected).
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_URL",
+        default_value = PSL_URL,
+        value_parser = parse_nonempty
+    )]
     url: String,
 
     /// Source URL of the IANA RDAP bootstrap file used to gate TLDs.
-    #[arg(long, default_value = RDAP_BOOTSTRAP_URL)]
+    /// Env: `PSL_EXTRACT_RDAP_URL` (a blank value is rejected).
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_RDAP_URL",
+        default_value = RDAP_BOOTSTRAP_URL,
+        value_parser = parse_nonempty
+    )]
     rdap_url: String,
+
+    /// Request timeout in seconds for the PSL and RDAP bootstrap downloads.
+    /// Env: `PSL_EXTRACT_TIMEOUT_SECS` (>= 1).
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_TIMEOUT_SECS",
+        default_value_t = DEFAULT_TIMEOUT_SECS,
+        value_parser = parse_timeout_secs
+    )]
+    timeout: u64,
 
     /// Days of this task's own completed/failed run history to keep; older
     /// terminal runs are pruned at startup. Recording is best-effort: with no
     /// `DATABASE_URL` configured the binary runs exactly as before.
-    #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
+    /// Env: `PSL_EXTRACT_KEEP_DAYS` (>= 1).
+    #[arg(
+        long,
+        env = "PSL_EXTRACT_KEEP_DAYS",
+        default_value_t = taskrun::DEFAULT_KEEP_DAYS,
+        value_parser = parse_keep_days
+    )]
     keep_days: u64,
 }
 
+/// clap value parser for `--min-labels` / `PSL_EXTRACT_MIN_LABELS` (>= 1).
+fn parse_min_labels(raw: &str) -> Result<usize, String> {
+    parse_bounded(raw, 1usize, None)
+}
+
+/// clap value parser for `--timeout` / `PSL_EXTRACT_TIMEOUT_SECS` (>= 1).
+fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, None)
+}
+
+/// clap value parser for `--keep-days` / `PSL_EXTRACT_KEEP_DAYS` (>= 1).
+fn parse_keep_days(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, None)
+}
+
 fn main() -> ExitCode {
+    // Load `.env` before clap reads the environment so the `PSL_EXTRACT_*`
+    // vars reach the `env` feature. Best-effort: a missing `.env` is normal
+    // in production, where real env vars are injected instead.
+    let _ = dotenvy::dotenv();
     let cli = Cli::parse();
     run_or_exit("psl-extract", || run(&cli))
 }
@@ -123,7 +196,7 @@ struct Summary {
 /// the full ICANN list can also be persisted to `psl_entries` best-effort,
 /// alongside the committed file artifacts.
 fn extract(cli: &Cli, rec: &taskrun::SyncRecorder) -> Result<Summary, Box<dyn std::error::Error>> {
-    let client = http_client(HTTP_TIMEOUT)?;
+    let client = http_client(Duration::from_secs(cli.timeout))?;
 
     let dat = fetch_text(&client, &cli.url)?;
     let extracted = extract_icann(&dat)?;
@@ -285,4 +358,170 @@ fn write_artifact(path: &Path, text: &str) -> Result<(), std::io::Error> {
         std::fs::create_dir_all(parent)?;
     }
     std::fs::write(path, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every env var the CLI reads through clap's `env` feature.
+    const ENV_KEYS: [&str; 8] = [
+        "PSL_EXTRACT_OUT",
+        "PSL_EXTRACT_PSL_OUT",
+        "PSL_EXTRACT_RDAP_OUT",
+        "PSL_EXTRACT_MIN_LABELS",
+        "PSL_EXTRACT_URL",
+        "PSL_EXTRACT_RDAP_URL",
+        "PSL_EXTRACT_TIMEOUT_SECS",
+        "PSL_EXTRACT_KEEP_DAYS",
+    ];
+
+    /// Clear every env var this binary reads. Each env-touching test calls this
+    /// first (via `set_env` or directly) so a panicking test's leftovers can't
+    /// leak forward.
+    fn clear_env() {
+        for key in ENV_KEYS {
+            // SAFETY: the rule for this module is that every test that reads or
+            // mutates the environment carries `#[serial(env)]`, so no two
+            // env-touching tests run concurrently and no other thread reads the
+            // environment while these mutations run.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+
+    fn set_env(pairs: &[(&str, &str)]) {
+        clear_env();
+        for (key, value) in pairs {
+            // SAFETY: see `clear_env` — all env mutation happens under the
+            // `#[serial(env)]` key.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn env_supplies_values_when_no_flags_given() {
+        // GIVEN the env vars set and no CLI flags
+        set_env(&[
+            ("PSL_EXTRACT_OUT", "/tmp/psl_2plus.txt"),
+            ("PSL_EXTRACT_PSL_OUT", "/tmp/icann_psl.txt"),
+            ("PSL_EXTRACT_RDAP_OUT", "/tmp/rdap_tlds.txt"),
+            ("PSL_EXTRACT_MIN_LABELS", "3"),
+            ("PSL_EXTRACT_URL", "https://mirror.example/psl.dat"),
+            ("PSL_EXTRACT_RDAP_URL", "https://mirror.example/rdap.json"),
+            ("PSL_EXTRACT_TIMEOUT_SECS", "90"),
+            ("PSL_EXTRACT_KEEP_DAYS", "7"),
+        ]);
+        // WHEN parsing with no arguments
+        let cli = Cli::try_parse_from(["psl-extract"]).expect("parse");
+        // THEN the values come from the environment
+        assert_eq!(cli.out, PathBuf::from("/tmp/psl_2plus.txt"));
+        assert_eq!(cli.psl_out, PathBuf::from("/tmp/icann_psl.txt"));
+        assert_eq!(cli.rdap_out, PathBuf::from("/tmp/rdap_tlds.txt"));
+        assert_eq!(cli.min_labels, 3);
+        assert_eq!(cli.url, "https://mirror.example/psl.dat");
+        assert_eq!(cli.rdap_url, "https://mirror.example/rdap.json");
+        assert_eq!(cli.timeout, 90);
+        assert_eq!(cli.keep_days, 7);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn cli_flags_override_env() {
+        // GIVEN env values and conflicting CLI flags
+        set_env(&[
+            ("PSL_EXTRACT_TIMEOUT_SECS", "90"),
+            ("PSL_EXTRACT_MIN_LABELS", "3"),
+        ]);
+        // WHEN parsing with explicit flags
+        let cli = Cli::try_parse_from(["psl-extract", "--timeout", "45", "--min-labels", "5"])
+            .expect("parse");
+        // THEN the CLI wins (clap's env precedence)
+        assert_eq!(cli.timeout, 45);
+        assert_eq!(cli.min_labels, 5);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn built_in_defaults_apply_when_env_unset() {
+        // GIVEN no env and no flags
+        clear_env();
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["psl-extract"]).expect("parse");
+        // THEN the built-in defaults hold
+        assert_eq!(cli.out, PathBuf::from("work/psl_2plus.txt"));
+        assert_eq!(cli.psl_out, PathBuf::from("work/icann_psl.txt"));
+        assert_eq!(cli.rdap_out, PathBuf::from("work/rdap_tlds.txt"));
+        assert_eq!(cli.min_labels, 2);
+        assert_eq!(cli.url, PSL_URL);
+        assert_eq!(cli.rdap_url, RDAP_BOOTSTRAP_URL);
+        assert_eq!(cli.timeout, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(cli.keep_days, taskrun::DEFAULT_KEEP_DAYS);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn padded_env_values_are_trimmed() {
+        // GIVEN padded url, timeout and min-labels env values (clap does not
+        // trim env values)
+        set_env(&[
+            ("PSL_EXTRACT_URL", "  https://example.test/psl.dat  "),
+            ("PSL_EXTRACT_TIMEOUT_SECS", " 90 "),
+            ("PSL_EXTRACT_MIN_LABELS", " 4 "),
+        ]);
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["psl-extract"]).expect("parse");
+        // THEN the parsers trim the padding
+        assert_eq!(cli.url, "https://example.test/psl.dat");
+        assert_eq!(cli.timeout, 90);
+        assert_eq!(cli.min_labels, 4);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_url_env_is_rejected() {
+        // GIVEN a blank PSL_EXTRACT_URL (a forgotten value)
+        set_env(&[("PSL_EXTRACT_URL", "   ")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["psl-extract"]).expect_err("blank url must fail");
+        // THEN it is an explicit validation error, not a silent default
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_timeout_env_is_rejected() {
+        // GIVEN a blank PSL_EXTRACT_TIMEOUT_SECS
+        set_env(&[("PSL_EXTRACT_TIMEOUT_SECS", "")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["psl-extract"]).expect_err("blank timeout must fail");
+        // THEN it is rejected rather than silently defaulting
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn below_min_timeout_env_is_rejected() {
+        // GIVEN a zero PSL_EXTRACT_TIMEOUT_SECS
+        set_env(&[("PSL_EXTRACT_TIMEOUT_SECS", "0")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["psl-extract"]).expect_err("zero timeout must fail");
+        // THEN the bounded parser rejects it
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("below minimum"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn below_min_min_labels_env_is_rejected() {
+        // GIVEN a zero min-labels value
+        set_env(&[("PSL_EXTRACT_MIN_LABELS", "0")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["psl-extract"]).expect_err("zero min-labels must fail");
+        // THEN the bounded parser rejects it
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("below minimum"));
+    }
 }
