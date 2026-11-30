@@ -13,6 +13,10 @@ clap.workspace = true
 # The `db` crate provides the durable, Postgres-backed job queue (replacing the
 # old yaque disk queue) and the RDAP result store used by the dequeue pipeline.
 db = { path = "../db" }
+# `dotenvy` loads a local `.env` at startup so the rate-limit env vars are
+# visible to clap's `env` feature (the `db` crate loads it too, but only when
+# connecting — after `Cli::parse()` has already read the environment).
+dotenvy.workspace = true
 # `idna` normalizes Unicode TLDs to their punycode A-label so PSL entries like
 # `рф` can be matched against the ASCII-only IANA RDAP bootstrap set.
 idna = "1"
@@ -45,3 +49,6 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 # Integration tests reuse the `db` crate's testcontainers-backed `fresh_db()`.
 db = { path = "../db", features = ["testutil"] }
+# The dequeue CLI env-var tests mutate the process environment (clap's `env`
+# feature reads it at parse time); `serial` keeps those tests from racing.
+serial_test = "3"

@@ -231,8 +231,12 @@ docker run -d --restart=unless-stopped --env-file .env \
 `NRO_REQUESTS_PER_MIN`/`NRO_BURST`) is the default for every RIR;
 `--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`, comma-separated)
 overrides it for a named registry, e.g. `--rate-limit arin=12/2` or
-`NRO_RATE_LIMITS=arin=12/2,apnic=4`. Precedence is per-registry CLI →
-per-registry env → global CLI → global env → built-in (6/min, burst 1).
+`NRO_RATE_LIMITS=arin=12/2,apnic=4`. All three env vars are read by clap's
+`env` feature, and a local `.env` file is loaded first (`dotenvy`), so
+precedence is CLI flag → real env → `.env` file → built-in (6/min, burst 1);
+a `--rate-limit` flag replaces `NRO_RATE_LIMITS` entirely rather than merging
+with it. An empty or blank value (e.g. a bare `NRO_BURST=` line) is an
+explicit startup error — unset the variable to use the default.
 
 Pass `--once` for the drain-and-exit behaviour (useful for one-shot or
 cron-style runs). Jobs are claimed with a lease, so running several dequeue

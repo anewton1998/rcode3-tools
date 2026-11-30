@@ -262,7 +262,8 @@ fn host_of(url: &str) -> &str {
 }
 
 /// Errors from building a [`HostRateLimiter`] with an impossible rate/burst
-/// combination, or from parsing a `--rate-limit` / `NRO_RATE_LIMITS` entry.
+/// combination. (CLI-level validation of `--rate-limit` / `NRO_RATE_LIMITS`
+/// entries lives in the binary's clap value parsers, not here.)
 #[derive(Debug, Error)]
 pub enum RateLimitError {
     /// `requests_per_min` was zero.
@@ -271,17 +272,6 @@ pub enum RateLimitError {
     /// `burst` was zero.
     #[error("burst must be at least 1")]
     ZeroBurst,
-    /// A `--rate-limit` / `NRO_RATE_LIMITS` entry was malformed.
-    #[error("invalid rate-limit entry {entry:?}: {reason}")]
-    BadEntry { entry: String, reason: String },
-    /// A global rate-limit env var (`NRO_REQUESTS_PER_MIN` / `NRO_BURST`) was
-    /// not a valid integer or was out of range.
-    #[error("invalid {key} value {value:?}: {reason}")]
-    BadValue {
-        key: String,
-        value: String,
-        reason: String,
-    },
 }
 
 /// Build the governor quota: `requests_per_min` cells/minute with a bucket
@@ -345,105 +335,6 @@ pub struct RateLimitOverride {
     pub burst: Option<u32>,
 }
 
-/// Inclusive bounds for the rate / burst knobs (mirror the CLI ranges).
-const RPM_RANGE: (u32, u32) = (1, 600);
-/// Inclusive bounds for the burst knob.
-const BURST_RANGE: (u32, u32) = (1, 100);
-
-/// Parse one `REG=RPM[/BURST]` entry into a registry + override.
-///
-/// # Errors
-///
-/// [`RateLimitError::BadEntry`] if the entry has no `=`, an unknown registry, a
-/// non-integer rate/burst, or a value outside the allowed range.
-pub fn parse_rate_limit_entry(
-    entry: &str,
-) -> Result<(Registry, RateLimitOverride), RateLimitError> {
-    let (reg_str, val_str) = entry
-        .split_once('=')
-        .ok_or_else(|| bad_entry(entry, "expected REG=RPM[/BURST]"))?;
-    let registry = reg_str.trim().parse::<Registry>().map_err(|_| {
-        bad_entry(
-            entry,
-            "unknown registry (expected arin|ripencc|apnic|lacnic|afrinic)",
-        )
-    })?;
-    let (rpm_str, burst_str) = match val_str.split_once('/') {
-        Some((r, b)) => (r, Some(b)),
-        None => (val_str, None),
-    };
-    let requests_per_min =
-        parse_bounded(rpm_str, RPM_RANGE).map_err(|reason| bad_entry(entry, reason))?;
-    let burst = burst_str
-        .map(|b| parse_bounded(b, BURST_RANGE).map_err(|reason| bad_entry(entry, reason)))
-        .transpose()?;
-    Ok((
-        registry,
-        RateLimitOverride {
-            requests_per_min,
-            burst,
-        },
-    ))
-}
-
-/// Resolve the global default and the per-registry override map from CLI values
-/// and an injected env lookup.
-///
-/// - **Global rate**: `cli_global_rpm`/`cli_global_burst` if present, else
-///   `NRO_REQUESTS_PER_MIN`/`NRO_BURST`, else the built-in `default`.
-/// - **Per-registry**: entries from `NRO_RATE_LIMITS` (comma-separated), then
-///   overridden by the matching `cli_entries` (`--rate-limit`) for the same
-///   registry, so CLI wins over env per registry.
-///
-/// The env lookup is injected (not `std::env::var`) so the resolution is pure
-/// and unit-testable without mutating the process environment.
-///
-/// # Errors
-///
-/// [`RateLimitError::BadValue`] for a bad global env value, or
-/// [`RateLimitError::BadEntry`] for a malformed per-registry entry.
-pub fn resolve_rate_limits<F: Fn(&str) -> Option<String>>(
-    cli_global_rpm: Option<u32>,
-    cli_global_burst: Option<u32>,
-    cli_entries: &[String],
-    default: RateLimitSpec,
-    env: F,
-) -> Result<(RateLimitSpec, HashMap<Registry, RateLimitOverride>), RateLimitError> {
-    let global = RateLimitSpec {
-        requests_per_min: match cli_global_rpm {
-            Some(v) => v,
-            None => env_u32(
-                &env,
-                "NRO_REQUESTS_PER_MIN",
-                default.requests_per_min,
-                RPM_RANGE,
-            )?,
-        },
-        burst: match cli_global_burst {
-            Some(v) => v,
-            None => env_u32(&env, "NRO_BURST", default.burst, BURST_RANGE)?,
-        },
-    };
-
-    let mut map: HashMap<Registry, RateLimitOverride> = HashMap::new();
-    // Env entries first, so a CLI entry for the same registry overrides it.
-    if let Some(raw) = env_present(&env, "NRO_RATE_LIMITS") {
-        for part in raw.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (reg, ov) = parse_rate_limit_entry(part)?;
-            map.insert(reg, ov);
-        }
-    }
-    for entry in cli_entries {
-        let (reg, ov) = parse_rate_limit_entry(entry)?;
-        map.insert(reg, ov);
-    }
-    Ok((global, map))
-}
-
 /// The effective rate for `registry`: its override (with the burst falling back
 /// to the global burst when the override omitted it) else the global default.
 pub fn effective_for(
@@ -460,57 +351,12 @@ pub fn effective_for(
     }
 }
 
-/// A trimmed, non-empty env value, or `None` (whitespace counts as unset).
-fn env_present<F: Fn(&str) -> Option<String>>(env: &F, key: &str) -> Option<String> {
-    env(key)
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Read a bounded u32 from the env, falling back to `default` when unset.
-fn env_u32<F: Fn(&str) -> Option<String>>(
-    env: &F,
-    key: &str,
-    default: u32,
-    range: (u32, u32),
-) -> Result<u32, RateLimitError> {
-    match env_present(env, key) {
-        Some(raw) => parse_bounded(&raw, range).map_err(|reason| RateLimitError::BadValue {
-            key: key.into(),
-            value: raw,
-            reason,
-        }),
-        None => Ok(default),
-    }
-}
-
-/// Parse a u32 and check it lies within `range`, returning a reason string on
-/// failure so callers can wrap it in their own error variant.
-fn parse_bounded(raw: &str, range: (u32, u32)) -> Result<u32, String> {
-    let v: u32 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("not a valid integer: {raw:?}"))?;
-    if v < range.0 || v > range.1 {
-        return Err(format!("out of range {}..={}: {v}", range.0, range.1));
-    }
-    Ok(v)
-}
-
-/// Build a [`RateLimitError::BadEntry`] with the offending entry attached.
-fn bad_entry(entry: &str, reason: impl Into<String>) -> RateLimitError {
-    RateLimitError::BadEntry {
-        entry: entry.to_string(),
-        reason: reason.into(),
-    }
-}
-
 /// Tunables for a dequeue run.
 pub struct DequeueConfig {
     /// Sustained queries per host per minute (token-bucket refill rate).
     ///
     /// This is the **resolved** value for the worker's registry (see
-    /// [`resolve_rate_limits`] / [`effective_for`]), not a raw CLI flag.
+    /// [`effective_for`]), not a raw CLI flag.
     pub requests_per_min: u32,
     /// Token-bucket burst capacity per host (resolved for the worker's registry).
     pub burst: u32,
@@ -1363,110 +1209,6 @@ mod tests {
         limiter.wait_for("fresh").await;
         // THEN it did not block
         assert!(start.elapsed() < Duration::from_millis(50));
-    }
-
-    /// A pure, in-memory env lookup so the rate-resolution tests never touch the
-    /// real process environment.
-    fn lookup<'a>(pairs: &[(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
-        let map: HashMap<&str, &str> = pairs.iter().copied().collect();
-        move |key: &str| map.get(key).map(|v| (*v).to_string())
-    }
-
-    const DEFAULT: RateLimitSpec = RateLimitSpec {
-        requests_per_min: 6,
-        burst: 1,
-    };
-
-    #[test]
-    fn parse_rate_limit_entry_parses_rate_only() {
-        // GIVEN an entry with just a rate
-        // WHEN parsed
-        let (reg, ov) = parse_rate_limit_entry("arin=10").expect("parse");
-        // THEN the registry and rate are set and the burst is absent
-        assert_eq!(reg, Registry::Arin);
-        assert_eq!(ov.requests_per_min, 10);
-        assert_eq!(ov.burst, None);
-    }
-
-    #[test]
-    fn parse_rate_limit_entry_parses_rate_and_burst() {
-        // GIVEN an entry with a rate and a burst
-        // WHEN parsed
-        let (reg, ov) = parse_rate_limit_entry("apnic=20/5").expect("parse");
-        // THEN both are captured
-        assert_eq!(reg, Registry::Apnic);
-        assert_eq!(ov.requests_per_min, 20);
-        assert_eq!(ov.burst, Some(5));
-    }
-
-    #[test]
-    fn parse_rate_limit_entry_rejects_bad_input() {
-        // GIVEN malformed / out-of-range entries
-        // THEN each is rejected
-        assert!(parse_rate_limit_entry("arin").is_err()); // no '='
-        assert!(parse_rate_limit_entry("nope=10").is_err()); // unknown registry
-        assert!(parse_rate_limit_entry("arin=abc").is_err()); // non-integer rate
-        assert!(parse_rate_limit_entry("arin=0").is_err()); // rate below min
-        assert!(parse_rate_limit_entry("arin=700").is_err()); // rate above max
-        assert!(parse_rate_limit_entry("arin=10/0").is_err()); // burst below min
-    }
-
-    #[test]
-    fn resolve_rate_limits_cli_global_beats_env() {
-        // GIVEN a CLI global and a conflicting env global
-        let env = lookup(&[("NRO_REQUESTS_PER_MIN", "3"), ("NRO_BURST", "2")]);
-        // WHEN resolved with CLI values present
-        let (global, map) =
-            resolve_rate_limits(Some(9), Some(4), &[], DEFAULT, env).expect("resolve");
-        // THEN CLI wins for the global and there are no per-registry overrides
-        assert_eq!(
-            global,
-            RateLimitSpec {
-                requests_per_min: 9,
-                burst: 4
-            }
-        );
-        assert!(map.is_empty());
-    }
-
-    #[test]
-    fn resolve_rate_limits_global_falls_back_to_env_then_default() {
-        // GIVEN only `NRO_REQUESTS_PER_MIN` set in env (no CLI global, no NRO_BURST)
-        let env = lookup(&[("NRO_REQUESTS_PER_MIN", "3")]);
-        // WHEN resolved with no CLI global
-        let (global, _) = resolve_rate_limits(None, None, &[], DEFAULT, env).expect("resolve");
-        // THEN the rate comes from env and the burst from the built-in default
-        assert_eq!(
-            global,
-            RateLimitSpec {
-                requests_per_min: 3,
-                burst: 1
-            }
-        );
-    }
-
-    #[test]
-    fn resolve_rate_limits_cli_entry_overrides_env_per_registry() {
-        // GIVEN the same registry set in both env and CLI
-        let env = lookup(&[("NRO_RATE_LIMITS", "arin=3/2,apnic=8")]);
-        let cli = vec!["arin=99".to_string()];
-        // WHEN resolved
-        let (_, map) = resolve_rate_limits(None, None, &cli, DEFAULT, env).expect("resolve");
-        // THEN arin comes from the CLI entry, apnic from the env entry
-        assert_eq!(
-            map[&Registry::Arin],
-            RateLimitOverride {
-                requests_per_min: 99,
-                burst: None
-            }
-        );
-        assert_eq!(
-            map[&Registry::Apnic],
-            RateLimitOverride {
-                requests_per_min: 8,
-                burst: None
-            }
-        );
     }
 
     #[test]

@@ -15,8 +15,14 @@
 //!
 //! **Rate limiting** is per registry: a global `--requests-per-min`/`--burst`
 //! (env `NRO_REQUESTS_PER_MIN`/`NRO_BURST`) is the default, and
-//! `--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`) overrides it for a
-//! named registry.
+//! `--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`, comma-separated)
+//! overrides it for a named registry. All three env vars are read by clap's
+//! `env` feature (after a local `.env` is loaded via `dotenvy`), so precedence
+//! is CLI flag → real env → `.env` file → built-in default; a `--rate-limit`
+//! flag replaces `NRO_RATE_LIMITS` entirely rather than merging with it. An
+//! empty or blank value is an explicit startup error — a forgotten value must
+//! surface, not silently fall back to the default; unset the variable to use
+//! the default.
 //!
 //! By default the process runs as a **persistent worker set**: when a queue is
 //! empty its worker sleeps `--idle-poll-secs` and re-checks instead of exiting.
@@ -30,6 +36,7 @@
 //! the database, the per-registry fan-out, the shutdown signal and the tracing
 //! subscriber.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -45,7 +52,7 @@ use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
 use task_bin::nro_dequeue::{
-    DequeueConfig, DequeueStats, RateLimitSpec, dequeue_all, effective_for, resolve_rate_limits,
+    DequeueConfig, DequeueStats, RateLimitOverride, RateLimitSpec, dequeue_all, effective_for,
 };
 use task_bin::nro_queue::{dequeue_task_for, topic_for};
 use task_bin::shutdown::{Shutdown, wait_for_termination};
@@ -67,30 +74,52 @@ const DEFAULT_RETRY_BACKOFF_SECS: u64 = 60;
 const DEFAULT_CLAIM_BATCH: i64 = 50;
 /// Default idle poll interval (seconds) when a queue is empty in serve mode.
 const DEFAULT_IDLE_POLL_SECS: u64 = 30;
+/// Inclusive bounds for the rate knob (CLI policy, enforced on flags and env).
+const RPM_RANGE: (u32, u32) = (1, 600);
+/// Inclusive bounds for the burst knob (CLI policy).
+const BURST_RANGE: (u32, u32) = (1, 100);
 
 /// Dequeue the per-registry NRO queues and query RDAP for each IP record.
-#[derive(Parser)]
+#[derive(Debug, Parser)]
 #[command(name = "nro-dequeue", version, about)]
 struct Cli {
     /// Registry to serve (repeatable). Defaults to all five RIRs when omitted.
     #[arg(long, value_parser = parse_registry)]
     registry: Vec<Registry>,
 
-    /// Per-registry rate override: `REG=RPM[/BURST]` (repeatable), e.g.
-    /// `--rate-limit arin=10/2`. Overrides the global rate for that registry;
-    /// an omitted `BURST` keeps the global burst.
-    #[arg(long)]
-    rate_limit: Vec<String>,
+    /// Per-registry rate override: `REG=RPM[/BURST]` (repeatable, and
+    /// comma-separated within one flag), e.g. `--rate-limit arin=10/2` or
+    /// `--rate-limit arin=10/2,apnic=4`. Overrides the global rate for that
+    /// registry; an omitted `BURST` keeps the global burst.
+    /// Env: `NRO_RATE_LIMITS`, comma-separated — ignored when any
+    /// `--rate-limit` flag is given (clap's env precedence).
+    #[arg(
+        long,
+        env = "NRO_RATE_LIMITS",
+        value_delimiter = ',',
+        value_parser = parse_rate_limit_entry
+    )]
+    rate_limit: Vec<(Registry, RateLimitOverride)>,
 
     /// Global sustained rate (requests per minute) to the same server.
     /// Overridden per registry by `--rate-limit`. Env: `NRO_REQUESTS_PER_MIN`.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=600))]
-    requests_per_min: Option<u32>,
+    #[arg(
+        long,
+        env = "NRO_REQUESTS_PER_MIN",
+        default_value_t = DEFAULT_REQUESTS_PER_MIN,
+        value_parser = parse_rpm
+    )]
+    requests_per_min: u32,
 
     /// Global token-bucket burst capacity per server. Overridden per registry by
     /// `--rate-limit`. Env: `NRO_BURST`.
-    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=100))]
-    burst: Option<u32>,
+    #[arg(
+        long,
+        env = "NRO_BURST",
+        default_value_t = DEFAULT_BURST,
+        value_parser = parse_burst
+    )]
+    burst: u32,
 
     /// Per-request timeout in seconds.
     #[arg(
@@ -173,6 +202,83 @@ fn parse_registry(s: &str) -> Result<Registry, String> {
         .map_err(|_| format!("unknown registry {s:?} (expected arin|ripencc|apnic|lacnic|afrinic)"))
 }
 
+/// clap value parser for the global rate: trims, parses, and bounds-checks, so
+/// padded env values (`NRO_REQUESTS_PER_MIN=" 6 "`) behave like CLI values.
+fn parse_rpm(s: &str) -> Result<u32, String> {
+    parse_bounded_u32(s, RPM_RANGE)
+}
+
+/// clap value parser for the global burst (see [`parse_rpm`]).
+fn parse_burst(s: &str) -> Result<u32, String> {
+    parse_bounded_u32(s, BURST_RANGE)
+}
+
+/// Parse a u32 and check it lies within `range`, returning a reason string on
+/// failure (clap renders it into its own error, already naming the offending
+/// value).
+///
+/// Surrounding whitespace is trimmed, so padded env values (`" 6 "`) behave
+/// like CLI values — but an *empty* (or whitespace-only) value is an explicit
+/// error, never a silent fallback to a default: a blank `NRO_REQUESTS_PER_MIN=`
+/// is a configuration mistake and must surface as one.
+fn parse_bounded_u32(raw: &str, range: (u32, u32)) -> Result<u32, String> {
+    if raw.trim().is_empty() {
+        return Err("empty value (unset the variable or provide a number)".into());
+    }
+    let v: u32 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a valid integer: {raw:?}"))?;
+    if v < range.0 || v > range.1 {
+        return Err(format!("out of range {}..={}: {v}", range.0, range.1));
+    }
+    Ok(v)
+}
+
+/// clap value parser for one `--rate-limit` / `NRO_RATE_LIMITS` entry:
+/// `REG=RPM[/BURST]`.
+///
+/// Entry validation lives in the CLI (not the library) so the dequeue pipeline
+/// only ever sees parsed values, and a malformed entry — including a blank one
+/// from an env file — fails at clap parse time with the same exit code as a
+/// bad scalar. Clap's error already quotes the offending value, so the reason
+/// strings here don't repeat it.
+fn parse_rate_limit_entry(s: &str) -> Result<(Registry, RateLimitOverride), String> {
+    if s.trim().is_empty() {
+        return Err("empty entry (blank line or trailing comma)".into());
+    }
+    let (reg_str, val_str) = s
+        .split_once('=')
+        .ok_or_else(|| "expected REG=RPM[/BURST]".to_string())?;
+    let registry = reg_str
+        .trim()
+        .parse::<Registry>()
+        .map_err(|_| "unknown registry (expected arin|ripencc|apnic|lacnic|afrinic)".to_string())?;
+    let (rpm_str, burst_str) = match val_str.split_once('/') {
+        Some((r, b)) => (r, Some(b)),
+        None => (val_str, None),
+    };
+    let requests_per_min = parse_bounded_u32(rpm_str, RPM_RANGE)?;
+    let burst = burst_str
+        .map(|b| parse_bounded_u32(b, BURST_RANGE))
+        .transpose()?;
+    Ok((
+        registry,
+        RateLimitOverride {
+            requests_per_min,
+            burst,
+        },
+    ))
+}
+
+/// Build the per-registry override map from parsed entries (last-wins on
+/// duplicate registries).
+fn rate_override_map(
+    entries: &[(Registry, RateLimitOverride)],
+) -> HashMap<Registry, RateLimitOverride> {
+    entries.iter().copied().collect()
+}
+
 /// Global knobs shared by every worker (everything except the per-registry
 /// topic, task name, rate and run row). All fields are `Copy`, so each worker
 /// gets its own.
@@ -189,6 +295,12 @@ struct WorkerGlobals {
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // Load `.env` before anything reads the environment, so env-file values
+    // reach clap's `env` feature. Best-effort: a missing `.env` is normal in
+    // production, where real env vars are injected instead. dotenvy never
+    // overrides already-set vars, so precedence stays
+    // CLI flag → real env → `.env` file → built-in default.
+    let _ = dotenvy::dotenv();
     let cli = Cli::parse();
 
     tracing_subscriber::fmt()
@@ -230,18 +342,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         cli.registry.clone()
     };
 
-    // Resolve the global rate + per-registry overrides from CLI + env.
-    let default = RateLimitSpec {
-        requests_per_min: DEFAULT_REQUESTS_PER_MIN,
-        burst: DEFAULT_BURST,
+    // The global rate and the per-registry overrides: clap has already applied
+    // CLI > env > default precedence and validated every entry (its `env`
+    // feature + value parsers), so the library only sees parsed values.
+    let global = RateLimitSpec {
+        requests_per_min: cli.requests_per_min,
+        burst: cli.burst,
     };
-    let (global, rate_map) = resolve_rate_limits(
-        cli.requests_per_min,
-        cli.burst,
-        &cli.rate_limit,
-        default,
-        |key| std::env::var(key).ok(),
-    )?;
+    let rate_map = rate_override_map(&cli.rate_limit);
 
     let client_config = ClientConfig::builder()
         .timeout_secs(cli.timeout_secs)
@@ -511,4 +619,266 @@ async fn warm_up_bootstrap(
     qtype_to_bootstrap_url(client, store, &v6, |_| {}).await?;
     tracing::info!("IANA bootstrap warmed up (ipv4 + ipv6)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rate env vars the CLI reads through clap's `env` feature.
+    const RATE_ENV_KEYS: [&str; 3] = ["NRO_REQUESTS_PER_MIN", "NRO_BURST", "NRO_RATE_LIMITS"];
+
+    /// Clear the rate env vars. Every test calls this first (directly or via
+    /// `set_rate_env`) so a panicking test's leftovers can't leak forward.
+    fn clear_rate_env() {
+        for key in RATE_ENV_KEYS {
+            // SAFETY: the rule for this module is that every test that reads
+            // or mutates the environment carries `#[serial(env)]`, so no
+            // two env-touching tests run concurrently and no other thread
+            // reads the environment while these mutations run. Do not add
+            // non-serial tests that touch the environment to this binary.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+
+    fn set_rate_env(pairs: &[(&str, &str)]) {
+        clear_rate_env();
+        for (key, value) in pairs {
+            // SAFETY: see `clear_rate_env` — all env mutation here happens
+            // under the `#[serial(env)]` key.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn env_supplies_values_when_no_flags_given() {
+        // GIVEN the rate env vars set and no CLI flags
+        set_rate_env(&[("NRO_REQUESTS_PER_MIN", "3"), ("NRO_BURST", "2")]);
+        // WHEN parsing with no arguments
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN the values come from the environment
+        assert_eq!(cli.requests_per_min, 3);
+        assert_eq!(cli.burst, 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn cli_flags_override_env() {
+        // GIVEN env values and conflicting CLI flags
+        set_rate_env(&[("NRO_REQUESTS_PER_MIN", "3"), ("NRO_BURST", "2")]);
+        // WHEN parsing with explicit flags
+        let cli = Cli::try_parse_from(["nro-dequeue", "--requests-per-min", "9", "--burst", "4"])
+            .expect("parse");
+        // THEN the CLI wins (clap's env precedence)
+        assert_eq!(cli.requests_per_min, 9);
+        assert_eq!(cli.burst, 4);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn built_in_defaults_apply_when_env_unset() {
+        // GIVEN no env and no flags
+        clear_rate_env();
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN the built-in defaults hold
+        assert_eq!(cli.requests_per_min, DEFAULT_REQUESTS_PER_MIN);
+        assert_eq!(cli.burst, DEFAULT_BURST);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn rate_limits_env_splits_on_commas() {
+        // GIVEN a comma-separated NRO_RATE_LIMITS value
+        set_rate_env(&[("NRO_RATE_LIMITS", "arin=3/2,apnic=8")]);
+        // WHEN parsing with no flags
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN clap has already parsed each entry into a registry + override
+        assert_eq!(
+            cli.rate_limit,
+            vec![
+                (
+                    Registry::Arin,
+                    RateLimitOverride {
+                        requests_per_min: 3,
+                        burst: Some(2)
+                    }
+                ),
+                (
+                    Registry::Apnic,
+                    RateLimitOverride {
+                        requests_per_min: 8,
+                        burst: None
+                    }
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn cli_rate_limit_flag_replaces_env() {
+        // GIVEN env entries and an explicit --rate-limit flag
+        set_rate_env(&[("NRO_RATE_LIMITS", "arin=3,apnic=8")]);
+        // WHEN parsing with the flag
+        let cli = Cli::try_parse_from(["nro-dequeue", "--rate-limit", "arin=99"]).expect("parse");
+        // THEN the flag replaces the env list entirely (no merge)
+        assert_eq!(cli.rate_limit.len(), 1);
+        assert_eq!(cli.rate_limit[0].0, Registry::Arin);
+        assert_eq!(cli.rate_limit[0].1.requests_per_min, 99);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn invalid_env_value_is_rejected_by_the_value_parser() {
+        // GIVEN a non-integer NRO_REQUESTS_PER_MIN
+        set_rate_env(&[("NRO_REQUESTS_PER_MIN", "abc")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("should fail");
+        // THEN clap rejects it through the same range parser as CLI values
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("invalid value 'abc'"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn out_of_range_env_is_rejected_by_the_value_parser() {
+        // GIVEN an in-range-looking but over-max NRO_BURST
+        set_rate_env(&[("NRO_BURST", "999")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("should fail");
+        // THEN the shared bounded parser rejects it
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("out of range"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn whitespace_padded_scalar_env_is_trimmed() {
+        // GIVEN a padded NRO_REQUESTS_PER_MIN value
+        set_rate_env(&[("NRO_REQUESTS_PER_MIN", " 6 ")]);
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN the parser trims the padding (clap itself does not)
+        assert_eq!(cli.requests_per_min, 6);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn rate_limits_env_with_trailing_comma_is_rejected() {
+        // GIVEN NRO_RATE_LIMITS with a trailing comma
+        set_rate_env(&[("NRO_RATE_LIMITS", "arin=3,")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("trailing comma must fail");
+        // THEN clap rejects the empty entry at parse time, like a bad scalar
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty entry"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_scalar_env_is_rejected() {
+        // GIVEN a blank NRO_REQUESTS_PER_MIN (a forgotten value in an env file)
+        set_rate_env(&[("NRO_REQUESTS_PER_MIN", "")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("blank must fail");
+        // THEN it is an explicit validation error, not a silent fallback to
+        // the default
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_parses_rate_only() {
+        // GIVEN an entry with just a rate
+        // WHEN parsed
+        let (reg, ov) = parse_rate_limit_entry("arin=10").expect("parse");
+        // THEN the registry and rate are set and the burst is absent
+        assert_eq!(reg, Registry::Arin);
+        assert_eq!(ov.requests_per_min, 10);
+        assert_eq!(ov.burst, None);
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_parses_rate_and_burst() {
+        // GIVEN an entry with a rate and a burst
+        // WHEN parsed
+        let (reg, ov) = parse_rate_limit_entry("apnic=20/5").expect("parse");
+        // THEN both are captured
+        assert_eq!(reg, Registry::Apnic);
+        assert_eq!(ov.requests_per_min, 20);
+        assert_eq!(ov.burst, Some(5));
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_rejects_bad_input() {
+        // GIVEN malformed, out-of-range or blank entries
+        // THEN each is rejected
+        assert!(parse_rate_limit_entry("arin").is_err()); // no '='
+        assert!(parse_rate_limit_entry("nope=10").is_err()); // unknown registry
+        assert!(parse_rate_limit_entry("arin=abc").is_err()); // non-integer rate
+        assert!(parse_rate_limit_entry("arin=0").is_err()); // rate below min
+        assert!(parse_rate_limit_entry("arin=700").is_err()); // rate above max
+        assert!(parse_rate_limit_entry("arin=10/0").is_err()); // burst below min
+        assert!(parse_rate_limit_entry("").is_err()); // empty
+        assert!(parse_rate_limit_entry("   ").is_err()); // blank
+    }
+
+    #[test]
+    fn parse_rate_limit_entry_accepts_padded_input() {
+        // GIVEN an entry with surrounding whitespace (clap does not trim env
+        // values before handing them over)
+        // WHEN parsed
+        let (reg, ov) = parse_rate_limit_entry("  arin=3/2  ").expect("parse");
+        // THEN the padding is tolerated
+        assert_eq!(reg, Registry::Arin);
+        assert_eq!(ov.requests_per_min, 3);
+        assert_eq!(ov.burst, Some(2));
+    }
+
+    #[test]
+    fn rate_override_map_is_last_wins_on_duplicate_registries() {
+        // GIVEN parsed entries where arin appears twice
+        let entries = vec![
+            (
+                Registry::Arin,
+                RateLimitOverride {
+                    requests_per_min: 3,
+                    burst: Some(2),
+                },
+            ),
+            (
+                Registry::Apnic,
+                RateLimitOverride {
+                    requests_per_min: 8,
+                    burst: None,
+                },
+            ),
+            (
+                Registry::Arin,
+                RateLimitOverride {
+                    requests_per_min: 99,
+                    burst: None,
+                },
+            ),
+        ];
+        // WHEN built into the override map
+        let map = rate_override_map(&entries);
+        // THEN arin takes the last entry and apnic is untouched
+        assert_eq!(
+            map[&Registry::Arin],
+            RateLimitOverride {
+                requests_per_min: 99,
+                burst: None
+            }
+        );
+        assert_eq!(
+            map[&Registry::Apnic],
+            RateLimitOverride {
+                requests_per_min: 8,
+                burst: None
+            }
+        );
+    }
 }
