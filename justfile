@@ -8,6 +8,10 @@ host := env_var_or_default("HOST", "0.0.0.0")
 port := env_var_or_default("PORT", "3000")
 base := env_var_or_default("BASE_PATH", "/")
 
+# Local image name/tag for the Docker build (consumed by rcode3-pyinfra local tests).
+image_name := env_var_or_default("IMAGE_NAME", "rcode3-tools")
+image_tag  := env_var_or_default("IMAGE_TAG", "latest")
+
 default:
     @just --list
 
@@ -85,6 +89,19 @@ release-dry KIND:
 # Refuse to release with a dirty working tree.
 check-clean:
     @git diff --quiet HEAD || (echo "uncommitted changes — commit first" >&2; exit 1)
+
+# ---- docker ------------------------------------------------------------
+#
+# Build the local image consumed by the rcode3-pyinfra local tests
+# (test-local / test-deploy-local use IMAGE_RCODE3_TOOLS=rcode3-tools:latest).
+# Tag defaults to :latest to match the contract; override with
+# `just image_tag=v1.2.3 docker-build` or `IMAGE_TAG=v1.2.3 just docker-build`.
+# TARGETARCH is auto-set by BuildKit;
+# WASM_PACK_VERSION / SUPERCRONIC_VERSION use the Dockerfile ARG defaults.
+
+# Build the local rcode3-tools:latest image for the pyinfra local tests.
+docker-build:
+    docker build -t {{image_name}}:{{image_tag}} .
 
 # ---- helpers -----------------------------------------------------------
 
