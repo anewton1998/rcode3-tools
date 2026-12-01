@@ -76,7 +76,7 @@ RUN set -eux; \
     cp -rL apps/rdap-explorer/static /payload/app/apps/rdap-explorer/static; \
     cp -rL apps/dns-explorer/static /payload/app/apps/dns-explorer/static; \
     cp target/release/rcode3-gateway /payload/app/rcode3-gateway; \
-    cp target/release/nro-enqueue target/release/nro-dequeue target/release/psl-extract target/release/nro-extended-stats /payload/app/bin/
+    cp target/release/nro-enqueue target/release/nro-dequeue target/release/psl-extract target/release/nro-extended-stats target/release/db-migrate /payload/app/bin/
 
 # ---------------------------------------------------------------------------
 # Stage 2: runtime

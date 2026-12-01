@@ -74,6 +74,23 @@ impl Db {
         Ok(())
     }
 
+    /// The highest applied migration version, or `0` when none have been applied.
+    ///
+    /// Reads sqlx's own `_sqlx_migrations` bookkeeping table so a caller (e.g.
+    /// the `db-migrate` binary) can report the schema version without depending
+    /// on sqlx directly.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError::Sql`](crate::error::DbError::Sql) if the table is
+    /// missing or the query fails.
+    pub async fn latest_migration_version(&self) -> Result<i64> {
+        let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(row.0)
+    }
+
     /// Escape hatch to the underlying [`PgPool`] for advanced use.
     pub fn pool(&self) -> &PgPool {
         &self.pool
