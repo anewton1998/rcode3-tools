@@ -51,6 +51,7 @@ use db::{
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
+use task_bin::cli::DbArgs;
 use task_bin::nro_dequeue::{
     DequeueConfig, DequeueStats, RateLimitOverride, RateLimitSpec, dequeue_all, effective_for,
 };
@@ -194,6 +195,12 @@ struct Cli {
     /// terminal runs are pruned at startup. Live runs are never touched.
     #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
     keep_days: u64,
+
+    /// Database connection settings (shared across the task binaries).
+    /// This binary requires a database, so `--database-url` / `DATABASE_URL`
+    /// must be set.
+    #[command(flatten)]
+    db_args: DbArgs,
 }
 
 /// Parse a `--registry` value into a [`Registry`] with a friendly error.
@@ -365,8 +372,14 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             .build()?,
     );
 
-    // Connect (and migrate) before any network work.
-    let db = Db::connect_from_env().await?;
+    // Connect (and migrate) before any network work. The connection settings
+    // come from the CLI's shared `DbArgs` (clap flag → env → default); this
+    // worker cannot run without a database.
+    let db_config = cli
+        .db_args
+        .to_db_config()
+        .ok_or("DATABASE_URL is required (set --database-url or the DATABASE_URL env var)")?;
+    let db = Db::connect(&db_config).await?;
 
     if !cli.dry_run {
         warm_up_bootstrap(&client, &store).await?;

@@ -12,6 +12,9 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
+use clap::Args;
+use db::DbConfig;
+
 /// Upper bound on the bytes [`read_first_line`] will pull from a file, so a
 /// newline-less or huge payload can't drive an unbounded allocation. 4 KiB is
 /// far beyond any real first record in the payloads these binaries inspect.
@@ -134,9 +137,126 @@ pub fn parse_nonempty(raw: &str) -> Result<String, String> {
     Ok(trimmed.to_string())
 }
 
+/// Shared database connection flags, flattened into every `task-bin` binary with
+/// `#[command(flatten)]`.
+///
+/// These replace the `db` crate's former `from_env`: the CLI now owns reading
+/// `DATABASE_URL` and the `DB_*` pool knobs (through clap's `env` feature, after
+/// a local `.env` is loaded via `dotenvy`), so precedence is
+/// CLI flag → real env → `.env` file → built-in default. Every value trims
+/// surrounding whitespace and rejects a blank — a forgotten value must surface
+/// as a startup error, never a silent default.
+///
+/// [`to_db_config`](Self::to_db_config) turns the parsed flags into a
+/// [`db::DbConfig`], or `None` when no connection string was supplied. The
+/// queue workers that require a database treat `None` as fatal; the best-effort
+/// binaries treat it as "run offline without recording".
+#[derive(Debug, Args)]
+pub struct DbArgs {
+    /// Postgres connection string, e.g. `postgres://user:pass@host:5432/db`.
+    /// Env: `DATABASE_URL`. Unset → no database (a blank value is rejected).
+    #[arg(long, env = "DATABASE_URL", value_parser = parse_nonempty)]
+    pub database_url: Option<String>,
+
+    /// Maximum pooled connections.
+    /// Env: `DB_MAX_CONNECTIONS` (1..=1000).
+    #[arg(
+        long,
+        env = "DB_MAX_CONNECTIONS",
+        default_value_t = 10,
+        value_parser = parse_max_connections
+    )]
+    pub max_connections: u32,
+
+    /// Minimum idle connections kept warm.
+    /// Env: `DB_MIN_CONNECTIONS` (0..=1000).
+    #[arg(
+        long,
+        env = "DB_MIN_CONNECTIONS",
+        default_value_t = 0,
+        value_parser = parse_min_connections
+    )]
+    pub min_connections: u32,
+
+    /// Max time (seconds) a checkout waits for a free connection before erroring.
+    /// Env: `DB_ACQUIRE_TIMEOUT_SECS` (1..=86400).
+    #[arg(
+        long,
+        env = "DB_ACQUIRE_TIMEOUT_SECS",
+        default_value_t = 30,
+        value_parser = parse_acquire_timeout_secs
+    )]
+    pub acquire_timeout_secs: u64,
+
+    /// Max idle (seconds) before a pooled connection is closed.
+    /// Env: `DB_IDLE_TIMEOUT_SECS` (1..=86400).
+    #[arg(
+        long,
+        env = "DB_IDLE_TIMEOUT_SECS",
+        default_value_t = 600,
+        value_parser = parse_idle_timeout_secs
+    )]
+    pub idle_timeout_secs: u64,
+
+    /// Max lifetime (seconds) of a pooled connection before recycling.
+    /// Env: `DB_MAX_LIFETIME_SECS` (1..=86400).
+    #[arg(
+        long,
+        env = "DB_MAX_LIFETIME_SECS",
+        default_value_t = 1800,
+        value_parser = parse_max_lifetime_secs
+    )]
+    pub max_lifetime_secs: u64,
+}
+
+impl DbArgs {
+    /// Build a [`db::DbConfig`] from the parsed flags, or `None` when no
+    /// connection string was supplied. A blank value never reaches here — the
+    /// `parse_nonempty` parser rejects it at parse time — so `None` means the
+    /// variable was genuinely unset.
+    pub fn to_db_config(&self) -> Option<DbConfig> {
+        let url = self.database_url.clone()?;
+        Some(DbConfig {
+            url,
+            max_connections: self.max_connections,
+            min_connections: self.min_connections,
+            acquire_timeout_secs: self.acquire_timeout_secs,
+            idle_timeout_secs: self.idle_timeout_secs,
+            max_lifetime_secs: self.max_lifetime_secs,
+        })
+    }
+}
+
+/// clap value parser for `--max-connections` / `DB_MAX_CONNECTIONS`.
+fn parse_max_connections(raw: &str) -> Result<u32, String> {
+    parse_bounded(raw, 1u32, Some(1000))
+}
+
+/// clap value parser for `--min-connections` / `DB_MIN_CONNECTIONS`.
+fn parse_min_connections(raw: &str) -> Result<u32, String> {
+    parse_bounded(raw, 0u32, Some(1000))
+}
+
+/// clap value parser for `--acquire-timeout-secs` / `DB_ACQUIRE_TIMEOUT_SECS`.
+fn parse_acquire_timeout_secs(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, Some(86_400))
+}
+
+/// clap value parser for `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS`.
+fn parse_idle_timeout_secs(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, Some(86_400))
+}
+
+/// clap value parser for `--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS`.
+fn parse_max_lifetime_secs(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, Some(86_400))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+
+    use clap::Parser;
 
     use super::*;
 
@@ -285,5 +405,175 @@ mod tests {
             "https://example.test"
         );
         assert!(parse_nonempty("   ").unwrap_err().contains("empty value"));
+    }
+
+    // --- DbArgs (shared database connection flags) -------------------------
+
+    /// A minimal `Parser` wrapper so the flattened [`DbArgs`] can be exercised
+    /// on its own.
+    #[derive(Debug, clap::Parser)]
+    struct DbTestCli {
+        #[command(flatten)]
+        db: DbArgs,
+    }
+
+    /// Every env var [`DbArgs`] reads through clap's `env` feature.
+    const DB_ENV_KEYS: [&str; 6] = [
+        "DATABASE_URL",
+        "DB_MAX_CONNECTIONS",
+        "DB_MIN_CONNECTIONS",
+        "DB_ACQUIRE_TIMEOUT_SECS",
+        "DB_IDLE_TIMEOUT_SECS",
+        "DB_MAX_LIFETIME_SECS",
+    ];
+
+    /// Clear every DB env var. Each env-touching test calls this first (via
+    /// `set_db_env` or directly) so a panicking test's leftovers can't leak.
+    fn clear_db_env() {
+        for key in DB_ENV_KEYS {
+            // SAFETY: every test that reads or mutates the environment carries
+            // `#[serial(env)]`, so no two env-touching tests run concurrently
+            // and no other thread reads the environment while these mutate.
+            unsafe { std::env::remove_var(key) };
+        }
+    }
+
+    fn set_db_env(pairs: &[(&str, &str)]) {
+        clear_db_env();
+        for (key, value) in pairs {
+            // SAFETY: see `clear_db_env` — all env mutation is under `serial(env)`.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn to_db_config_is_none_when_url_unset() {
+        // GIVEN no connection string anywhere
+        clear_db_env();
+        // WHEN parsing with no flags
+        let cli = DbTestCli::try_parse_from(["test"]).expect("parse");
+        // THEN there is no database config (the offline / not-required case)
+        assert!(cli.db.to_db_config().is_none());
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn to_db_config_uses_defaults_when_only_url_set() {
+        // GIVEN only a connection string
+        set_db_env(&[("DATABASE_URL", "postgres://h/db")]);
+        // WHEN parsing
+        let cfg = DbTestCli::try_parse_from(["test"])
+            .expect("parse")
+            .db
+            .to_db_config()
+            .expect("config");
+        // THEN the url is set and the knobs are the built-in defaults
+        assert_eq!(cfg.url, "postgres://h/db");
+        assert_eq!(cfg.max_connections, 10);
+        assert_eq!(cfg.min_connections, 0);
+        assert_eq!(cfg.acquire_timeout_secs, 30);
+        assert_eq!(cfg.idle_timeout_secs, 600);
+        assert_eq!(cfg.max_lifetime_secs, 1800);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn to_db_config_applies_flag_overrides() {
+        // GIVEN every flag supplied on the command line
+        clear_db_env();
+        let cfg = DbTestCli::try_parse_from([
+            "test",
+            "--database-url",
+            "postgres://h/db",
+            "--max-connections",
+            "50",
+            "--min-connections",
+            "5",
+            "--acquire-timeout-secs",
+            "15",
+            "--idle-timeout-secs",
+            "300",
+            "--max-lifetime-secs",
+            "900",
+        ])
+        .expect("parse")
+        .db
+        .to_db_config()
+        .expect("config");
+        // THEN every value is carried into the config
+        assert_eq!(cfg.url, "postgres://h/db");
+        assert_eq!(cfg.max_connections, 50);
+        assert_eq!(cfg.min_connections, 5);
+        assert_eq!(cfg.acquire_timeout_secs, 15);
+        assert_eq!(cfg.idle_timeout_secs, 300);
+        assert_eq!(cfg.max_lifetime_secs, 900);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn cli_database_url_flag_overrides_env() {
+        // GIVEN a connection string in the env and a conflicting flag
+        set_db_env(&[("DATABASE_URL", "postgres://env/db")]);
+        // WHEN parsing with an explicit flag
+        let cli = DbTestCli::try_parse_from(["test", "--database-url", "postgres://cli/db"])
+            .expect("parse");
+        // THEN the CLI wins (clap's env precedence)
+        assert_eq!(cli.db.database_url.as_deref(), Some("postgres://cli/db"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn padded_db_env_is_trimmed() {
+        // GIVEN padded url and knob env values (clap does not trim env)
+        set_db_env(&[
+            ("DATABASE_URL", "  postgres://h/db  "),
+            ("DB_MAX_CONNECTIONS", " 42 "),
+        ]);
+        // WHEN parsing
+        let cfg = DbTestCli::try_parse_from(["test"])
+            .expect("parse")
+            .db
+            .to_db_config()
+            .expect("config");
+        // THEN the parsers trim the padding
+        assert_eq!(cfg.url, "postgres://h/db");
+        assert_eq!(cfg.max_connections, 42);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_database_url_env_is_rejected() {
+        // GIVEN a blank DATABASE_URL (a forgotten value)
+        set_db_env(&[("DATABASE_URL", "   ")]);
+        // WHEN parsing
+        let err = DbTestCli::try_parse_from(["test"]).expect_err("blank url must fail");
+        // THEN it is an explicit validation error, not a silent offline fallback
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_db_knob_env_is_rejected() {
+        // GIVEN a blank DB_MAX_CONNECTIONS
+        set_db_env(&[("DB_MAX_CONNECTIONS", "")]);
+        // WHEN parsing
+        let err = DbTestCli::try_parse_from(["test"]).expect_err("blank knob must fail");
+        // THEN the bounded parser rejects it rather than defaulting
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn out_of_range_db_knob_env_is_rejected() {
+        // GIVEN an over-max DB_MAX_CONNECTIONS
+        set_db_env(&[("DB_MAX_CONNECTIONS", "2000")]);
+        // WHEN parsing
+        let err = DbTestCli::try_parse_from(["test"]).expect_err("over max must fail");
+        // THEN the bounded parser rejects it
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("above maximum"));
     }
 }

@@ -57,17 +57,6 @@ impl Db {
         Ok(db)
     }
 
-    /// Connect using configuration read from the environment.
-    ///
-    /// # Errors
-    ///
-    /// Propagates [`DbConfig::from_env`](crate::config::DbConfig::from_env)
-    /// errors plus the same connect/migrate errors as [`Db::connect`].
-    pub async fn connect_from_env() -> Result<Self> {
-        let config = DbConfig::from_env()?;
-        Self::connect(&config).await
-    }
-
     /// Apply any pending migrations against the connected database.
     ///
     /// Idempotent: already-applied migrations are skipped, so calling this on an

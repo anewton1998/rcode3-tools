@@ -53,7 +53,7 @@ use std::process::ExitCode;
 
 use clap::Parser;
 use db::{Db, results::Registry, task_runs};
-use task_bin::cli::parse_bounded;
+use task_bin::cli::{DbArgs, parse_bounded};
 use task_bin::nro::NRO_BASE_NAME;
 use task_bin::nro_queue::{self, EnqueueConfig};
 use task_bin::taskrun::{self, WorkerState};
@@ -127,6 +127,12 @@ struct Cli {
         value_parser = parse_keep_days
     )]
     keep_days: u64,
+
+    /// Database connection settings (shared across the task binaries).
+    /// This binary requires a database, so `--database-url` / `DATABASE_URL`
+    /// must be set.
+    #[command(flatten)]
+    db_args: DbArgs,
 }
 
 impl Cli {
@@ -183,7 +189,13 @@ async fn main() -> ExitCode {
 /// report the outcome.
 async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let config = cli.to_config();
-    let db = Db::connect_from_env().await?;
+    // The connection settings come from the CLI's shared `DbArgs` (clap flag →
+    // env → default); this binary cannot run without a database.
+    let db_config = cli
+        .db_args
+        .to_db_config()
+        .ok_or("DATABASE_URL is required (set --database-url or the DATABASE_URL env var)")?;
+    let db = Db::connect(&db_config).await?;
 
     // Open the run row (and prune this task's old terminal runs) before the
     // pipeline, so a refused or failed attempt is still visible on the dashboard.

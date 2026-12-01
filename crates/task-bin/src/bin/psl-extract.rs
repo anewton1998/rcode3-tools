@@ -28,7 +28,7 @@ use std::time::Duration;
 use clap::Parser;
 use db::psl::{self, NewPslEntry};
 use db::task_runs;
-use task_bin::cli::{fetch_text, http_client, parse_bounded, parse_nonempty, run_or_exit};
+use task_bin::cli::{DbArgs, fetch_text, http_client, parse_bounded, parse_nonempty, run_or_exit};
 use task_bin::psl::{
     PSL_URL, RDAP_BOOTSTRAP_URL, extract_icann, filter_by_rdap, filter_entries, rdap_publication,
     rdap_tlds, render, render_icann_psl, render_rdap_tlds,
@@ -119,6 +119,12 @@ struct Cli {
         value_parser = parse_keep_days
     )]
     keep_days: u64,
+
+    /// Database connection settings (shared across the task binaries).
+    /// Optional here: with no `--database-url` / `DATABASE_URL` the binary runs
+    /// offline and records nothing.
+    #[command(flatten)]
+    db_args: DbArgs,
 }
 
 /// clap value parser for `--min-labels` / `PSL_EXTRACT_MIN_LABELS` (>= 1).
@@ -148,7 +154,7 @@ fn main() -> ExitCode {
 /// Run the download → extract → filter → render → write pipeline, recording
 /// the outcome in `task_runs` best-effort (a no-op with no database).
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days);
+    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days, cli.db_args.to_db_config());
     match extract(cli, &rec) {
         Ok(summary) => {
             let detail = serde_json::json!({

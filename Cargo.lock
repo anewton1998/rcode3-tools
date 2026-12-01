@@ -800,7 +800,6 @@ name = "db"
 version = "0.5.0"
 dependencies = [
  "chrono",
- "dotenvy",
  "idna",
  "ipnet",
  "sqlx",

@@ -35,7 +35,8 @@ use std::time::Duration;
 use clap::Parser;
 use db::task_runs;
 use task_bin::cli::{
-    download_to_file, http_client, parse_bounded, parse_nonempty, read_first_line, run_or_exit,
+    DbArgs, download_to_file, http_client, parse_bounded, parse_nonempty, read_first_line,
+    run_or_exit,
 };
 use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
 use task_bin::taskrun;
@@ -96,6 +97,12 @@ struct Cli {
         value_parser = parse_keep_days
     )]
     keep_days: u64,
+
+    /// Database connection settings (shared across the task binaries).
+    /// Optional here: with no `--database-url` / `DATABASE_URL` the binary runs
+    /// offline and records nothing.
+    #[command(flatten)]
+    db_args: DbArgs,
 }
 
 /// clap value parser for `--timeout` / `NRO_EXTENDED_STATS_TIMEOUT_SECS`
@@ -121,7 +128,7 @@ fn main() -> ExitCode {
 /// Run the download → guard → atomic-publish pipeline, recording the outcome
 /// in `task_runs` best-effort (a no-op when no database is configured).
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days);
+    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days, cli.db_args.to_db_config());
     match publish(cli) {
         Ok((bytes, out_path, stamp)) => {
             let detail = serde_json::json!({

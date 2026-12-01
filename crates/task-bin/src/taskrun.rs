@@ -9,7 +9,7 @@
 //! - **Synchronous binaries** (`nro-extended-stats`, `psl-extract`) have no
 //!   runtime and may run with no database at all. They use [`SyncRecorder`],
 //!   which owns a small current-thread runtime and degrades to a no-op when
-//!   `DATABASE_URL` is unset or unreachable — preserving the offline
+//!   no database is configured or it is unreachable — preserving the offline
 //!   behaviour those binaries have today.
 //!
 //! Every binary prunes its own old terminal runs on start (see [`start`]), so
@@ -18,7 +18,7 @@
 use std::time::Duration;
 
 use chrono::Utc;
-use db::{Db, task_runs};
+use db::{Db, DbConfig, task_runs};
 
 /// Default terminal-run retention (days) when a binary doesn't override it.
 pub const DEFAULT_KEEP_DAYS: u64 = 30;
@@ -121,7 +121,7 @@ pub async fn finish(
 ///
 /// [`begin`](Self::begin)`s` a run on a private current-thread tokio runtime
 /// (the `db` crate is async-only) and keeps it alive until
-/// [`finish`](Self::finish). If `DATABASE_URL` is unset or the database is
+/// [`finish`](Self::finish). If no [`DbConfig`] is supplied or the database is
 /// unreachable, the recorder becomes a no-op rather than failing the binary:
 /// `nro-extended-stats` and `psl-extract` must keep working offline.
 ///
@@ -145,9 +145,18 @@ impl SyncRecorder {
 
     /// Begin a run for `task`, pruning old terminal rows first.
     ///
-    /// Never fails: on any setup error (no runtime, no/unreachable database,
-    /// or setup timeout) it returns a no-op recorder and logs why.
-    pub fn begin(task: &str, keep_days: u64) -> Self {
+    /// `config` carries the database connection settings supplied by the
+    /// caller (from the CLI's [`DbArgs`](crate::cli::DbArgs)). When it is
+    /// `None` — no database configured — the recorder becomes a no-op and
+    /// recording is skipped without touching the network.
+    ///
+    /// Never fails: on any setup error (no runtime, unreachable database, or
+    /// setup timeout) it returns a no-op recorder and logs why.
+    pub fn begin(task: &str, keep_days: u64, config: Option<DbConfig>) -> Self {
+        let Some(config) = config else {
+            tracing::info!(task, "task_runs recording disabled: no database configured");
+            return Self::noop();
+        };
         let rt = match tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -160,7 +169,7 @@ impl SyncRecorder {
         };
         let started = rt.block_on(async {
             tokio::time::timeout(Self::SETUP_TIMEOUT, async {
-                let db = Db::connect_from_env().await?;
+                let db = Db::connect(&config).await?;
                 let run_id = start(&db, task, keep_days).await?;
                 Ok::<(Db, i64), db::DbError>((db, run_id))
             })

@@ -281,6 +281,20 @@ two source payloads), `PSL_EXTRACT_TIMEOUT_SECS` (the download timeout, `>= 1`),
 timeout, min-labels or keep-days flag is rejected rather than silently
 defaulted — unset the variable to use the built-in default.
 
+**Database configuration.** The `db` library no longer reads the environment:
+each task binary builds a `db::DbConfig` from a shared set of clap flags
+(`#[command(flatten)] DbArgs`) and passes it to `Db::connect`. The connection
+string is `--database-url` / `DATABASE_URL`; the pool knobs are
+`--max-connections` / `DB_MAX_CONNECTIONS` (1..=1000), `--min-connections` /
+`DB_MIN_CONNECTIONS` (0..=1000), `--acquire-timeout-secs` /
+`DB_ACQUIRE_TIMEOUT_SECS`, `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS` and
+`--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400) — all under the
+same clap `env` + `dotenvy` precedence as the other flags. `nro-enqueue` and
+`nro-dequeue` require a connection string and fail without one; the sync
+binaries `psl-extract` and `nro-extended-stats` treat an unset `DATABASE_URL`
+as "run offline, record nothing". As with the other flags, a blank value is
+rejected rather than silently defaulted — unset the variable to go offline.
+
 ## Vendored assets
 
 Committed to git so the build never needs a package manager:
