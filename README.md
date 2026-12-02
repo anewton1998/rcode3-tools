@@ -1,82 +1,121 @@
 # rcode3-tools
 
-A server-rendered web toolkit built in Rust. The current app, **rdap-explorer**, is an
-axum web service that combines three client-side strategies behind a single page:
+A server-rendered web toolkit built in Rust. The workspace ships a small family of
+**axum** explorer apps plus a **gateway** that composes them into one service, a
+shared **design system**, two **WebAssembly** client modules, a **Postgres**
+access layer, and a set of **task binaries** that feed an RDAP / geofeed / PSL /
+NRO data pipeline.
+
+The explorers combine three client-side strategies behind a single page:
 
 - **HTMX** for server round-trips (HTML fragment swapping)
 - **Alpine.js** for lightweight local interactivity
-- **WebAssembly** (Rust compiled to wasm) for in-browser RDAP lookups, so domain/IP
-  queries run entirely client-side against the official ICANN RDAP infrastructure
+- **WebAssembly** (Rust compiled to wasm) for in-browser RDAP and DNS lookups, so
+  queries run entirely client-side against the upstream infrastructure — RDAP via
+  a bootstrap redirector to the registry servers, DNS via DNS-over-HTTPS.
 
 The whole project builds with **pure cargo** — no npm or node toolchain. JavaScript
-libraries and fonts are vendored into git; the wasm module is built by `wasm-pack`
-(a Rust binary) and is wired into the normal build via a build script.
+libraries and fonts are vendored into git; the wasm modules are built by
+`wasm-pack` (a Rust binary) and wired into the normal build via build scripts.
 
 ## Workspace layout
 
 ```
 rcode3-tools/
 ├── apps/
-│   └── rdap-explorer/          # axum web app (the runnable service)
-│       ├── build.rs          # auto-rebuilds the wasm module when it changes
-│       ├── src/main.rs
-│       ├── templates/        # layout.html, dashboard.html, status.html
-│       └── static/
-│           ├── vendor/       # committed: htmx.min.js, alpine.min.js
-│           ├── fonts/        # committed: Poppins / Goldman / Inconsolata woff2
-│           └── wasm/         # generated (gitignored): rdap_wasm.{js,wasm}
+│   ├── rcode3-gateway/     # the default runnable service: merges the three apps
+│   ├── rcode3-tools/       # combined home / landing app (mounted at /)
+│   ├── rdap-explorer/      # RDAP explorer app
+│   └── dns-explorer/       # DNS (DNS-over-HTTPS) explorer app
 ├── crates/
-│   ├── ui-components/        # design system: askama components + global CSS
-│   │   ├── css/              # fonts.css, rcode3.css, app.css
-│   │   ├── src/components/   # button, text_input, text_area, status_text,
-│   │   │                     # progress_bar, link_nav
-│   │   └── src/theme.rs      # the 15-theme enum
-│   └── rdap-wasm/            # wasm-bindgen crate wrapping icann-rdap-* crates
-├── scripts/build-wasm.sh     # convenience alias for the wasm build path
-└── .env                      # gitignored: HOST, PORT, THEME
+│   ├── ui-components/      # design system: askama components + global CSS + themes
+│   │   ├── css/            # fonts.css, rcode3.css, app.css
+│   │   ├── src/components/ # button, text_input, select, text_area, status_text,
+│   │   │                   # progress_bar, link_nav, …
+│   │   └── src/theme.rs    # the 15-theme enum
+│   ├── rdap-wasm/          # wasm-bindgen crate wrapping icann-rdap-* crates
+│   ├── dns-wasm/           # wasm-bindgen crate wrapping hickory-proto (DoH)
+│   ├── db/                 # sqlx/Postgres layer (queue, results, geofeed, psl, nro, task_runs)
+│   └── task-bin/           # CLI/task binaries (nro-*, psl-extract, db-migrate)
+├── docker/crontab          # default crontab for the cron container
+├── scripts/build-wasm.sh   # convenience alias for the wasm build path
+├── justfile                # dev tasks: run / build / test / clippy / fmt / release / docker-build
+└── .env                    # gitignored (see .env.example)
 ```
 
 ## Architecture
 
+The **gateway** (`apps/rcode3-gateway`) is the default service. It builds each
+explorer's `Router` and merges them under a single listener:
+
 ```
-                        browser
- ┌────────────────────────────────────────────────────────────┐
- │  layout.html (theme class on <html>, loaded from /)         │
- │  ├── /base.css          one global stylesheet               │
- │  ├── htmx.min.js        server round-trips                  │
- │  ├── alpine.min.js      local interactivity                 │
- │  └── rdap_wasm.js       window.RdapClient (ES module)       │
- │        └── rdap_wasm_bg.wasm                                │
- │             icann-rdap-client + custom Rust logic           │
- │             (bootstrap URL redirector → registry RDAP srvrs)│
- └───────────────┬────────────────────────────┬───────────────┘
-                 │ htmx: POST /api/settings   │ direct: https://rdap.<tld>/...
-                 ▼                            ▼
-        axum (apps/rdap-explorer)         public RDAP endpoints
+                         browser
+  ┌──────────────────────────────────────────────────────────────────┐
+  │  layout.html (theme class on <html>)                              │
+  │  ├── /base.css          one global stylesheet                     │
+  │  ├── htmx.min.js        server round-trips                        │
+  │  ├── alpine.min.js      local interactivity                       │
+  │  ├── rdap_wasm.js       window.RdapClient  → RDAP registries      │
+  │  └── dns_wasm.js        window.DnsClient   → DoH servers          │
+  └───────┬──────────────────────────┬───────────────────┬───────────┘
+          │ htmx: POST …/api/settings │ direct: rdap.<tld> │ direct: DoH
+          ▼                          ▼                   ▼
+   rcode3-gateway (axum)        public RDAP          DNS-over-HTTPS
+   ├── /                rcode3-tools (home)   endpoints     servers
+   ├── /rdap-explorer   rdap-explorer
+   └── /dns-explorer    dns-explorer
 ```
 
-### apps/rdap-explorer
-
-An axum service. Routes:
-
-| Route | Purpose |
-|---|---|
-| `GET /` | Dashboard page (askama: `layout.html` + `dashboard.html`) |
-| `POST /api/settings` | HTMX fragment endpoint (`status.html`, no layout) |
-| `GET /base.css` | The concatenated global stylesheet, embedded at compile time |
-| `GET /static/*` | Static assets (vendor JS, fonts, wasm) via `ServeDir` |
+Each explorer is also a standalone binary (`cargo run -p <app>`) exposing the same
+routes under its own `BASE_PATH`; the gateway simply nests them. The gateway
+awaits the rdap-explorer IANA warm-up before binding, so the first request is
+answered with a populated server list.
 
 Conventions: full pages live at `/…`, HTMX fragment responses under `/api/…`.
 Requests are logged with `tower-http`'s `TraceLayer`; all logging goes through
 `tracing` and is filtered by `RUST_LOG` (default `info`).
 
-**build.rs** keeps the wasm module fresh: it watches `crates/rdap-wasm/src/**`,
-the crate's `Cargo.toml`, the workspace `Cargo.lock`, and the two artifact files.
-When a source is newer than the artifacts (or they are missing), it runs
-`wasm-pack build --release` — with a separate `CARGO_TARGET_DIR`
-(`target/wasm-build`) to avoid deadlocking on the outer cargo lock — and copies
-`rdap_wasm.js` / `rdap_wasm_bg.wasm` into `static/wasm/`. A steady-state
-`cargo build` therefore costs nothing extra.
+### apps/rcode3-gateway
+
+The composed service. `main.rs` builds `rcode3_tools::router("/")`,
+`rdap_explorer::router("/rdap-explorer")` and `dns_explorer::router("/dns-explorer")`,
+merges them, and serves on `HOST`/`PORT` (default `127.0.0.1:8080`). This is what
+`just run` and the Docker image's default `CMD` launch.
+
+### apps/rcode3-tools
+
+The combined home / landing page (mounted at `/` by the gateway). Routes:
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Home page (askama `home.html`: theme picker + app selector) |
+| `GET /base.css` | The concatenated global stylesheet, embedded at compile time |
+| `GET /static/*` | Static assets via `ServeDir` |
+
+### apps/rdap-explorer
+
+The RDAP explorer. Routes:
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Explorer page (askama `explorer.html`) |
+| `POST /api/settings` | HTMX fragment endpoint (`status.html`, no layout) |
+| `GET /base.css` | The global stylesheet |
+| `GET /static/*` | Static assets (vendor JS, fonts, wasm) |
+
+The base-URL dropdown offers a fixed set of bootstrap redirectors plus an
+**"IANA Registered"** group fetched at startup (bounded by
+`IANA_STARTUP_TIMEOUT_SECS`, default 10s) and kept fresh in the background; if
+IANA is unreachable the server still starts with the static options.
+
+### apps/dns-explorer
+
+The DNS explorer. Same route shape as rdap-explorer (`GET /`,
+`POST /api/settings`, `GET /base.css`, `GET /static/*`). Lookups run client-side
+over **DNS-over-HTTPS**: the DoH-server dropdown lists a fixed set of providers
+(Cloudflare, ControlD, CleanBrowsing, DNS.SB, joindns4.eu, Google) plus a
+**Custom** free-text endpoint. Responses carry CORS headers configurable via
+`CORS_*`. Standalone default port is `3000`.
 
 ### crates/ui-components
 
@@ -100,7 +139,8 @@ system classes (builder-style APIs):
 | Component | Class(es) |
 |---|---|
 | `Button` (`hx_post()`, `hx_target()`) | `rcode3_button` |
-| `TextInput` (`value()`, `placeholder()`) | `rcode3_input_text` |
+| `TextInput` (`value()`, `placeholder()`, `x_model()`) | `rcode3_input_text` |
+| `Select` (`option()`, `group()`, `selected()`) | `rcode3_select` |
 | `TextArea` (`value()`, `rows()`) | `rcode3_textarea` |
 | `StatusText::info/warning/error()` (`.loading()`) | `info_text` / `warning_text` / `error_text` (+ `loading_text`) |
 | `ProgressBar` | `rcode3_progress` + cylon-bar animation |
@@ -122,17 +162,20 @@ A `cdylib` that runs in the browser via wasm-bindgen. It wraps
 
 **Bootstrapping**: lookups go through a single configurable *bootstrap URL* —
 a redirector that 302s each query to the correct registry server — instead of
-fetching IANA bootstrap JSON. The default is `https://bootstrap.rcode3.com/rdap`. It can be
-changed at runtime with `RdapClient.set_bootstrap_url(url)` (trailing slashes
-are trimmed), or page-wide by setting `window.RDAP_BOOTSTRAP_URL` before the
-module script runs; `RdapClient.getBootstrapUrl()` returns the current value.
+fetching IANA bootstrap JSON. The default is `https://bootstrap.rcode3.com/rdap`.
+It can be changed at runtime with `RdapClient.setBootstrapUrl(url)` (trailing
+slashes are trimmed), or page-wide by setting `window.RDAP_BOOTSTRAP_URL` before
+the module script runs; `RdapClient.getBootstrapUrl()` returns the current value.
 
-Exports:
+Exports (on `RdapClient` unless noted):
 
-- `rdap_explorer(query) → Promise<object>` — full parsed RDAP response as a JS object
-- `rdap_explorer_html(query) → Promise<string>` — HTML fragment produced by the
-  **custom client-side logic** in `src/custom.rs` (currently a domain summary);
-  that module is where further browser-side Rust belongs
+- `rdap_explorer(query, queryType?) → Promise<object>` — full parsed RDAP response
+- `rdap_explorer_html(query, …) → Promise<string>` — HTML fragment produced by the
+  client-side rendering logic
+- `rdapExplorerWithTree(query, …)` — the response plus a parsed tree for display
+- `setBootstrapUrl(url)` / `getBootstrapUrl()`
+- `setExtsList(spec)` / `getExtsList()` — the RDAP `exts_list` media-type parameter
+- `queryTypeGroups()` — the query-type dropdown groups
 
 The page loads it as an ES module (`layout.html`), awaits `init()`, and exposes
 `window.RdapClient` to htmx/Alpine code.
@@ -148,32 +191,106 @@ Two wasm-specific notes baked into this crate:
 The crate also builds natively (it is an `rlib` too) and carries tokio-based
 integration tests that exercise the same lookup code path on the host.
 
+### crates/dns-wasm
+
+A `cdylib` mirroring the rdap-wasm pattern for DNS. The page calls into it and the
+query travels directly from the browser to the configured DoH server — the axum
+server never sees the lookup. `hickory-proto` provides the DNS wire format; the
+HTTPS transport is the browser's `fetch` (reqwest's wasm backend). Because
+`hickory-resolver`'s DoH transport is tokio-native and cannot run under
+`wasm32-unknown-unknown`, the explorer drives `hickory-proto` messages over a
+plain HTTP fetch instead.
+
+Exports (on `DnsClient`):
+
+- `dnsExplorer(name, recordType) → Promise<object>`
+- `setDohUrl(url)` / `getDohUrl()`
+- `recordTypeGroups()` — the record-type dropdown groups
+- `ipToReverseDns(input) → string | null` — reverse-DNS name for an address
+
+Like rdap-wasm it builds natively as an `rlib` with tokio tests.
+
+### crates/db
+
+A generic Postgres access layer built on sqlx with **runtime queries** (no
+compile-time `DATABASE_URL` requirement) and rustls TLS. The `Db` handle wraps a
+cloneable `PgPool` (cheap to share via axum `State`) and always applies its
+embedded migrations on connect. Modules:
+
+- `queue` — a generic, topic-partitioned durable job queue (at-least-once,
+  `FOR UPDATE SKIP LOCKED`, leases + retry)
+- `results` — the RDAP result store (latest-per-address `inet` upsert)
+- `geofeed` — per-line geofeed store (each valid RFC 8805 line mapped back to its
+  `rdap_results` row, queryable by `inet` containment)
+- `psl` — Public Suffix List store (rows keyed by reversed labels; `psl::resolve`
+  answers whether a domain is within a public suffix's scope, and its eTLD / eTLD+1)
+- `nro` — NRO extended delegated-stats store (IP networks and ASN ranges by
+  organization, queryable by `inet` containment)
+- `task_runs` — run-history / dashboard store: one row per run of a named task
+  with live status + heartbeat so tasks can observe each other
+- `testutil` — testcontainers-backed `fresh_db()` (only with the `testutil` feature)
+
+### crates/task-bin
+
+The CLI / task binaries that drive the data pipeline (all configured via clap's
+`env` feature + `dotenvy`):
+
+- `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs
+- `nro-dequeue` — persistent per-registry dequeue worker (see Docker)
+- `nro-extended-stats` — producer: download NRO extended stats and persist them
+- `psl-extract` — download and extract the PSL / IANA RDAP TLD sets
+- `db-migrate` — apply pending sqlx migrations and exit (the deploy's schema step)
+
 ## Building and running
 
 Prerequisites: a Rust toolchain with the `wasm32-unknown-unknown` target
 (`rustup target add wasm32-unknown-unknown`) and `wasm-pack`
-(`cargo install wasm-pack`). No node/npm.
+(`cargo install wasm-pack`). No node/npm. The repo uses **just** for common tasks
+(`cargo install just`); run `just` or `just --list` to see them.
 
 ```sh
 cp .env.example .env   # or create .env; all values have defaults
-cargo run -p rdap-explorer
-# → http://127.0.0.1:3000
+just run               # the gateway (home + rdap-explorer + dns-explorer)
+# → http://127.0.0.1:8080
 ```
 
-The first build (or any change under `crates/rdap-wasm`) automatically runs the
-wasm build as part of `cargo build`. To force it standalone, use
-`scripts/build-wasm.sh`.
+Individual apps and other tasks:
+
+| Recipe | What it does |
+|---|---|
+| `just run` | Gateway (the default service) |
+| `just run-rdap` / `just run-dns` / `just run-tools` | A single explorer app, standalone |
+| `just build` | `cargo build --workspace` |
+| `just test` | `cargo test --workspace --features db/testutil` (matches the CI gate) |
+| `just clippy` / `just fmt` / `just fmt-check` | Lint / format |
+| `just check` | `fmt-check` + `clippy` + `test` in one shot |
+| `just docker-build` | Build the local `rcode3-tools:latest` image |
+| `just release <kind>` | cargo-release: bump, tag `v<version>`, push (fires the release workflow) |
+
+The first build (or any change under a `*-wasm` crate) automatically runs the wasm
+build as part of `cargo build` (via each app's `build.rs`, using a separate
+`CARGO_TARGET_DIR` to avoid deadlocking on the outer cargo lock). A steady-state
+`cargo build` therefore costs nothing extra. To force the wasm build standalone,
+use `scripts/build-wasm.sh`.
 
 ### Configuration (`.env`, gitignored)
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `HOST` | `127.0.0.1` | Listen address |
-| `PORT` | `3000` | Listen port (must be a valid u16) |
+| `PORT` | `8080` (gateway / rcode3-tools) · `3000` (rdap / dns standalone) | Listen port (must be a valid u16) |
+| `BASE_PATH` | `/` | Mount path, so an app can run under a sub-path |
+| `HOME_URL` | `/` | Where the page's "home" link points |
 | `THEME` | `green_on_black` | Any of the 15 theme names, with or without the `theme_` prefix |
 | `RUST_LOG` | `info` | tracing filter, e.g. `info,rdap_explorer=debug` |
-| `BOOTSTRAP_URL` | `https://bootstrap.rcode3.com/rdap` | RDAP bootstrap redirector for client-side lookups (injected into the page when set; otherwise the wasm default applies) |
+| `BOOTSTRAP_URL` | `https://bootstrap.rcode3.com/rdap` | RDAP bootstrap redirector for client-side lookups |
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
+| `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
+| `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
+
+The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
+knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and
+`.env.example` for the full list.
 
 ## Docker
 
@@ -187,8 +304,9 @@ docker run -d --env-file .env -p 8080:8080 ghcr.io/<owner>/rcode3-tools:latest
 ```
 
 **Cron** — the image ships [supercronic](https://github.com/aptible/supercronic)
-and the `task-bin` job binaries (`/app/bin/{nro-enqueue,nro-dequeue,psl-extract,nro-extended-stats}`).
-Launch a second container from the same tag with supercronic as the command:
+and the `task-bin` job binaries (`/app/bin/{nro-enqueue,psl-extract,nro-extended-stats}`;
+`nro-dequeue` and `db-migrate` also live in `/app/bin`). Launch a second container
+from the same tag with supercronic as the command:
 
 ```sh
 docker run -d --env-file .env \
@@ -289,11 +407,12 @@ string is `--database-url` / `DATABASE_URL`; the pool knobs are
 `DB_MIN_CONNECTIONS` (0..=1000), `--acquire-timeout-secs` /
 `DB_ACQUIRE_TIMEOUT_SECS`, `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS` and
 `--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400) — all under the
-same clap `env` + `dotenvy` precedence as the other flags. `nro-enqueue` and
-`nro-dequeue` require a connection string and fail without one; the sync
-binaries `psl-extract` and `nro-extended-stats` treat an unset `DATABASE_URL`
-as "run offline, record nothing". As with the other flags, a blank value is
-rejected rather than silently defaulted — unset the variable to go offline.
+same clap `env` + `dotenvy` precedence as the other flags. `nro-enqueue`,
+`nro-dequeue` and `db-migrate` require a connection string and fail without one;
+the sync binaries `psl-extract` and `nro-extended-stats` treat an unset
+`DATABASE_URL` as "run offline, record nothing". As with the other flags, a blank
+value is rejected rather than silently defaulted — unset the variable to go
+offline.
 
 ## Vendored assets
 
@@ -307,10 +426,10 @@ Committed to git so the build never needs a package manager:
 ## Testing
 
 ```sh
-cargo test --workspace     # unit + native RDAP integration tests (hit the network)
-cargo clippy --all-targets
+just test     # cargo test --workspace --features db/testutil  (unit + native RDAP/DNS integration tests; hits the network)
+just clippy   # cargo clippy --workspace --all-targets
 ```
 
 Browser-side behavior (htmx swaps, Alpine state, wasm lookups) is verified
-manually; the wasm module itself can be exercised headlessly with Node, since the
-`--target web` output is a plain ES module.
+manually; the wasm modules themselves can be exercised headlessly with Node, since
+the `--target web` output is a plain ES module.
