@@ -340,10 +340,19 @@ fn persist_psl(
             full.len()
         );
     }
-    match rec.block_on(tokio::time::timeout(
-        PSL_WRITE_TIMEOUT,
-        psl::replace_all(db, &entries, list_version, list_commit),
-    )) {
+    // The `tokio::time::timeout` future must be constructed *inside* the
+    // recorder's runtime: `timeout()` registers with the timer driver at
+    // construction (`Sleep::new_timeout` → `Handle::current()`), which panics
+    // with "there is no reactor running" if built in this synchronous context.
+    // Wrapping in `async {}` defers construction until `block_on` enters the
+    // runtime — the same pattern `SyncRecorder::begin` uses.
+    match rec.block_on(async {
+        tokio::time::timeout(
+            PSL_WRITE_TIMEOUT,
+            psl::replace_all(db, &entries, list_version, list_commit),
+        )
+        .await
+    }) {
         Some(Ok(Ok(n))) => Persisted::Inserted(n),
         Some(Ok(Err(err))) => {
             eprintln!("warn: psl_entries replace failed: {err}");
@@ -369,6 +378,8 @@ fn write_artifact(path: &Path, text: &str) -> Result<(), std::io::Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use db::DbConfig;
+    use db::testutil::fresh_db;
 
     /// Every env var the CLI reads through clap's `env` feature.
     const ENV_KEYS: [&str; 8] = [
@@ -529,5 +540,50 @@ mod tests {
         // THEN the bounded parser rejects it
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         assert!(err.to_string().contains("below minimum"));
+    }
+
+    /// Regression test for the `psl-extract` panic
+    /// *"there is no reactor running, must be called from the context of a
+    /// Tokio 1.x runtime"*.
+    ///
+    /// `persist_psl` wraps its DB write in `tokio::time::timeout`, whose
+    /// construction registers with the timer driver (`Sleep::new_timeout` ->
+    /// `Handle::current()`). Built as a *direct* argument to
+    /// `SyncRecorder::block_on` that happens in the synchronous caller and
+    /// panics; the fix defers construction into an `async` block so it runs
+    /// once `block_on` has entered the runtime.
+    ///
+    /// `SyncRecorder::block_on` asserts it is never called from an async
+    /// context, so the recorder and `persist_psl` run on a dedicated OS
+    /// thread while this test's own runtime only spins up — and keeps alive —
+    /// the throwaway Postgres the recorder connects to. Reverting the fix makes
+    /// the spawned thread panic, which surfaces here as a join failure.
+    #[tokio::test]
+    async fn persist_psl_writes_rows_without_reactor_panic() {
+        // GIVEN a throwaway Postgres with the schema migrated
+        let ctx = fresh_db().await;
+        let url = ctx.url.clone();
+
+        // WHEN the full ICANN list is persisted through the synchronous
+        // recorder, off the async runtime (exactly as the real binary does)
+        let handle = std::thread::spawn(move || {
+            let config = DbConfig {
+                url,
+                ..DbConfig::default()
+            };
+            let rec = taskrun::SyncRecorder::begin("psl-extract-test", 30, Some(config));
+            let full = ["com".to_string(), "co.uk".to_string(), "*.ck".to_string()];
+            persist_psl(&rec, &full, "v-test", "commit-test")
+        });
+        let persisted = handle
+            .join()
+            .expect("persist_psl panicked — the timeout is built outside the runtime again");
+
+        // THEN every valid entry is inserted (no skip, no failure)
+        match persisted {
+            Persisted::Inserted(n) => assert_eq!(n, 3, "expected all three entries persisted"),
+            Persisted::Skipped => panic!("persistence skipped: recorder had no database"),
+            Persisted::Failed => panic!("persistence failed (see warnings above)"),
+        }
     }
 }
