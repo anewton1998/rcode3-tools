@@ -7,6 +7,10 @@ use db::testutil::fresh_db;
 
 /// Persist a set of raw PSL lines (each parsed via `from_entry`) as the whole
 /// table contents, returning the test context and the inserted row count.
+///
+/// `from_entry` defaults `has_rdap` to `false`; these tests exercise scope
+/// resolution, not RDAP coverage, so the flag is left at its default except in
+/// the dedicated coverage test.
 async fn load(lines: &[&str]) -> (db::testutil::TestDb, u64) {
     let ctx = fresh_db().await;
     let entries: Vec<NewPslEntry> = lines
@@ -192,4 +196,38 @@ async fn malformed_duplicate_reversed_aborts_the_replace() {
     // THEN the UNIQUE constraint rejects it and the transaction rolls back
     assert!(result.is_err(), "expected a unique-violation rollback");
     assert_eq!(psl::count(&ctx.db).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn has_rdap_flag_persists_and_distinguishes_coverage() {
+    // GIVEN one RDAP-covered entry and one non-RDAP entry
+    let ctx = fresh_db().await;
+    let mut covered = NewPslEntry::from_entry("com").expect("parses");
+    covered.has_rdap = true;
+    let mut absent = NewPslEntry::from_entry("de").expect("parses");
+    absent.has_rdap = false;
+    // WHEN both are persisted
+    let n = psl::replace_all(&ctx.db, &[covered, absent], "V", "C")
+        .await
+        .expect("replace_all");
+    // THEN both rows are written
+    assert_eq!(n, 2);
+    // AND the flag round-trips: exactly one row is RDAP-covered, and it is `com`
+    let covered_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM psl_entries WHERE has_rdap")
+        .fetch_one(ctx.db.pool())
+        .await
+        .expect("count covered");
+    let absent_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM psl_entries WHERE NOT has_rdap")
+            .fetch_one(ctx.db.pool())
+            .await
+            .expect("count absent");
+    assert_eq!(covered_count, 1, "one RDAP-covered row expected");
+    assert_eq!(absent_count, 1, "one non-RDAP row expected");
+
+    let covered_tld: String = sqlx::query_scalar("SELECT tld FROM psl_entries WHERE has_rdap")
+        .fetch_one(ctx.db.pool())
+        .await
+        .expect("covered tld");
+    assert_eq!(covered_tld, "com");
 }

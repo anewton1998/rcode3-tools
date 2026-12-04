@@ -70,6 +70,12 @@ pub struct NewPslEntry {
     pub nlabels: i32,
     /// The top-level A-label of the suffix (provenance / filtering).
     pub tld: String,
+    /// Whether the entry's TLD is covered by the IANA RDAP bootstrap at
+    /// extraction time. The caller (the `psl-extract` binary) computes this by
+    /// checking the entry's normalised [`tld`](Self::tld) against the bootstrap
+    /// set; the `db` crate only persists it and stays RDAP-agnostic. Defaults to
+    /// `false` from [`from_entry`](Self::from_entry).
+    pub has_rdap: bool,
 }
 
 impl NewPslEntry {
@@ -113,6 +119,7 @@ impl NewPslEntry {
             reversed,
             nlabels,
             tld,
+            has_rdap: false,
         })
     }
 }
@@ -144,7 +151,9 @@ struct MatchRow {
 /// A `DELETE` of every existing row followed by a bulk `INSERT` (one `UNNEST`
 /// statement), so the table always reflects exactly the supplied list — the PSL
 /// is a snapshot, not an append-only log. `list_version` / `list_commit` carry
-/// the source provenance onto every row. An empty slice clears the table.
+/// the source provenance onto every row, and each row's `has_rdap` flag records
+/// whether its TLD was RDAP-covered at extraction time (computed by the
+/// caller). An empty slice clears the table.
 ///
 /// Returns the number of rows inserted.
 ///
@@ -175,14 +184,15 @@ pub async fn replace_all(
     let reversed: Vec<String> = entries.iter().map(|e| e.reversed.clone()).collect();
     let nlabels: Vec<i32> = entries.iter().map(|e| e.nlabels).collect();
     let tld: Vec<String> = entries.iter().map(|e| e.tld.clone()).collect();
+    let has_rdap: Vec<bool> = entries.iter().map(|e| e.has_rdap).collect();
 
     let res = sqlx::query(
         "INSERT INTO psl_entries
-             (entry, kind, suffix, reversed, nlabels, tld, list_version, list_commit)
-         SELECT v.entry, v.kind, v.suffix, v.reversed, v.nlabels, v.tld, $1, $2
+             (entry, kind, suffix, reversed, nlabels, tld, has_rdap, list_version, list_commit)
+         SELECT v.entry, v.kind, v.suffix, v.reversed, v.nlabels, v.tld, v.has_rdap, $1, $2
          FROM UNNEST($3::text[], $4::psl_entry_kind[], $5::text[], $6::text[],
-                    $7::integer[], $8::text[])
-             AS v(entry, kind, suffix, reversed, nlabels, tld)",
+                    $7::integer[], $8::text[], $9::boolean[])
+             AS v(entry, kind, suffix, reversed, nlabels, tld, has_rdap)",
     )
     .bind(list_version)
     .bind(list_commit)
@@ -192,6 +202,7 @@ pub async fn replace_all(
     .bind(&reversed)
     .bind(&nlabels)
     .bind(&tld)
+    .bind(&has_rdap)
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;

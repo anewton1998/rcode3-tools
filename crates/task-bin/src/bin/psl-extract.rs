@@ -8,6 +8,11 @@
 //! 3. the **RDAP-covered TLD set** — the positive signal for whether a TLD has
 //!    RDAP service (a TLD absent here, e.g. `de`, has none).
 //!
+//! The full ICANN list is also persisted to the `psl_entries` table with a
+//! `has_rdap` flag marking whether each entry's TLD is covered by the IANA RDAP
+//! bootstrap, so non-RDAP TLDs are retained and explicitly marked rather than
+//! dropped.
+//!
 //! The heavy lifting lives in the `task_bin` library; this binary is a thin CLI
 //! that downloads the payloads, runs the extract/filter/render pipeline, and
 //! writes the results to disk for `include_str!` by a consuming crate.
@@ -21,6 +26,7 @@
 //! keep-days flag is an explicit startup error rather than a silent fallback —
 //! unset the variable to use the default.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -162,6 +168,8 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "full_entries": summary.full,
                 "rdap_tlds": summary.tlds,
                 "dropped": summary.dropped,
+                "rdap_covered": summary.rdap_covered,
+                "non_rdap": summary.non_rdap,
                 "psl_rows": summary.psl_rows,
                 "min_labels": cli.min_labels,
                 "source_version": summary.version,
@@ -190,6 +198,8 @@ struct Summary {
     full: usize,
     tlds: usize,
     dropped: usize,
+    rdap_covered: usize,
+    non_rdap: usize,
     psl_rows: u64,
     version: String,
     commit: String,
@@ -244,9 +254,16 @@ fn extract(cli: &Cli, rec: &taskrun::SyncRecorder) -> Result<Summary, Box<dyn st
 
     // 4. Best-effort persistence of the full ICANN list into `psl_entries`, so
     //    the database can answer "is this domain within the scope of a public
-    //    suffix". Reuses the recorder's connection/runtime; a no-op when no
-    //    database is configured, and a failure here never fails the run.
-    let persisted = persist_psl(rec, &full, &extracted.version, &extracted.commit);
+    //    suffix". Each row is marked `has_rdap` by whether its (db-normalised)
+    //    TLD is in the bootstrap set, so non-RDAP TLDs are retained and flagged
+    //    rather than dropped. The covered count is read off the same marked
+    //    entries that are written, so the report and the flag never diverge.
+    //    Reuses the recorder's connection/runtime; a no-op when no database is
+    //    configured, and a failure here never fails the run.
+    let marked = mark_rdap(&full, &tlds);
+    let rdap_covered = marked.iter().filter(|e| e.has_rdap).count();
+    let non_rdap = marked.len() - rdap_covered;
+    let persisted = persist_psl(rec, &marked, &extracted.version, &extracted.commit);
 
     println!(
         "wrote {} entries (>= {} labels, RDAP-gated) to {}",
@@ -276,12 +293,15 @@ fn extract(cli: &Cli, rec: &taskrun::SyncRecorder) -> Result<Summary, Box<dyn st
         Persisted::Skipped => println!("  PSL database persistence skipped (no database)"),
         Persisted::Failed => println!("  PSL database persistence failed (see warnings above)"),
     }
+    println!("  of which RDAP-covered: {rdap_covered}, non-RDAP: {non_rdap}");
 
     Ok(Summary {
         gated: entries.len(),
         full: full.len(),
         tlds: tlds.len(),
         dropped,
+        rdap_covered,
+        non_rdap,
         psl_rows: persisted.rows(),
         version: extracted.version.clone(),
         commit: extracted.commit.clone(),
@@ -313,25 +333,24 @@ impl Persisted {
 /// hang the binary after the file artifacts are already written.
 const PSL_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Persist the full ICANN entries into `psl_entries` via the recorder's
-/// connection.
+/// Mark each full-list line as RDAP-covered or not by parsing it into a
+/// [`NewPslEntry`] and setting `has_rdap` from whether its (db-normalised) TLD
+/// is in the bootstrap set.
 ///
-/// Best-effort: [`Persisted::Skipped`] when no database is configured,
-/// [`Persisted::Failed`] (with a logged reason) when the write errors or times
-/// out — the file artifacts are the committed source of truth and the run must
-/// not fail because the optional database write did.
-fn persist_psl(
-    rec: &taskrun::SyncRecorder,
-    full: &[String],
-    list_version: &str,
-    list_commit: &str,
-) -> Persisted {
-    let Some(db) = rec.db() else {
-        return Persisted::Skipped;
-    };
+/// The bootstrap contains only ASCII A-labels, and `NewPslEntry::from_entry`
+/// normalises the entry's TLD to a canonical A-label via `idna`, so the two
+/// sides of the membership test are guaranteed to be in the same canonical form
+/// — a Unicode TLD like `рф` matches the bootstrap's `xn--p1ai` spelling.
+/// Lines that fail to parse are dropped (with a warning), mirroring the previous
+/// behaviour inside `persist_psl`.
+fn mark_rdap(full: &[String], tlds: &HashSet<String>) -> Vec<NewPslEntry> {
     let entries: Vec<NewPslEntry> = full
         .iter()
         .filter_map(|line| NewPslEntry::from_entry(line))
+        .map(|mut e| {
+            e.has_rdap = tlds.contains(&e.tld);
+            e
+        })
         .collect();
     if entries.len() != full.len() {
         eprintln!(
@@ -340,6 +359,25 @@ fn persist_psl(
             full.len()
         );
     }
+    entries
+}
+
+/// Persist the marked ICANN entries into `psl_entries` via the recorder's
+/// connection.
+///
+/// Best-effort: [`Persisted::Skipped`] when no database is configured,
+/// [`Persisted::Failed`] (with a logged reason) when the write errors or times
+/// out — the file artifacts are the committed source of truth and the run must
+/// not fail because the optional database write did.
+fn persist_psl(
+    rec: &taskrun::SyncRecorder,
+    entries: &[NewPslEntry],
+    list_version: &str,
+    list_commit: &str,
+) -> Persisted {
+    let Some(db) = rec.db() else {
+        return Persisted::Skipped;
+    };
     // The `tokio::time::timeout` future must be constructed *inside* the
     // recorder's runtime: `timeout()` registers with the timer driver at
     // construction (`Sleep::new_timeout` → `Handle::current()`), which panics
@@ -349,7 +387,7 @@ fn persist_psl(
     match rec.block_on(async {
         tokio::time::timeout(
             PSL_WRITE_TIMEOUT,
-            psl::replace_all(db, &entries, list_version, list_commit),
+            psl::replace_all(db, entries, list_version, list_commit),
         )
         .await
     }) {
@@ -564,7 +602,7 @@ mod tests {
         let ctx = fresh_db().await;
         let url = ctx.url.clone();
 
-        // WHEN the full ICANN list is persisted through the synchronous
+        // WHEN the marked ICANN list is persisted through the synchronous
         // recorder, off the async runtime (exactly as the real binary does)
         let handle = std::thread::spawn(move || {
             let config = DbConfig {
@@ -573,9 +611,12 @@ mod tests {
             };
             let rec = taskrun::SyncRecorder::begin("psl-extract-test", 30, Some(config));
             let full = ["com".to_string(), "co.uk".to_string(), "*.ck".to_string()];
-            persist_psl(&rec, &full, "v-test", "commit-test")
+            let tlds: HashSet<String> = ["com".to_string(), "uk".to_string()].into_iter().collect();
+            let marked = mark_rdap(&full, &tlds);
+            let covered = marked.iter().filter(|e| e.has_rdap).count();
+            (persist_psl(&rec, &marked, "v-test", "commit-test"), covered)
         });
-        let persisted = handle
+        let (persisted, covered) = handle
             .join()
             .expect("persist_psl panicked — the timeout is built outside the runtime again");
 
@@ -585,5 +626,52 @@ mod tests {
             Persisted::Skipped => panic!("persistence skipped: recorder had no database"),
             Persisted::Failed => panic!("persistence failed (see warnings above)"),
         }
+        // AND the RDAP-covered count matches what `mark_rdap` set (com + co.uk
+        // are covered; *.ck's TLD `ck` is not in the set).
+        assert_eq!(covered, 2, "two of three entries should be RDAP-covered");
+    }
+
+    #[test]
+    fn mark_rdap_sets_flag_from_normalised_tld() {
+        // GIVEN a bootstrap set of ASCII A-labels and entries whose TLDs are
+        // partly covered, including a Unicode TLD that must match via punycode
+        let tlds: HashSet<String> = ["com".to_string(), "uk".to_string(), "xn--p1ai".to_string()]
+            .into_iter()
+            .collect();
+        let full: Vec<String> = ["com", "co.uk", "*.ck", "a.рф", "xn--p1ai"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        // WHEN the entries are marked
+        let marked = mark_rdap(&full, &tlds);
+        // THEN each entry's flag reflects whether its normalised TLD is covered,
+        // and the Unicode entry matches the bootstrap's A-label spelling
+        let flags: Vec<(&str, bool)> = marked
+            .iter()
+            .map(|e| (e.entry.as_str(), e.has_rdap))
+            .collect();
+        assert_eq!(
+            flags,
+            vec![
+                ("com", true),
+                ("co.uk", true),
+                ("*.ck", false),
+                ("a.рф", true),
+                ("xn--p1ai", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn mark_rdap_drops_unparseable_lines() {
+        // GIVEN a list with one malformed line (empty label)
+        let tlds: HashSet<String> = ["com".to_string()].into_iter().collect();
+        let full: Vec<String> = vec!["com".to_string(), "a..b".to_string()];
+        // WHEN marked
+        let marked = mark_rdap(&full, &tlds);
+        // THEN only the parseable entry survives, and it is covered
+        assert_eq!(marked.len(), 1);
+        assert_eq!(marked[0].entry, "com");
+        assert!(marked[0].has_rdap);
     }
 }

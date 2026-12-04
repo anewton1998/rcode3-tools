@@ -399,6 +399,14 @@ two source payloads), `PSL_EXTRACT_TIMEOUT_SECS` (the download timeout, `>= 1`),
 timeout, min-labels or keep-days flag is rejected rather than silently
 defaulted — unset the variable to use the built-in default.
 
+The full ICANN list is persisted to the `psl_entries` table with a `has_rdap`
+boolean column marking whether each entry's TLD is covered by the IANA RDAP
+bootstrap at extraction time. Non-RDAP TLDs (e.g. `de`) are **retained** and
+flagged `false` rather than dropped, so the table is a complete public-suffix
+store with an explicit coverage signal. The three committed file artifacts are
+unchanged: `psl_2plus.txt` stays RDAP-gated, `icann_psl.txt` stays the full
+list, and `rdap_tlds.txt` stays the covered-TLD set.
+
 **Database configuration.** The `db` library no longer reads the environment:
 each task binary builds a `db::DbConfig` from a shared set of clap flags
 (`#[command(flatten)] DbArgs`) and passes it to `Db::connect`. The connection
