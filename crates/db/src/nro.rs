@@ -510,3 +510,144 @@ pub async fn count_asn_allocations(db: &Db) -> Result<i64> {
         .await?;
     Ok(n)
 }
+
+/// The sweep's transaction-scoped advisory-lock key.
+///
+/// Arbitrary, but it must stay stable and must not be reused for any other
+/// advisory lock in this database.
+pub const SWEEP_ADVISORY_KEY: i64 = 0x4e52_4f53_5441_5431; // "NROSTAT1"
+
+/// The `greatest(...)` over both tables' numeric serials, shared by the
+/// pooled and transactional readers below.
+///
+/// The regex admits only digits and caps the width at 18 so the `::bigint`
+/// cast cannot overflow: without the width bound a long digit string would
+/// pass `^[0-9]+$` and *abort the query* rather than merely being ignored.
+const MAX_SERIAL_SQL: &str = "SELECT greatest( \
+   (SELECT max(snapshot_serial::bigint) FROM nro_ip_networks \
+     WHERE snapshot_serial ~ '^[0-9]{1,18}$'), \
+   (SELECT max(snapshot_serial::bigint) FROM nro_asn_allocations \
+     WHERE snapshot_serial ~ '^[0-9]{1,18}$') \
+ )";
+
+/// The highest numeric `snapshot_serial` currently stored across both
+/// delegation tables.
+///
+/// Serials are stored as text, so the SQL casts only well-formed integers —
+/// a stray non-numeric value can neither poison the maximum nor make the cast
+/// abort the query. `None` when neither table holds a numeric serial (a fresh
+/// database, or serial-less loads only).
+///
+/// Callers use this to refuse a [`delete_stale_tx`] that would run
+/// *backwards* over newer data.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn max_snapshot_serial(db: &Db) -> Result<Option<i64>> {
+    let max: Option<i64> = sqlx::query_scalar(MAX_SERIAL_SQL)
+        .fetch_one(db.pool())
+        .await?;
+    Ok(max)
+}
+
+/// [`max_snapshot_serial`] evaluated inside `tx` rather than on the pool.
+///
+/// A sweep must re-read this *after* taking [`lock_sweep_tx`]: the value it
+/// read before the load is stale by however much another producer committed in
+/// the meantime, and the delete re-evaluates its `WHERE` clause at execution
+/// time, so the guard has to be re-checked under the same lock that serialises
+/// the delete.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn max_snapshot_serial_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Option<i64>> {
+    let max: Option<i64> = sqlx::query_scalar(MAX_SERIAL_SQL)
+        .fetch(&mut **tx)
+        .await?;
+    Ok(max)
+}
+
+/// Take the sweep's advisory lock for the lifetime of `tx`.
+///
+/// Blocks until no other transaction holds it, then releases automatically at
+/// commit or rollback — transaction-scoped on purpose, because a session-level
+/// `pg_advisory_lock` would *stay held* when its connection went back to the
+/// pool. A blocking wait is bounded by the other producer's delete, which is
+/// one statement over the delegation tables.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn lock_sweep_tx(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(SWEEP_ADVISORY_KEY)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Count the rows in each delegation table whose `snapshot_serial` differs
+/// from `serial` — the rows this snapshot did **not** write, i.e. the sweep's
+/// candidate set. `(networks, asns)`.
+///
+/// `IS DISTINCT FROM` is used deliberately so rows with a `NULL` serial count
+/// as stale: a row written by a serial-less load is not this snapshot's row.
+/// (Callers must still refuse to sweep when *their own* serial is `None`,
+/// where the same operator would match every serial-bearing row.)
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_stale(db: &Db, serial: &str) -> Result<(i64, i64)> {
+    let networks: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM nro_ip_networks WHERE snapshot_serial IS DISTINCT FROM $1",
+    )
+    .bind(serial)
+    .fetch_one(db.pool())
+    .await?;
+    let asns: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM nro_asn_allocations WHERE snapshot_serial IS DISTINCT FROM $1",
+    )
+    .bind(serial)
+    .fetch_one(db.pool())
+    .await?;
+    Ok((networks, asns))
+}
+
+/// Delete every row in both delegation tables that `serial` did not write, in
+/// one transaction so the two tables never disagree about which snapshot is
+/// current. Returns `(networks_deleted, asns_deleted)`.
+///
+/// This is the pipeline's only destructive operation. Every guard (serial
+/// present, feed complete, not running backwards, deletion volume within
+/// tolerance) lives with the caller — see `task_bin::nro_store::sweep` —
+/// because a sweep run against a partial feed would delete a whole registry.
+///
+/// Callers must hold [`lock_sweep_tx`] for the whole guard-and-delete
+/// sequence, and must re-check the serial direction *after* acquiring it:
+/// `IS DISTINCT FROM $1` is re-evaluated at execution time, so rows another
+/// producer committed after the caller's own probes are squarely in scope.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn delete_stale_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    serial: &str,
+) -> Result<(u64, u64)> {
+    let networks =
+        sqlx::query("DELETE FROM nro_ip_networks WHERE snapshot_serial IS DISTINCT FROM $1")
+            .bind(serial)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    let asns =
+        sqlx::query("DELETE FROM nro_asn_allocations WHERE snapshot_serial IS DISTINCT FROM $1")
+            .bind(serial)
+            .execute(&mut **tx)
+            .await?
+            .rows_affected();
+    Ok((networks, asns))
+}

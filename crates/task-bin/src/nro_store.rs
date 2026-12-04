@@ -21,8 +21,9 @@
 //!   others at *N-1* until the run finishes. Each row is individually
 //!   whole (never half-written) and the mixed `snapshot_serial` values make
 //!   the window diagnosable, which is acceptable for daily reference data —
-//!   but there is no whole-load atomicity, and no tombstones: a delegation
-//!   dropped from the feed keeps its last-known row rather than being deleted.
+//!   but there is no whole-load atomicity. Retiring rows is a separate step
+//!   (the staleness sweep, below), so while that sweep is withheld a
+//!   delegation dropped from the feed keeps its last-known row.
 //! - **Unparsed lines are counted, never silent.** A line that is neither a
 //!   skipped record nor a parseable delegation is tallied in
 //!   [`StoreStats::unparsed`], so an upstream format change surfaces in the
@@ -31,16 +32,39 @@
 //!   the rate-limited resource, so they always advance to the newest
 //!   snapshot — including when every `nro-dequeue` worker is still draining
 //!   (where the old combined enqueue would have refused and stalled them).
+//! - **Staleness sweep, with guards.** The NRO file is a *complete* snapshot,
+//!   so any row this load did not touch has left the delegation set. After the
+//!   final flush [`sweep`] deletes those rows — which is what keeps a
+//!   de-allocated network, or an ASN that moved between RIRs, from lingering
+//!   forever under its old holder. Because it is the pipeline's only
+//!   destructive step, it withholds itself rather than delete on any doubt: no
+//!   serial, a feed missing a RIR, a serial older than what is stored, or a
+//!   deletion larger than [`MAX_STALE_DELETION_RATIO`]. The outcome is
+//!   reported in [`StoreStats::sweep`] either way.
 
+use std::collections::HashSet;
 use std::io::BufRead;
 
 use thiserror::Error;
 
-use db::{Db, nro};
+use db::{
+    Db, nro,
+    results::{Registry, all_registries},
+};
 
 use crate::nro::{
     DelegationRecord, is_iana_line, is_serial_line, is_summary_line, parse_delegation_line,
 };
+
+/// Share of a delegation table one [`sweep`] may delete before the load is
+/// treated as suspect.
+///
+/// A complete daily snapshot only ever drops the rows that genuinely left the
+/// delegation set — a few tenths of a percent in a day's churn — so a
+/// larger share means a truncated or partial feed, not a bad day. Deleting
+/// on that assumption would be unrecoverable until the next good load, so the
+/// sweep stands down instead and says so in the run detail.
+pub const MAX_STALE_DELETION_RATIO: f64 = 0.05;
 
 /// Counts produced by one [`store_stats`] pass over a stats stream.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +82,60 @@ pub struct StoreStats {
     pub skipped_iana: usize,
     /// Lines that are neither skipped nor a parseable delegation record.
     pub unparsed: usize,
+    /// What the post-load staleness sweep decided to do.
+    pub sweep: SweepOutcome,
+}
+
+/// What the post-load staleness sweep ([`sweep`]) decided.
+///
+/// Modelled as an outcome rather than a bare count so a withheld sweep is as
+/// visible in the run detail as a performed one: "deleted nothing" and
+/// "refused to delete" must never look alike.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SweepOutcome {
+    /// The pass never reached the sweep (it aborted earlier).
+    #[default]
+    NotRun,
+    /// Rows absent from this snapshot were deleted.
+    Executed {
+        /// Rows removed from `nro_ip_networks`.
+        networks: u64,
+        /// Rows removed from `nro_asn_allocations`.
+        asns: u64,
+    },
+    /// The sweep stood down; [`SkipReason`] says why.
+    Skipped(SkipReason),
+}
+
+/// Why the staleness sweep withheld itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipReason {
+    /// The feed carried no serial, so "written by this snapshot" is
+    /// undefined — and sweeping on a `NULL` serial would match every
+    /// serial-bearing row in the tables.
+    NoSerial,
+    /// This load did not cover all five RIRs, so the absent registries would
+    /// have their rows deleted wholesale by a partial upstream merge.
+    IncompleteFeed,
+    /// This snapshot is older than data already stored (a replayed or
+    /// mis-pointed file), so sweeping would replace newer rows with older
+    /// ones' absence.
+    SerialBackwards,
+    /// More than [`MAX_STALE_DELETION_RATIO`] of a table would have gone at
+    /// once, which reads as a truncated feed rather than a day's churn.
+    DeletionVolume,
+}
+
+impl SkipReason {
+    /// A stable snake_case token for the `task_runs` detail JSON.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NoSerial => "no_serial",
+            Self::IncompleteFeed => "incomplete_feed",
+            Self::SerialBackwards => "serial_backwards",
+            Self::DeletionVolume => "deletion_volume",
+        }
+    }
 }
 
 /// Errors that abort a [`store_stats`] pass.
@@ -121,12 +199,14 @@ fn classify(line: &str) -> LineKind {
 ///
 /// `snapshot_serial` is recorded as provenance on every row written; pass the
 /// NRO serial from the file's opening record (see
-/// [`crate::nro::serial_of`](crate::nro::serial_of)).
+/// [`crate::nro::serial_of`](crate::nro::serial_of)). It is also what the
+/// post-load staleness sweep ([`sweep`]) compares against, so a `None` here
+/// means nothing is ever retired.
 ///
 /// # Errors
 ///
 /// [`StoreError::Read`] when the stream cannot be read, [`StoreError::Db`]
-/// when a batch transaction fails.
+/// when a batch transaction or the sweep fails.
 pub async fn store_stats<R: BufRead>(
     db: &Db,
     reader: R,
@@ -147,6 +227,17 @@ pub async fn store_stats<R: BufRead>(
     // record count — a buffer-length boundary would make the flush cadence
     // depend on how the stream's records happen to decompose.
     let mut batched: usize = 0;
+
+    // Registries this load actually wrote rows for. The sweep's completeness
+    // guard reads it: a feed that never mentions a RIR must not have that
+    // RIR's rows deleted.
+    let mut touched: HashSet<Registry> = HashSet::new();
+
+    // The newest serial already on disk, captured **before** the first flush.
+    // The UPSERTs overwrite `snapshot_serial` on every row they touch, so by
+    // the time the load finishes the tables no longer remember what was there
+    // before it — reading the maximum later could never detect a replay.
+    let stored_max = nro::max_snapshot_serial(db).await?;
 
     for line in reader.lines() {
         let line = line?;
@@ -177,6 +268,7 @@ pub async fn store_stats<R: BufRead>(
                 reg_id,
                 record_count,
             }) => {
+                touched.insert(registry);
                 // A non-CIDR IPv4 record arrives already decomposed into its
                 // canonical blocks; every block carries the original host count
                 // so the rows tie back to one source record.
@@ -202,6 +294,7 @@ pub async fn store_stats<R: BufRead>(
                 status,
                 reg_id,
             }) => {
+                touched.insert(registry);
                 asn_rows.push(nro::NewAsnAllocation {
                     registry,
                     reg_id,
@@ -224,7 +317,114 @@ pub async fn store_stats<R: BufRead>(
         }
     }
     flush(db, &ip_rows, &asn_rows, &mut stats).await?;
+
+    // Every batch is committed, so the tables now reflect this snapshot as
+    // far as the feed described it: retire whatever the snapshot left out.
+    stats.sweep = sweep(db, snapshot_serial, &touched, stored_max).await?;
     Ok(stats)
+}
+
+/// Delete the rows this snapshot did not write, unless any guard says the
+/// feed is too unreliable to trust that inference.
+///
+/// The premise is that the NRO file is a complete snapshot: a row whose
+/// `snapshot_serial` is not `serial` was not described by this feed, so the
+/// delegation is gone. Each guard exists because that premise fails in a
+/// specific way that would delete good data — see [`SkipReason`].
+///
+/// * `serial` — the snapshot being loaded, from the file's opening record.
+/// * `touched` — the registries this load wrote rows for.
+/// * `stored_max` — the newest numeric serial on disk **before this load
+///   began**. It cannot be read after: the UPSERTs have already rewritten
+///   `snapshot_serial` on every row they touched.
+///
+/// # Errors
+///
+/// [`StoreError::Db`] when a probe query or the delete transaction fails. A
+/// failure here aborts the whole pass: the upserts are already committed and
+/// will be re-converged by the next run, but a database that cannot answer
+/// the guards is not one to run a destructive statement against.
+async fn sweep(
+    db: &Db,
+    serial: Option<&str>,
+    touched: &HashSet<Registry>,
+    stored_max: Option<i64>,
+) -> Result<SweepOutcome, StoreError> {
+    // 1. Without a serial there is no "this snapshot", and
+    //    `snapshot_serial IS DISTINCT FROM NULL` would match every row that
+    //    *does* carry one — i.e. nearly the whole table.
+    let Some(serial) = serial else {
+        tracing::warn!("delegation sweep skipped: the feed carried no snapshot serial");
+        return Ok(SweepOutcome::Skipped(SkipReason::NoSerial));
+    };
+
+    // 2. A feed missing a RIR would delete that registry's rows wholesale.
+    let missing: Vec<Registry> = all_registries()
+        .into_iter()
+        .filter(|registry| !touched.contains(registry))
+        .collect();
+    if !missing.is_empty() {
+        tracing::warn!(
+            missing = ?missing.iter().map(Registry::as_ref).collect::<Vec<_>>(),
+            "delegation sweep skipped: the feed did not cover every RIR"
+        );
+        return Ok(SweepOutcome::Skipped(SkipReason::IncompleteFeed));
+    }
+
+    // 3. Never sweep backwards over newer stored data: a replayed or
+    //    mis-pointed file would turn "absent from the old file" into a
+    //    deletion of rows the newer file still vouches for.
+    let backwards = match (serial.parse::<i64>(), stored_max) {
+        (Ok(current), Some(max)) => current < max,
+        // A non-numeric serial with numeric data already stored: the
+        // direction cannot be established, so treat it as unsafe.
+        (Err(_), Some(_)) => true,
+        // Nothing numeric stored yet — there is nothing to be older than.
+        (_, None) => false,
+    };
+    if backwards {
+        tracing::warn!(
+            serial,
+            stored_max = ?stored_max,
+            "delegation sweep skipped: this snapshot is older than stored data"
+        );
+        return Ok(SweepOutcome::Skipped(SkipReason::SerialBackwards));
+    }
+
+    // 4. A deletion this large reads as a truncated feed, not a day's churn.
+    let (stale_nets, stale_asns) = nro::count_stale(db, serial).await?;
+    let total_nets = nro::count_ip_networks(db).await?;
+    let total_asns = nro::count_asn_allocations(db).await?;
+    if over_tolerance(stale_nets, total_nets) || over_tolerance(stale_asns, total_asns) {
+        tracing::warn!(
+            stale_nets,
+            total_nets,
+            stale_asns,
+            total_asns,
+            tolerance = MAX_STALE_DELETION_RATIO,
+            "delegation sweep skipped: deletion volume above tolerance"
+        );
+        return Ok(SweepOutcome::Skipped(SkipReason::DeletionVolume));
+    }
+
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .map_err(|err| StoreError::Db(err.into()))?;
+    let (networks, asns) = nro::delete_stale_tx(&mut tx, serial).await?;
+    tx.commit()
+        .await
+        .map_err(|err| StoreError::Db(err.into()))?;
+
+    tracing::info!(networks, asns, "delegation sweep retired stale rows");
+    Ok(SweepOutcome::Executed { networks, asns })
+}
+
+/// Whether `stale` is more than [`MAX_STALE_DELETION_RATIO`] of `total`.
+/// An empty table is never over tolerance (there is nothing to delete).
+fn over_tolerance(stale: i64, total: i64) -> bool {
+    total > 0 && (stale as f64 / total as f64) > MAX_STALE_DELETION_RATIO
 }
 
 /// UPSERT the buffered rows in one transaction and fold the counts into `stats`.
@@ -302,5 +502,36 @@ mod tests {
             classify("badreg|US|ipv4|1.0.0.0|256|20010101|assigned|x|e-stats"),
             LineKind::Unparsed
         );
+    }
+
+    #[test]
+    fn over_tolerance_tracks_the_configured_share() {
+        // GIVEN the 5% tolerance
+        // WHEN stale rows are at or below it
+        // THEN the volume guard stays down
+        assert!(!over_tolerance(0, 100));
+        assert!(!over_tolerance(5, 100));
+        // AND above it, the guard trips
+        assert!(over_tolerance(6, 100));
+        assert!(over_tolerance(95, 100));
+    }
+
+    #[test]
+    fn an_empty_table_is_never_over_tolerance() {
+        // GIVEN nothing stored, the division would be undefined
+        // WHEN the guard is asked about it
+        // THEN it reports no risk (there is nothing to delete)
+        assert!(!over_tolerance(0, 0));
+    }
+
+    #[test]
+    fn skip_reasons_have_stable_detail_tokens() {
+        // GIVEN each skip reason
+        // WHEN rendered for the run detail JSON
+        // THEN the tokens are the stable snake_case names ops keys on
+        assert_eq!(SkipReason::NoSerial.as_str(), "no_serial");
+        assert_eq!(SkipReason::IncompleteFeed.as_str(), "incomplete_feed");
+        assert_eq!(SkipReason::SerialBackwards.as_str(), "serial_backwards");
+        assert_eq!(SkipReason::DeletionVolume.as_str(), "deletion_volume");
     }
 }

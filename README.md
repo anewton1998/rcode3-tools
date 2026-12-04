@@ -407,6 +407,30 @@ Because the load is an idempotent UPSERT keyed on `network` /
 `(registry, asn_start)`, re-running a failed snapshot converges rather than
 duplicating rows.
 
+**Staleness sweep.** The NRO file is a *complete* snapshot, so a delegation
+that vanishes from it has left the delegation set — and UPSERTs alone would
+leave that row in place forever, still attributing a returned network to its
+old holder (or, for an ASN that moved between RIRs, leaving a live row under
+both). After the final batch the producer therefore deletes every row whose
+`snapshot_serial` is not the snapshot just loaded, and reports the counts in
+the run detail. Because that is the pipeline's only destructive step, it
+stands down rather than delete on any doubt:
+
+| Skip reason | What it means |
+| --- | --- |
+| `no_serial` | The feed carried no serial, so "written by this snapshot" is undefined. |
+| `incomplete_feed` | The load never touched all five RIRs; the missing registries' rows would go wholesale. |
+| `serial_backwards` | This snapshot is older than what is stored — a replayed or mis-pointed file. |
+| `deletion_volume` | More than 5% of a table would go at once: a truncated feed, not a day's churn. |
+
+A withheld sweep still completes the run — the UPSERTs are committed and
+harmless, and *not* deleting is always the safe outcome. The reason lands in
+the `task_runs` detail JSON under `sweep.reason`, so a skipped sweep is
+visible rather than indistinguishable from a clean run that had nothing to
+retire. The volume tolerance is `nro_store::MAX_STALE_DELETION_RATIO`, a
+compile-time constant rather than an env var: it encodes what a plausible day
+of delegation churn looks like, not a per-deployment preference.
+
 **PSL extract configuration.** `psl-extract` is configured the same way
 (clap `env` + `dotenvy`, same precedence), but under its own self-contained
 `PSL_EXTRACT_*` namespace: `PSL_EXTRACT_URL` and `PSL_EXTRACT_RDAP_URL` (the

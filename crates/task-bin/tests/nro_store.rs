@@ -3,10 +3,15 @@
 //!
 //! These are the table-population tests that used to ride along in the enqueue
 //! pipeline; they moved here when `nro-extended-stats` took ownership of the
-//! reference tables and `nro-enqueue` kept only the queue.
+//! reference tables and `nro-enqueue` kept only the queue. The second half
+//! covers the staleness sweep and the guards that make it withhold itself.
+//!
+//! Note the small `FIXTURE` stream covers only three RIRs, so its sweep is
+//! always `Skipped(IncompleteFeed)`; the sweep tests use the `feed` /
+//! `feed_only` generators, which cover every registry on purpose.
 
-use db::results::Registry;
-use task_bin::nro_store::{self, StoreError, StoreStats};
+use db::results::{Registry, all_registries};
+use task_bin::nro_store::{self, SkipReason, StoreError, StoreStats, SweepOutcome};
 
 /// A stream with one of each skipped record kind plus one IPv4, one IPv6 and
 /// one ASN delegation.
@@ -58,6 +63,9 @@ async fn store_populates_the_delegation_tables() {
             skipped_summary: 1,
             skipped_iana: 1,
             unparsed: 0,
+            // FIXTURE covers three RIRs, so the completeness guard holds the
+            // sweep back rather than deleting the other two registries' rows.
+            sweep: SweepOutcome::Skipped(SkipReason::IncompleteFeed),
         }
     );
     // AND the network is queryable by containment with the org + serial
@@ -218,8 +226,16 @@ async fn an_empty_stream_writes_nothing() {
     let stats = nro_store::store_stats(&ctx.db, "".as_bytes(), Some("1"), 4)
         .await
         .expect("store");
-    // THEN nothing is counted and nothing is written
-    assert_eq!(stats, StoreStats::default());
+    // THEN nothing is counted, nothing is written, and the sweep refuses: an
+    // empty load touches no registry, so it must never be read as
+    // "everything else in the tables is stale"
+    assert_eq!(
+        stats,
+        StoreStats {
+            sweep: SweepOutcome::Skipped(SkipReason::IncompleteFeed),
+            ..StoreStats::default()
+        }
+    );
     assert_eq!(db::nro::count_ip_networks(&ctx.db).await.expect("count"), 0);
     assert_eq!(
         db::nro::count_asn_allocations(&ctx.db)
@@ -288,4 +304,307 @@ impl std::io::Read for FailAfter {
         self.reads_allowed -= 1;
         std::io::Read::read(&mut self.good, buf)
     }
+}
+
+// --- the staleness sweep and its guards ------------------------------------
+
+/// A feed covering `allowed` registries: `per_registry` IPv4 /24s and
+/// `per_registry` single-AS records each, plus `extra` lines appended
+/// verbatim (present only in this load).
+///
+/// Blocks and AS numbers are derived from each registry's index in
+/// `all_registries()`, so a registry always owns the same resources no
+/// matter which subset a given load emits — that is what makes "absent from
+/// this feed" a meaningful staleness signal.
+fn feed_only(allowed: &[Registry], per_registry: usize, extra: &[&str]) -> String {
+    let all = all_registries();
+    let mut s = String::new();
+    for registry in allowed {
+        let idx = all.iter().position(|r| r == registry).expect("a known RIR");
+        let reg = registry.as_ref();
+        for n in 0..per_registry {
+            s.push_str(&format!(
+                "{reg}|US|ipv4|10.{idx}.{n}.0|256|20200101|assigned|ORG-{idx}|e-stats\n"
+            ));
+            s.push_str(&format!(
+                "{reg}|US|asn|{}|1|20200101|assigned|ORG-{idx}|e-stats\n",
+                1_000 + idx * 100 + n
+            ));
+        }
+    }
+    for line in extra {
+        s.push_str(line);
+        s.push('\n');
+    }
+    s
+}
+
+/// [`feed_only`] over all five RIRs.
+fn feed(per_registry: usize, extra: &[&str]) -> String {
+    feed_only(&all_registries(), per_registry, extra)
+}
+
+#[tokio::test]
+async fn sweep_retires_rows_absent_from_the_new_snapshot() {
+    // GIVEN a snapshot covering all five RIRs plus one extra arin network
+    let ctx = db::testutil::fresh_db().await;
+    let first = feed(
+        20,
+        &["arin|US|ipv4|10.99.0.0|256|20200101|assigned|GHOST|e-stats"],
+    );
+    nro_store::store_stats(&ctx.db, first.as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        101
+    );
+
+    // WHEN the next snapshot arrives without that network
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("200"), 50)
+        .await
+        .expect("second store");
+
+    // THEN the sweep retires exactly the row the snapshot left out
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Executed {
+            networks: 1,
+            asns: 0
+        }
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        100
+    );
+    let ghost = db::nro::networks_containing(&ctx.db, "10.99.0.1/32".parse().expect("cidr"))
+        .await
+        .expect("containment");
+    assert!(ghost.is_empty(), "the de-allocated network should be gone");
+}
+
+#[tokio::test]
+async fn sweep_retires_an_asn_ghost_left_by_a_registry_transfer() {
+    // GIVEN AS 12345 held by arin, in a feed that covers every RIR
+    let ctx = db::testutil::fresh_db().await;
+    let first = feed(
+        20,
+        &["arin|US|asn|12345|1|20200101|assigned|TRANSFERRED|e-stats"],
+    );
+    nro_store::store_stats(&ctx.db, first.as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    assert_eq!(
+        db::nro::count_asn_allocations(&ctx.db)
+            .await
+            .expect("count"),
+        101
+    );
+
+    // WHEN a later snapshot holds the same AS under ripe instead
+    let second = feed(
+        20,
+        &["ripencc|US|asn|12345|1|20200101|assigned|NEWHOLDER|e-stats"],
+    );
+    let stats = nro_store::store_stats(&ctx.db, second.as_bytes(), Some("200"), 50)
+        .await
+        .expect("second store");
+
+    // THEN the old registry's row is retired, so the AS has one holder again
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Executed {
+            networks: 0,
+            asns: 1
+        }
+    );
+    let old = db::nro::asns_for_org(&ctx.db, Registry::Arin, "TRANSFERRED")
+        .await
+        .expect("old holder");
+    assert!(old.is_empty(), "arin should no longer claim AS 12345");
+    let now = db::nro::asns_for_org(&ctx.db, Registry::Ripencc, "NEWHOLDER")
+        .await
+        .expect("new holder");
+    assert_eq!(now.len(), 1);
+}
+
+#[tokio::test]
+async fn sweep_is_skipped_when_the_feed_has_no_serial() {
+    // GIVEN a table written with a serial
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+
+    // WHEN a serial-less load runs
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), None, 50)
+        .await
+        .expect("second store");
+
+    // THEN it stands down rather than treating every serial-bearing row as
+    // stale (which is what `IS DISTINCT FROM NULL` would mean)
+    assert_eq!(stats.sweep, SweepOutcome::Skipped(SkipReason::NoSerial));
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn sweep_is_skipped_when_the_serial_goes_backwards() {
+    // GIVEN a table at serial 200
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("200"), 50)
+        .await
+        .expect("first store");
+
+    // WHEN an older snapshot arrives carrying a network the newer one lacks
+    let replay = feed(
+        20,
+        &["arin|US|ipv4|10.99.0.0|256|20200101|assigned|OLD|e-stats"],
+    );
+    let stats = nro_store::store_stats(&ctx.db, replay.as_bytes(), Some("100"), 50)
+        .await
+        .expect("replayed store");
+
+    // THEN the sweep refuses: deleting on the old file's silence would remove
+    // rows the newer snapshot still vouches for
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::SerialBackwards)
+    );
+    // AND the replayed row itself was still UPSERTed before the guard ran
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        101
+    );
+}
+
+#[tokio::test]
+async fn sweep_is_skipped_when_a_registry_is_missing() {
+    // GIVEN a table covering all five RIRs
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+    let afrinic_before = db::nro::networks_for_org(&ctx.db, Registry::Afrinic, "ORG-4")
+        .await
+        .expect("afrinic networks")
+        .len();
+    assert_eq!(afrinic_before, 20, "afrinic starts populated");
+
+    // WHEN a load with a *newer* serial never mentions afrinic at all
+    let four = [
+        Registry::Arin,
+        Registry::Ripencc,
+        Registry::Apnic,
+        Registry::Lacnic,
+    ];
+    let stats = nro_store::store_stats(
+        &ctx.db,
+        feed_only(&four, 20, &[]).as_bytes(),
+        Some("200"),
+        50,
+    )
+    .await
+    .expect("partial store");
+
+    // THEN the missing registry's rows survive the partial feed
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::IncompleteFeed)
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
+    assert_eq!(
+        db::nro::networks_for_org(&ctx.db, Registry::Afrinic, "ORG-4")
+            .await
+            .expect("afrinic networks")
+            .len(),
+        afrinic_before
+    );
+}
+
+#[tokio::test]
+async fn sweep_is_skipped_when_the_deletion_volume_is_too_high() {
+    // GIVEN a full five-registry snapshot
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+
+    // WHEN the next snapshot covers every RIR but almost none of their rows
+    // (95% of the table would go)
+    let stats = nro_store::store_stats(&ctx.db, feed(1, &[]).as_bytes(), Some("200"), 50)
+        .await
+        .expect("small store");
+
+    // THEN the volume guard stands down instead of gutting the table
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::DeletionVolume)
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn an_empty_stream_with_a_serial_does_not_empty_the_tables() {
+    // GIVEN a populated table
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+
+    // WHEN an empty stream arrives with a fresh serial
+    let stats = nro_store::store_stats(&ctx.db, "".as_bytes(), Some("200"), 50)
+        .await
+        .expect("empty store");
+
+    // THEN the completeness guard catches it: nothing was touched
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::IncompleteFeed)
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_snapshot_sweeps_nothing() {
+    // GIVEN a snapshot already loaded
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+
+    // WHEN the very same snapshot is loaded again under the same serial
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("second store");
+
+    // THEN the sweep runs and finds nothing to retire — every row carries
+    // this serial
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Executed {
+            networks: 0,
+            asns: 0
+        }
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
 }

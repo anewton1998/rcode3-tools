@@ -55,7 +55,7 @@ use task_bin::cli::{
     run_or_exit,
 };
 use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
-use task_bin::nro_store::{self, StoreStats};
+use task_bin::nro_store::{self, StoreStats, SweepOutcome};
 use task_bin::taskrun::{self, RequiredRecorder};
 
 /// How long to wait for the ~57 MB download before giving up.
@@ -186,17 +186,19 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "skipped_iana": out.stored.skipped_iana,
                 "unparsed": out.stored.unparsed,
                 "batch_size": cli.batch_size,
+                "sweep": sweep_detail(out.stored.sweep),
             })
             .to_string();
             rec.finish(task_runs::TaskRunStatus::Completed, &detail, None);
             println!(
-                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges)",
+                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges; {})",
                 out.bytes,
                 out.path.display(),
                 cli.url,
                 out.stamp,
                 out.stored.networks_upserted,
                 out.stored.asns_upserted,
+                sweep_summary(out.stored.sweep),
             );
             Ok(())
         }
@@ -221,6 +223,40 @@ fn require_db_config(cli: &Cli) -> Result<db::DbConfig, &'static str> {
     cli.db_args
         .to_db_config()
         .ok_or("DATABASE_URL is required (set --database-url or the DATABASE_URL env var)")
+}
+
+/// The staleness sweep's outcome as a stable JSON fragment for the run detail.
+///
+/// A withheld sweep reports its reason, so an operator reading `task_runs`
+/// can tell "nothing was stale" from "we refused to delete" — which look
+/// identical as a bare zero.
+fn sweep_detail(sweep: SweepOutcome) -> serde_json::Value {
+    match sweep {
+        SweepOutcome::Executed { networks, asns } => serde_json::json!({
+            "performed": true,
+            "networks_deleted": networks,
+            "asns_deleted": asns,
+        }),
+        SweepOutcome::Skipped(reason) => serde_json::json!({
+            "performed": false,
+            "reason": reason.as_str(),
+        }),
+        SweepOutcome::NotRun => serde_json::json!({
+            "performed": false,
+            "reason": "not_run",
+        }),
+    }
+}
+
+/// One-line human rendering of [`sweep_detail`]'s content for stdout.
+fn sweep_summary(sweep: SweepOutcome) -> String {
+    match sweep {
+        SweepOutcome::Executed { networks, asns } => {
+            format!("retired {networks} stale networks + {asns} stale asn-ranges")
+        }
+        SweepOutcome::Skipped(reason) => format!("sweep skipped: {}", reason.as_str()),
+        SweepOutcome::NotRun => "sweep not run".to_string(),
+    }
 }
 
 /// What one successful run produced, for the run detail and the console report.
