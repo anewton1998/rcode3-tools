@@ -308,30 +308,41 @@ impl std::io::Read for FailAfter {
 
 // --- the staleness sweep and its guards ------------------------------------
 
+/// One registry's lines: `nets` IPv4 /24s and `asns` single-AS records.
+///
+/// Blocks and AS numbers are derived from the registry's index in
+/// `all_registries()`, so a registry always owns the same resources no
+/// matter which subset — or which counts — a given load emits. That is what
+/// makes "absent from this feed" a meaningful staleness signal.
+fn registry_lines(registry: Registry, nets: usize, asns: usize) -> String {
+    let idx = all_registries()
+        .iter()
+        .position(|r| *r == registry)
+        .expect("a known RIR");
+    let reg = registry.as_ref();
+    let mut s = String::new();
+    for n in 0..nets {
+        s.push_str(&format!(
+            "{reg}|US|ipv4|10.{idx}.{n}.0|256|20200101|assigned|ORG-{idx}|e-stats\n"
+        ));
+    }
+    for n in 0..asns {
+        s.push_str(&format!(
+            "{reg}|US|asn|{}|1|20200101|assigned|ORG-{idx}|e-stats\n",
+            1_000 + idx * 100 + n
+        ));
+    }
+    s
+}
+
 /// A feed covering `allowed` registries: `per_registry` IPv4 /24s and
 /// `per_registry` single-AS records each, plus `extra` lines appended
 /// verbatim (present only in this load).
-///
-/// Blocks and AS numbers are derived from each registry's index in
-/// `all_registries()`, so a registry always owns the same resources no
-/// matter which subset a given load emits — that is what makes "absent from
-/// this feed" a meaningful staleness signal.
 fn feed_only(allowed: &[Registry], per_registry: usize, extra: &[&str]) -> String {
-    let all = all_registries();
-    let mut s = String::new();
-    for registry in allowed {
-        let idx = all.iter().position(|r| r == registry).expect("a known RIR");
-        let reg = registry.as_ref();
-        for n in 0..per_registry {
-            s.push_str(&format!(
-                "{reg}|US|ipv4|10.{idx}.{n}.0|256|20200101|assigned|ORG-{idx}|e-stats\n"
-            ));
-            s.push_str(&format!(
-                "{reg}|US|asn|{}|1|20200101|assigned|ORG-{idx}|e-stats\n",
-                1_000 + idx * 100 + n
-            ));
-        }
-    }
+    let mut s: String = allowed
+        .iter()
+        .map(|registry| registry_lines(*registry, per_registry, per_registry))
+        .collect();
     for line in extra {
         s.push_str(line);
         s.push('\n');
@@ -342,6 +353,17 @@ fn feed_only(allowed: &[Registry], per_registry: usize, extra: &[&str]) -> Strin
 /// [`feed_only`] over all five RIRs.
 fn feed(per_registry: usize, extra: &[&str]) -> String {
     feed_only(&all_registries(), per_registry, extra)
+}
+
+/// All five RIRs with the network and ASN counts chosen independently, so a
+/// test can leave one table whole while making the other stale. The volume
+/// guard is evaluated per table, and that asymmetry is what proves it is not
+/// just reading one table's numbers.
+fn feed_mixed(nets: usize, asns: usize) -> String {
+    all_registries()
+        .into_iter()
+        .map(|registry| registry_lines(registry, nets, asns))
+        .collect()
 }
 
 #[tokio::test]
@@ -606,5 +628,130 @@ async fn a_repeated_snapshot_sweeps_nothing() {
     assert_eq!(
         db::nro::count_ip_networks(&ctx.db).await.expect("count"),
         before
+    );
+}
+
+#[tokio::test]
+async fn the_first_ever_load_sweeps_nothing() {
+    // GIVEN an empty database
+    let ctx = db::testutil::fresh_db().await;
+
+    // WHEN the first snapshot is loaded
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+
+    // THEN the sweep runs against an empty candidate set rather than
+    // mistaking the empty tables for a reason to stand down
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Executed {
+            networks: 0,
+            asns: 0
+        }
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        100
+    );
+}
+
+#[tokio::test]
+async fn a_non_numeric_serial_against_numeric_data_is_backwards() {
+    // GIVEN a table carrying a numeric serial
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let before = db::nro::count_ip_networks(&ctx.db).await.expect("count");
+
+    // WHEN a load arrives whose serial is not a number, so the direction
+    // relative to the stored data cannot be established
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("not-a-serial"), 50)
+        .await
+        .expect("second store");
+
+    // THEN it refuses rather than guess: an unknowable direction over a
+    // destructive delete is unsafe
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::SerialBackwards)
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        before
+    );
+}
+
+#[tokio::test]
+async fn a_serial_bearing_sweep_retires_serial_less_ghosts() {
+    // GIVEN a snapshot loaded *without* a serial, plus one extra network
+    let ctx = db::testutil::fresh_db().await;
+    let first = feed(
+        20,
+        &["arin|US|ipv4|10.99.0.0|256|20200101|assigned|GHOST|e-stats"],
+    );
+    nro_store::store_stats(&ctx.db, first.as_bytes(), None, 50)
+        .await
+        .expect("serial-less store");
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        101
+    );
+
+    // WHEN a serial-bearing snapshot arrives that lacks the ghost
+    let stats = nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("200"), 50)
+        .await
+        .expect("second store");
+
+    // THEN the NULL-serial ghost is retired too: `IS DISTINCT FROM` counts a
+    // row with no serial as "not written by this snapshot", which is exactly
+    // the semantics a serial-less load's leftovers need
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Executed {
+            networks: 1,
+            asns: 0
+        }
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("count"),
+        100
+    );
+    let ghost = db::nro::networks_contained_by(&ctx.db, "10.99.0.0/24".parse().expect("cidr"))
+        .await
+        .expect("containment");
+    assert!(ghost.is_empty(), "the serial-less ghost should be gone");
+}
+
+#[tokio::test]
+async fn the_volume_guard_is_evaluated_per_table() {
+    // GIVEN a full snapshot, equal networks and ASNs
+    let ctx = db::testutil::fresh_db().await;
+    nro_store::store_stats(&ctx.db, feed(20, &[]).as_bytes(), Some("100"), 50)
+        .await
+        .expect("first store");
+    let nets_before = db::nro::count_ip_networks(&ctx.db).await.expect("nets");
+    let asns_before = db::nro::count_asn_allocations(&ctx.db).await.expect("asns");
+
+    // WHEN the next snapshot keeps every network but almost every ASN: the
+    // network table has nothing stale, the ASN table is 95% stale
+    let stats = nro_store::store_stats(&ctx.db, feed_mixed(20, 1).as_bytes(), Some("200"), 50)
+        .await
+        .expect("mixed store");
+
+    // THEN the ASN table's volume trips the guard on its own, and neither
+    // table is touched
+    assert_eq!(
+        stats.sweep,
+        SweepOutcome::Skipped(SkipReason::DeletionVolume)
+    );
+    assert_eq!(
+        db::nro::count_ip_networks(&ctx.db).await.expect("nets"),
+        nets_before
+    );
+    assert_eq!(
+        db::nro::count_asn_allocations(&ctx.db).await.expect("asns"),
+        asns_before
     );
 }

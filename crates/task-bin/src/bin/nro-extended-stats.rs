@@ -23,6 +23,12 @@
 //! whose reference tables are missing. The UPSERTs are idempotent, so a
 //! re-run converges.
 //!
+//! Loading also **deletes**: because the file is a complete snapshot, the
+//! loader retires rows the snapshot left out (see
+//! [`task_bin::nro_store`](task_bin::nro_store) for the guards). That is the
+//! one destructive thing this binary does, and its outcome — performed, or
+//! withheld and why — is in the run detail under `sweep`.
+//!
 //! **A database is required.** Unlike `psl-extract`, this binary's real work
 //! *is* the database write, so a missing or unreachable `DATABASE_URL` fails
 //! the run — before spending the download — rather than degrading to a silent

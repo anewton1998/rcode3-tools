@@ -41,6 +41,17 @@
 //!   serial, a feed missing a RIR, a serial older than what is stored, or a
 //!   deletion larger than [`MAX_STALE_DELETION_RATIO`]. The outcome is
 //!   reported in [`StoreStats::sweep`] either way.
+//! - **A wrong sweep is survivable.** The tables are a pure projection of the
+//!   feed, so even a sweep that deleted something it should not have is
+//!   corrected by the next successful load. That is the safety net under the
+//!   residual cases the guards cannot see: a file truncated *after* its serial
+//!   record, which keeps the serial and so cannot be told from a legitimate
+//!   day, and a cut that still touches all five registries and stays under the
+//!   volume tolerance. Both delete a bounded set and heal within a day.
+//! - **One producer at a time.** The sweep takes a transaction-scoped
+//!   advisory lock so concurrent producers cannot race each other's guards,
+//!   but the load as a whole assumes exclusive write access; overlapping runs
+//!   are serialized only for the destructive step.
 
 use std::collections::HashSet;
 use std::io::BufRead;
@@ -116,6 +127,12 @@ pub enum SkipReason {
     NoSerial,
     /// This load did not cover all five RIRs, so the absent registries would
     /// have their rows deleted wholesale by a partial upstream merge.
+    ///
+    /// This is *registry* completeness, not per-table completeness: a feed
+    /// that mentions every RIR but whose IPv4 lines all failed to parse for
+    /// one of them passes this guard and would sweep that registry's network
+    /// rows. The volume guard is the backstop there, since a whole registry's
+    /// worth of networks is far more than a day of churn.
     IncompleteFeed,
     /// This snapshot is older than data already stored (a replayed or
     /// mis-pointed file), so sweeping would replace newer rows with older
@@ -332,11 +349,32 @@ pub async fn store_stats<R: BufRead>(
 /// delegation is gone. Each guard exists because that premise fails in a
 /// specific way that would delete good data — see [`SkipReason`].
 ///
+/// The guards run cheapest-first: the two in-memory ones, then the direction
+/// check, then the three count probes. Direction comes before volume because
+/// a backwards replay would *also* trip the volume guard (nearly everything
+/// reads as stale), and reporting the cause beats reporting the symptom.
+///
 /// * `serial` — the snapshot being loaded, from the file's opening record.
 /// * `touched` — the registries this load wrote rows for.
 /// * `stored_max` — the newest numeric serial on disk **before this load
 ///   began**. It cannot be read after: the UPSERTs have already rewritten
 ///   `snapshot_serial` on every row they touched.
+///
+/// # Concurrency
+///
+/// The pre-transaction guards are advisory: they run without a lock, so a
+/// second producer may commit between any probe and the delete. The
+/// direction check is therefore repeated *inside* the delete transaction,
+/// after [`nro::lock_sweep_tx`] has excluded every other sweep — that
+/// re-check is what makes the guard set actually hold, since the delete
+/// re-evaluates `IS DISTINCT FROM $1` at execution time and so has the
+/// other producer's rows in scope.
+///
+/// The volume guard deliberately stays outside the lock. Its job is telling
+/// a truncated feed from a day of churn, not cross-producer arbitration; the
+/// cross-producer case is already caught by the direction re-check, and a
+/// same-or-older concurrent load either cannot delete our rows (same serial)
+/// or is older data that should go anyway.
 ///
 /// # Errors
 ///
@@ -374,15 +412,7 @@ async fn sweep(
     // 3. Never sweep backwards over newer stored data: a replayed or
     //    mis-pointed file would turn "absent from the old file" into a
     //    deletion of rows the newer file still vouches for.
-    let backwards = match (serial.parse::<i64>(), stored_max) {
-        (Ok(current), Some(max)) => current < max,
-        // A non-numeric serial with numeric data already stored: the
-        // direction cannot be established, so treat it as unsafe.
-        (Err(_), Some(_)) => true,
-        // Nothing numeric stored yet — there is nothing to be older than.
-        (_, None) => false,
-    };
-    if backwards {
+    if is_backwards(serial, stored_max) {
         tracing::warn!(
             serial,
             stored_max = ?stored_max,
@@ -391,7 +421,7 @@ async fn sweep(
         return Ok(SweepOutcome::Skipped(SkipReason::SerialBackwards));
     }
 
-    // 4. A deletion this large reads as a truncated feed, not a day's churn.
+    // 4. A deletion this large reads as a truncated feed, not a day of churn.
     let (stale_nets, stale_asns) = nro::count_stale(db, serial).await?;
     let total_nets = nro::count_ip_networks(db).await?;
     let total_asns = nro::count_asn_allocations(db).await?;
@@ -412,6 +442,23 @@ async fn sweep(
         .begin()
         .await
         .map_err(|err| StoreError::Db(err.into()))?;
+
+    // 3 again, authoritatively. Everything above ran unlocked; a newer
+    // snapshot may have committed while the probes were running, and the
+    // delete would happily retire its rows. Holding the advisory lock makes
+    // this read and the deletes that follow one atomic decision.
+    nro::lock_sweep_tx(&mut tx).await?;
+    let max_now = nro::max_snapshot_serial_tx(&mut tx).await?;
+    if is_backwards(serial, max_now) {
+        // Dropping `tx` rolls back and releases the lock with it.
+        tracing::warn!(
+            serial,
+            stored_max = ?max_now,
+            "delegation sweep skipped: a newer snapshot landed while this one was loading"
+        );
+        return Ok(SweepOutcome::Skipped(SkipReason::SerialBackwards));
+    }
+
     let (networks, asns) = nro::delete_stale_tx(&mut tx, serial).await?;
     tx.commit()
         .await
@@ -419,6 +466,23 @@ async fn sweep(
 
     tracing::info!(networks, asns, "delegation sweep retired stale rows");
     Ok(SweepOutcome::Executed { networks, asns })
+}
+
+/// Whether loading `serial` would move the tables *backwards* relative to
+/// `stored_max`, the newest numeric serial already on disk.
+///
+/// A non-numeric `serial` with numeric data stored is `true`: the direction
+/// cannot be established, and the only safe reading of an unknowable
+/// direction over a destructive delete is to refuse. With nothing numeric
+/// stored there is nothing to be older than, so `false` either way.
+fn is_backwards(serial: &str, stored_max: Option<i64>) -> bool {
+    match (serial.parse::<i64>(), stored_max) {
+        (Ok(current), Some(max)) => current < max,
+        // Direction unknowable -> unsafe.
+        (Err(_), Some(_)) => true,
+        // Nothing numeric stored yet.
+        (_, None) => false,
+    }
 }
 
 /// Whether `stale` is more than [`MAX_STALE_DELETION_RATIO`] of `total`.
@@ -533,5 +597,35 @@ mod tests {
         assert_eq!(SkipReason::IncompleteFeed.as_str(), "incomplete_feed");
         assert_eq!(SkipReason::SerialBackwards.as_str(), "serial_backwards");
         assert_eq!(SkipReason::DeletionVolume.as_str(), "deletion_volume");
+    }
+
+    #[test]
+    fn a_lower_serial_is_backwards_and_a_higher_one_is_not() {
+        // GIVEN data stored at serial 200
+        // WHEN compared against a lower / equal / higher serial
+        // THEN only the lower one reads as running backwards
+        assert!(is_backwards("100", Some(200)));
+        assert!(!is_backwards("200", Some(200)));
+        assert!(!is_backwards("300", Some(200)));
+    }
+
+    #[test]
+    fn nothing_stored_cannot_be_been_newer() {
+        // GIVEN an empty (or serial-less) database
+        // WHEN compared against any numeric serial
+        // THEN there is nothing to be older than
+        assert!(!is_backwards("100", None));
+        assert!(!is_backwards("999999", None));
+    }
+
+    #[test]
+    fn an_unparseable_serial_over_numeric_data_is_unsafe() {
+        // GIVEN numeric data on disk and a serial that is not a number
+        // WHEN asked whether the load runs backwards
+        // THEN yes: the direction is unknowable, and unknowable over a
+        // destructive delete means refuse
+        assert!(is_backwards("not-a-serial", Some(200)));
+        // AND with nothing numeric stored, the same serial is harmless
+        assert!(!is_backwards("not-a-serial", None));
     }
 }

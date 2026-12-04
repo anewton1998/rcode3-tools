@@ -431,6 +431,14 @@ retire. The volume tolerance is `nro_store::MAX_STALE_DELETION_RATIO`, a
 compile-time constant rather than an env var: it encodes what a plausible day
 of delegation churn looks like, not a per-deployment preference.
 
+**Runbook note:** real daily deletion churn across all five RIRs runs to tens
+or low hundreds of rows, one to two orders of magnitude below the 5%
+threshold, so normal operation will not wedge the sweep. If `deletion_volume`
+appears on *consecutive* runs, though, the sweep has stopped retiring
+anything and the tables are drifting stale while still reporting success —
+investigate the feed before trusting the tables' answers. `serial_backwards`
+on a scheduled run means the source URL is pointing at an old artifact.
+
 **PSL extract configuration.** `psl-extract` is configured the same way
 (clap `env` + `dotenvy`, same precedence), but under its own self-contained
 `PSL_EXTRACT_*` namespace: `PSL_EXTRACT_URL` and `PSL_EXTRACT_RDAP_URL` (the

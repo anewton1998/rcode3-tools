@@ -564,7 +564,7 @@ pub async fn max_snapshot_serial(db: &Db) -> Result<Option<i64>> {
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn max_snapshot_serial_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Option<i64>> {
     let max: Option<i64> = sqlx::query_scalar(MAX_SERIAL_SQL)
-        .fetch(&mut **tx)
+        .fetch_one(&mut **tx)
         .await?;
     Ok(max)
 }
