@@ -1,8 +1,9 @@
 //! Integration tests for the Public Suffix List store (scope resolution,
-//! wildcard/exception semantics, IDN round-trip, atomic replace), against a real
-//! Postgres via `db::testutil`. Run with `cargo test -p db --features testutil`.
+//! wildcard/exception semantics, IDN round-trip, atomic replace, RDAP-coverage
+//! scoping), against a real Postgres via `db::testutil`. Run with
+//! `cargo test -p db --features testutil`.
 
-use db::psl::{self, NewPslEntry, PslEntryKind};
+use db::psl::{self, NewPslEntry, PslEntryKind, RdapScope};
 use db::testutil::fresh_db;
 
 /// Persist a set of raw PSL lines (each parsed via `from_entry`) as the whole
@@ -10,7 +11,7 @@ use db::testutil::fresh_db;
 ///
 /// `from_entry` defaults `has_rdap` to `false`; these tests exercise scope
 /// resolution, not RDAP coverage, so the flag is left at its default except in
-/// the dedicated coverage test.
+/// the dedicated coverage tests (which use `load_flagged`).
 async fn load(lines: &[&str]) -> (db::testutil::TestDb, u64) {
     let ctx = fresh_db().await;
     let entries: Vec<NewPslEntry> = lines
@@ -23,13 +24,32 @@ async fn load(lines: &[&str]) -> (db::testutil::TestDb, u64) {
     (ctx, n)
 }
 
+/// Persist `(line, has_rdap)` pairs as the whole table contents, so tests can
+/// exercise RDAP-coverage scoping with a mixed covered/non-covered table.
+async fn load_flagged(entries: &[(&str, bool)]) -> db::testutil::TestDb {
+    let ctx = fresh_db().await;
+    let rows: Vec<NewPslEntry> = entries
+        .iter()
+        .filter_map(|(line, flag)| {
+            NewPslEntry::from_entry(line).map(|mut e| {
+                e.has_rdap = *flag;
+                e
+            })
+        })
+        .collect();
+    psl::replace_all(&ctx.db, &rows, "TEST_VERSION", "TEST_COMMIT")
+        .await
+        .expect("replace_all");
+    ctx
+}
+
 #[tokio::test]
 async fn resolves_a_multi_label_public_suffix() {
     // GIVEN `co.uk` stored as a normal suffix
     let (ctx, n) = load(&["co.uk"]).await;
     assert_eq!(n, 1);
     // WHEN resolving a domain beneath it
-    let scope = psl::resolve(&ctx.db, "example.co.uk")
+    let scope = psl::resolve(&ctx.db, "example.co.uk", RdapScope::All)
         .await
         .expect("resolve")
         .expect("in scope");
@@ -44,7 +64,7 @@ async fn resolves_a_single_label_tld() {
     // GIVEN `com` stored
     let (ctx, _) = load(&["com"]).await;
     // WHEN resolving `foo.com`
-    let scope = psl::resolve(&ctx.db, "foo.com")
+    let scope = psl::resolve(&ctx.db, "foo.com", RdapScope::All)
         .await
         .expect("resolve")
         .expect("in scope");
@@ -58,7 +78,7 @@ async fn resolves_a_wildcard_suffix() {
     // GIVEN `*.ck` stored as a wildcard
     let (ctx, _) = load(&["*.ck"]).await;
     // WHEN resolving `b.a.ck`
-    let scope = psl::resolve(&ctx.db, "b.a.ck")
+    let scope = psl::resolve(&ctx.db, "b.a.ck", RdapScope::All)
         .await
         .expect("resolve")
         .expect("in scope");
@@ -73,7 +93,7 @@ async fn exception_overrides_the_wildcard() {
     // GIVEN `*.ck` and its exception `!www.ck`
     let (ctx, _) = load(&["*.ck", "!www.ck"]).await;
     // WHEN resolving the exception name `www.ck`
-    let scope = psl::resolve(&ctx.db, "www.ck")
+    let scope = psl::resolve(&ctx.db, "www.ck", RdapScope::All)
         .await
         .expect("resolve")
         .expect("in scope");
@@ -89,11 +109,11 @@ async fn unicode_domain_matches_a_punycoded_suffix() {
     // GIVEN a Unicode suffix stored as an A-label
     let (ctx, _) = load(&["com.рф"]).await;
     // WHEN resolving a Unicode domain and its punycode spelling
-    let unicode = psl::resolve(&ctx.db, "a.com.рф")
+    let unicode = psl::resolve(&ctx.db, "a.com.рф", RdapScope::All)
         .await
         .expect("resolve")
         .expect("unicode in scope");
-    let puny = psl::resolve(&ctx.db, "a.com.xn--p1ai")
+    let puny = psl::resolve(&ctx.db, "a.com.xn--p1ai", RdapScope::All)
         .await
         .expect("resolve")
         .expect("punycode in scope");
@@ -112,12 +132,16 @@ async fn unknown_tld_is_out_of_scope() {
     // GIVEN only `com` stored
     let (ctx, _) = load(&["com"]).await;
     // WHEN resolving a domain under an unknown TLD
-    let scope = psl::resolve(&ctx.db, "example.unknown")
+    let scope = psl::resolve(&ctx.db, "example.unknown", RdapScope::All)
         .await
         .expect("resolve");
     // THEN nothing matches
     assert!(scope.is_none());
-    assert!(!psl::is_in_scope(&ctx.db, "example.unknown").await.unwrap());
+    assert!(
+        !psl::is_in_scope(&ctx.db, "example.unknown", RdapScope::All)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -126,7 +150,11 @@ async fn is_in_scope_reports_true_for_a_match() {
     let (ctx, _) = load(&["co.uk"]).await;
     // WHEN checking a domain within scope
     // THEN is_in_scope is true
-    assert!(psl::is_in_scope(&ctx.db, "shop.co.uk").await.unwrap());
+    assert!(
+        psl::is_in_scope(&ctx.db, "shop.co.uk", RdapScope::All)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -152,8 +180,16 @@ async fn replace_all_clears_previous_rows() {
     // THEN only the new entry remains
     assert_eq!(n, 1);
     assert_eq!(psl::count(&ctx.db).await.unwrap(), 1);
-    assert!(!psl::is_in_scope(&ctx.db, "example.co.uk").await.unwrap());
-    assert!(psl::is_in_scope(&ctx.db, "example.org").await.unwrap());
+    assert!(
+        !psl::is_in_scope(&ctx.db, "example.co.uk", RdapScope::All)
+            .await
+            .unwrap()
+    );
+    assert!(
+        psl::is_in_scope(&ctx.db, "example.org", RdapScope::All)
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -175,7 +211,7 @@ async fn empty_replace_clears_the_table() {
     assert_eq!(n, 0);
     assert_eq!(psl::count(&ctx.db).await.unwrap(), 0);
     assert!(
-        psl::resolve(&ctx.db, "example.com")
+        psl::resolve(&ctx.db, "example.com", RdapScope::All)
             .await
             .unwrap()
             .is_none()
@@ -230,4 +266,87 @@ async fn has_rdap_flag_persists_and_distinguishes_coverage() {
         .await
         .expect("covered tld");
     assert_eq!(covered_tld, "com");
+}
+
+#[tokio::test]
+async fn rdap_only_scope_excludes_non_rdap_tlds() {
+    // GIVEN a mixed table: `com` RDAP-covered, `de` non-RDAP
+    let ctx = load_flagged(&[("com", true), ("de", false)]).await;
+    // WHEN resolving under RdapOnly
+    // THEN the covered TLD resolves, the non-covered TLD is out of scope
+    assert!(
+        psl::is_in_scope(&ctx.db, "example.com", RdapScope::RdapOnly)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !psl::is_in_scope(&ctx.db, "example.de", RdapScope::RdapOnly)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn non_rdap_only_scope_excludes_rdap_tlds() {
+    // GIVEN the same mixed table
+    let ctx = load_flagged(&[("com", true), ("de", false)]).await;
+    // WHEN resolving under NonRdapOnly
+    // THEN the non-covered TLD resolves, the covered TLD is out of scope
+    assert!(
+        psl::is_in_scope(&ctx.db, "example.de", RdapScope::NonRdapOnly)
+            .await
+            .unwrap()
+    );
+    assert!(
+        !psl::is_in_scope(&ctx.db, "example.com", RdapScope::NonRdapOnly)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn all_scope_sees_both_coverages() {
+    // GIVEN the same mixed table
+    let ctx = load_flagged(&[("com", true), ("de", false)]).await;
+    // WHEN resolving under All
+    // THEN both TLDs are in scope
+    assert!(
+        psl::is_in_scope(&ctx.db, "example.com", RdapScope::All)
+            .await
+            .unwrap()
+    );
+    assert!(
+        psl::is_in_scope(&ctx.db, "example.de", RdapScope::All)
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn coverage_filter_keeps_wildcard_and_exception_together() {
+    // GIVEN a wildcard + exception pair under a covered TLD (`ck`), plus a
+    // non-covered TLD (`de`) with its own wildcard
+    let ctx = load_flagged(&[("*.ck", true), ("!www.ck", true), ("*.de", false)]).await;
+    // WHEN resolving the exception name under RdapOnly
+    let scope = psl::resolve(&ctx.db, "www.ck", RdapScope::RdapOnly)
+        .await
+        .expect("resolve")
+        .expect("exception still in scope under RdapOnly");
+    // THEN the exception still overrides the wildcard (whole TLD kept together)
+    assert_eq!(scope.public_suffix, "ck");
+    assert_eq!(scope.matched_entry, "!www.ck");
+    assert_eq!(scope.kind, PslEntryKind::Exception);
+
+    // AND the non-covered TLD's wildcard is invisible under RdapOnly
+    assert!(
+        !psl::is_in_scope(&ctx.db, "foo.de", RdapScope::RdapOnly)
+            .await
+            .unwrap()
+    );
+    // but visible under NonRdapOnly
+    assert!(
+        psl::is_in_scope(&ctx.db, "foo.de", RdapScope::NonRdapOnly)
+            .await
+            .unwrap()
+    );
 }

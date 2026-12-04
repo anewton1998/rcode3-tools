@@ -25,6 +25,16 @@
 //! `xn--` spelling collapse to one canonical form and match. [`NewPslEntry`]
 //! owns the normalisation on the write side and [`resolve`] mirrors it on the read
 //! side, guaranteeing the two sides agree.
+//!
+//! ## RDAP coverage
+//!
+//! Each row carries a `has_rdap` flag recording whether its TLD was covered by
+//! the IANA RDAP bootstrap at extraction time (the `db` crate only persists it;
+//! the `psl-extract` binary computes it). [`resolve`] and [`is_in_scope`] take
+//! an [`RdapScope`] so the caller chooses whether RDAP-covered TLDs, non-RDAP
+//! TLDs, or both participate in matching. Because the flag is TLD-level, a
+//! scope filter removes whole TLDs consistently and never splits a wildcard from
+//! its exception, so the match algorithm is unaffected.
 
 use std::collections::HashMap;
 
@@ -138,6 +148,38 @@ pub struct PslScope {
     pub kind: PslEntryKind,
 }
 
+/// Which TLDs a resolution considers, by RDAP coverage.
+///
+/// The coverage flag is **TLD-level**: every stored row under a given TLD
+/// carries the same `has_rdap` value. Filtering by scope therefore removes
+/// whole TLDs consistently — a wildcard base (`*.ck`) and its exception
+/// (`!www.ck`) share TLD `ck` and the same flag, so they are kept or dropped
+/// together and the longest-match / exception-override semantics stay intact.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RdapScope {
+    /// Every stored suffix, regardless of RDAP coverage.
+    All,
+    /// Only suffixes whose TLD is RDAP-covered (`has_rdap = true`).
+    RdapOnly,
+    /// Only suffixes whose TLD is non-RDAP (`has_rdap = false`).
+    NonRdapOnly,
+}
+
+impl RdapScope {
+    /// The SQL predicate appended to the candidate lookup for this scope.
+    ///
+    /// `All` adds nothing; the others constrain on the `has_rdap` column. The
+    /// predicate is combined with the indexed `reversed = ANY($1)` match, so the
+    /// UNIQUE index on `reversed` still drives the lookup.
+    fn sql_predicate(self) -> &'static str {
+        match self {
+            RdapScope::All => "",
+            RdapScope::RdapOnly => " AND has_rdap",
+            RdapScope::NonRdapOnly => " AND NOT has_rdap",
+        }
+    }
+}
+
 /// Private decode row for the scope query: only the columns the resolver reads.
 #[derive(Debug, FromRow)]
 struct MatchRow {
@@ -218,10 +260,16 @@ pub async fn replace_all(
 /// per the PSL algorithm: the longest match wins, and an exception overrides the
 /// wildcard it sits under.
 ///
+/// `scope` selects which TLDs participate by RDAP coverage: [`RdapScope::All`]
+/// considers every suffix, [`RdapScope::RdapOnly`] only RDAP-covered TLDs, and
+/// [`RdapScope::NonRdapOnly`] only non-RDAP TLDs. A domain under a TLD excluded
+/// by `scope` resolves to `None`. Because coverage is TLD-level, filtering never
+/// splits a wildcard from its exception, so match semantics are preserved.
+///
 /// # Errors
 ///
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
-pub async fn resolve(db: &Db, domain: &str) -> Result<Option<PslScope>> {
+pub async fn resolve(db: &Db, domain: &str, scope: RdapScope) -> Result<Option<PslScope>> {
     let Some(ascii) = normalize_ascii(domain) else {
         return Ok(None);
     };
@@ -230,14 +278,18 @@ pub async fn resolve(db: &Db, domain: &str) -> Result<Option<PslScope>> {
     };
     let candidates = dot_prefixes(&rev);
 
-    let rows = sqlx::query_as::<_, MatchRow>(
+    let sql = format!(
         "SELECT entry, kind, reversed
          FROM psl_entries
-         WHERE reversed = ANY($1)",
-    )
-    .bind(&candidates)
-    .fetch_all(db.pool())
-    .await?;
+         WHERE reversed = ANY($1){}",
+        scope.sql_predicate()
+    );
+    // The appended predicate is a compile-time constant chosen by `scope` (no
+    // user input reaches the SQL string), so the dynamic-SQL audit is satisfied.
+    let rows = sqlx::query_as::<_, MatchRow>(sqlx::AssertSqlSafe(sql))
+        .bind(&candidates)
+        .fetch_all(db.pool())
+        .await?;
 
     let by_reversed: HashMap<&str, &MatchRow> =
         rows.iter().map(|r| (r.reversed.as_str(), r)).collect();
@@ -247,13 +299,14 @@ pub async fn resolve(db: &Db, domain: &str) -> Result<Option<PslScope>> {
 
 /// Whether `domain` is within the scope of any stored public suffix.
 ///
-/// A thin wrapper over [`resolve`]; `true` whenever a public suffix matches.
+/// A thin wrapper over [`resolve`]; `true` whenever a public suffix matches
+/// under the given RDAP `scope` (see [`RdapScope`]).
 ///
 /// # Errors
 ///
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
-pub async fn is_in_scope(db: &Db, domain: &str) -> Result<bool> {
-    Ok(resolve(db, domain).await?.is_some())
+pub async fn is_in_scope(db: &Db, domain: &str, scope: RdapScope) -> Result<bool> {
+    Ok(resolve(db, domain, scope).await?.is_some())
 }
 
 /// Count the rows currently stored.

@@ -15,7 +15,8 @@
 //!   mapped back to its `rdap_results` row, queryable by `inet` containment).
 //! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
 //!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
-//!   domain is within the scope of a public suffix (and its eTLD / eTLD+1).
+//!   domain is within the scope of a public suffix (and its eTLD / eTLD+1),
+//!   optionally restricted by RDAP coverage via [`psl::RdapScope`](psl::RdapScope).
 //! - [`nro`] — NRO extended delegated-stats store: IP networks and ASN ranges,
 //!   each tied to its holding organization by `(registry, reg_id)`, queryable by
 //!   `inet` containment and by organization (and across the two by organization).
