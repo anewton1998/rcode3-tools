@@ -12,6 +12,9 @@
 //! - [`nro`] — the URL, timestamped-filename builder, payload guard and
 //!   record classifiers shared by the `nro-extended-stats` and `nro-enqueue`
 //!   binaries.
+//! - [`nro_store`] — the producer-side delegation-table loader behind
+//!   `nro-extended-stats` (UPSERTs the parsed records into the `db` crate's
+//!   `nro_ip_networks` / `nro_asn_allocations` tables).
 //! - [`nro_queue`] — the Postgres-backed enqueue pipeline behind the
 //!   `nro-enqueue` binary (writes to the `db` crate's `queue_jobs` table).
 //! - [`nro_dequeue`] — the RDAP-querying dequeue pipeline behind the
@@ -32,6 +35,7 @@ pub mod geofeed;
 pub mod nro;
 pub mod nro_dequeue;
 pub mod nro_queue;
+pub mod nro_store;
 pub mod psl;
 pub mod shutdown;
 pub mod taskrun;

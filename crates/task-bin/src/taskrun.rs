@@ -6,11 +6,15 @@
 //! - **Async binaries** (`nro-enqueue`, `nro-dequeue`) already hold a [`Db`]
 //!   and run on a tokio runtime; they call the free [`start`] / [`finish`]
 //!   functions.
-//! - **Synchronous binaries** (`nro-extended-stats`, `psl-extract`) have no
-//!   runtime and may run with no database at all. They use [`SyncRecorder`],
+//! - **Synchronous binaries that may run offline** (`psl-extract`) have no
+//!   runtime and treat the database as optional. They use [`SyncRecorder`],
 //!   which owns a small current-thread runtime and degrades to a no-op when
-//!   no database is configured or it is unreachable — preserving the offline
-//!   behaviour those binaries have today.
+//!   no database is configured or it is unreachable.
+//! - **Synchronous binaries that require one** (`nro-extended-stats`) use
+//!   [`RequiredRecorder`]: the same runtime shape, but a setup failure is
+//!   returned instead of degraded, and the accessors are infallible by type.
+//!   A binary whose real work *is* the database must not report success
+//!   after silently writing nothing.
 //!
 //! Every binary prunes its own old terminal runs on start (see [`start`]), so
 //! retention is per-task and never touches a live `running`/`idle` row.
@@ -22,6 +26,13 @@ use db::{Db, DbConfig, task_runs};
 
 /// Default terminal-run retention (days) when a binary doesn't override it.
 pub const DEFAULT_KEEP_DAYS: u64 = 30;
+
+/// Upper bound on the connect + migrate + start setup shared by the sync
+/// recorders (see [`connect_and_start`]). `Db::connect` bounds pool
+/// *checkout* but not the initial connect or the migration advisory-lock
+/// wait, so without this a black-holed host or a database being migrated by
+/// another process could block a sync binary indefinitely.
+const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// A worker task's observed live state, read from its latest `task_runs` row.
 ///
@@ -117,13 +128,14 @@ pub async fn finish(
     task_runs::finish_run(db, run_id, status, detail_json, error).await
 }
 
-/// Best-effort run recorder for the **synchronous** binaries.
+/// Best-effort run recorder for the **synchronous, database-optional** binaries.
 ///
 /// [`begin`](Self::begin)`s` a run on a private current-thread tokio runtime
 /// (the `db` crate is async-only) and keeps it alive until
 /// [`finish`](Self::finish). If no [`DbConfig`] is supplied or the database is
 /// unreachable, the recorder becomes a no-op rather than failing the binary:
-/// `nro-extended-stats` and `psl-extract` must keep working offline.
+/// `psl-extract` must keep working offline. A binary that cannot do its real
+/// work without a database wants [`RequiredRecorder`] instead.
 ///
 /// The reason recording is disabled is logged via `tracing`; the sync
 /// binaries don't install a subscriber by default, so add `RUST_LOG` (and a
@@ -136,13 +148,6 @@ pub struct SyncRecorder {
 }
 
 impl SyncRecorder {
-    /// Upper bound on the connect + migrate + start setup. `Db::connect`
-    /// bounds pool *checkout* but not the initial connect or the migration
-    /// advisory-lock wait, so without this a black-holed host or a DB being
-    /// migrated by another process could block the sync binary indefinitely —
-    /// breaking the "best-effort, keep working offline" guarantee.
-    const SETUP_TIMEOUT: Duration = Duration::from_secs(10);
-
     /// Begin a run for `task`, pruning old terminal rows first.
     ///
     /// `config` carries the database connection settings supplied by the
@@ -157,27 +162,8 @@ impl SyncRecorder {
             tracing::info!(task, "task_runs recording disabled: no database configured");
             return Self::noop();
         };
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(err) => {
-                tracing::warn!(task, %err, "task_runs recording disabled: no tokio runtime");
-                return Self::noop();
-            }
-        };
-        let started = rt.block_on(async {
-            tokio::time::timeout(Self::SETUP_TIMEOUT, async {
-                let db = Db::connect(&config).await?;
-                let run_id = start(&db, task, keep_days).await?;
-                Ok::<(Db, i64), db::DbError>((db, run_id))
-            })
-            .await
-            .map_err(|_| db::DbError::config("task_runs setup timed out"))?
-        });
-        match started {
-            Ok((db, run_id)) => Self {
+        match connect_and_start(task, keep_days, &config) {
+            Ok((rt, db, run_id)) => Self {
                 rt: Some(rt),
                 db: Some(db),
                 run_id: Some(run_id),
@@ -213,11 +199,16 @@ impl SyncRecorder {
 
     /// Write the terminal state for the run begun by [`begin`](Self::begin).
     ///
-    /// Consumes the recorder (and its runtime) so it can't be misused from an
-    /// async context, where `block_on` would panic. A no-op if recording was
-    /// disabled at `begin`. A failed terminal write is logged, not surfaced —
-    /// recording must never change the binary's exit status.
+    /// Consumes the recorder (and its runtime) so nothing can be recorded
+    /// after the terminal write; like [`block_on`](Self::block_on) it must run
+    /// on a thread with no ambient tokio runtime entered. A no-op if
+    /// recording was disabled at `begin`. A failed terminal write is logged,
+    /// not surfaced — recording must never change the binary's exit status.
     pub fn finish(self, status: task_runs::TaskRunStatus, detail_json: &str, error: Option<&str>) {
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "SyncRecorder::finish must not be called from an async context"
+        );
         let Self { rt, db, run_id } = self;
         let (Some(rt), Some(db), Some(run_id)) = (rt, db, run_id) else {
             return;
@@ -233,6 +224,106 @@ impl SyncRecorder {
             rt: None,
             db: None,
             run_id: None,
+        }
+    }
+}
+
+/// Build the current-thread runtime, connect the pool and open the run row.
+///
+/// Shared by [`SyncRecorder::begin`] (which degrades to a no-op on error) and
+/// [`RequiredRecorder::begin`] (which propagates it), so both share one
+/// runtime shape and one setup timeout.
+fn connect_and_start(
+    task: &str,
+    keep_days: u64,
+    config: &DbConfig,
+) -> db::Result<(tokio::runtime::Runtime, Db, i64)> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|err| db::DbError::config(format!("cannot build a tokio runtime: {err}")))?;
+    let (db, run_id) = rt.block_on(async {
+        tokio::time::timeout(SETUP_TIMEOUT, async {
+            let db = Db::connect(config).await?;
+            let run_id = start(&db, task, keep_days).await?;
+            Ok::<(Db, i64), db::DbError>((db, run_id))
+        })
+        .await
+        .map_err(|_| db::DbError::config("task_runs setup timed out"))?
+    })?;
+    Ok((rt, db, run_id))
+}
+
+/// Run recorder for the **synchronous** binaries that *require* a database.
+///
+/// The mirror image of [`SyncRecorder`]: the same private current-thread
+/// runtime and the same best-effort terminal write, but a setup failure is
+/// **returned** rather than degraded into a no-op. A binary whose real work
+/// is the database itself (the `nro-extended-stats` delegation-table load)
+/// must never report success after silently writing nothing.
+///
+/// Because setup succeeded, every accessor is infallible by type — the caller
+/// gets a real [`Db`] and a real `block_on`, with no `Option` to unwrap and
+/// no `expect` at the call site.
+pub struct RequiredRecorder {
+    rt: tokio::runtime::Runtime,
+    db: Db,
+    run_id: i64,
+}
+
+impl RequiredRecorder {
+    /// Connect the pool and open the run row for `task` (pruning its old
+    /// terminal rows first), keeping the runtime alive for the caller's work.
+    ///
+    /// # Errors
+    ///
+    /// Propagates the [`db::DbError`] from building the runtime, connecting
+    /// the pool, opening the run row, or exceeding the setup timeout.
+    pub fn begin(task: &str, keep_days: u64, config: DbConfig) -> db::Result<Self> {
+        let (rt, db, run_id) = connect_and_start(task, keep_days, &config)?;
+        Ok(Self { rt, db, run_id })
+    }
+
+    /// The connected database handle.
+    pub fn db(&self) -> &Db {
+        &self.db
+    }
+
+    /// Run `future` on this recorder's runtime.
+    ///
+    /// Must be called from a thread with no ambient tokio runtime entered —
+    /// the sync binary's `main` thread. The debug assert guards the real
+    /// hazard: re-entering this recorder's own runtime from a task it is
+    /// already driving panics. The check is deliberately conservative — it
+    /// also rejects a `tokio::task::spawn_blocking` thread, which still
+    /// carries its *parent* runtime's handle and would in fact work — because
+    /// a `Handle` cannot be compared against this runtime's identity. In
+    /// release builds tokio's own panic remains the net for the true hazard.
+    pub fn block_on<T>(&self, future: impl std::future::Future<Output = T>) -> T {
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "RequiredRecorder::block_on must not be called from an async context"
+        );
+        self.rt.block_on(future)
+    }
+
+    /// Write the terminal state for the run begun by [`begin`](Self::begin).
+    ///
+    /// Consumes the recorder (and its runtime) so nothing can be recorded
+    /// after the terminal write. Like [`block_on`](Self::block_on) it needs a
+    /// thread with no ambient tokio runtime entered, and carries the same
+    /// debug assert so a misuse reports this recorder's message rather than
+    /// tokio's generic one. A failed terminal write is logged, not surfaced —
+    /// recording must never change the binary's exit status or mask the error
+    /// its caller is about to return.
+    pub fn finish(self, status: task_runs::TaskRunStatus, detail_json: &str, error: Option<&str>) {
+        debug_assert!(
+            tokio::runtime::Handle::try_current().is_err(),
+            "RequiredRecorder::finish must not be called from an async context"
+        );
+        let Self { rt, db, run_id } = self;
+        if let Err(err) = rt.block_on(finish(&db, run_id, status, detail_json, error)) {
+            tracing::warn!(%err, "task_runs finish failed");
         }
     }
 }

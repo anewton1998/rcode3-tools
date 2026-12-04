@@ -11,14 +11,18 @@
 # Bind-mount a replacement without rebuilding:
 #   -v ./my-crontab:/app/crontab:ro
 
-# Daily at 01:00 UTC: enqueue NRO delegation stats jobs.
-0 1 * * * /app/bin/nro-enqueue
+# Daily at 01:00 UTC: download the NRO extended stats and load the delegation
+# tables (nro_ip_networks / nro_asn_allocations). Runs before the enqueue so
+# both the reference tables and the queue reflect the newest snapshot the same
+# day.
+0 1 * * * /app/bin/nro-extended-stats
 
-# Daily at 02:00 UTC: refresh the PSL/RDAP TLD extracts.
-0 2 * * * /app/bin/psl-extract
+# Daily at 02:00 UTC: enqueue NRO delegation stats jobs from the snapshot the
+# producer just published.
+0 2 * * * /app/bin/nro-enqueue
 
-# Daily at 03:00 UTC: collect NRO extended stats.
-0 3 * * * /app/bin/nro-extended-stats
+# Daily at 03:00 UTC: refresh the PSL/RDAP TLD extracts.
+0 3 * * * /app/bin/psl-extract
 
 # NOTE: the dequeue worker is NOT a cron job. Run it as a separate persistent
 # container: `/app/bin/nro-dequeue` launches one worker per RIR (each with its

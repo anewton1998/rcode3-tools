@@ -8,6 +8,12 @@
 //! `nro-delegations` topic. The NRO serial record, the aggregate-summary
 //! records and the IANA reserved records are skipped.
 //!
+//! **This binary only queues.** Populating the NRO delegation tables
+//! (`nro_ip_networks` / `nro_asn_allocations`) is the producer's job:
+//! `nro-extended-stats` UPSERTs each snapshot as it downloads it (see
+//! `task_bin::nro_store`), so the reference data keeps advancing even when
+//! this run is refused because no dequeue worker is idle.
+//!
 //! Enqueue is content-addressed by default: each row's dedup key is the
 //! record line itself, so a delegation unchanged across snapshots is never
 //! re-queued and only new or changed records insert. `--refresh` salts the
@@ -254,8 +260,6 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_summary": report.stats.skipped_summary,
         "skipped_iana": report.stats.skipped_iana,
         "skipped_busy": report.stats.skipped_busy,
-        "networks_upserted": report.stats.networks_upserted,
-        "asns_upserted": report.stats.asns_upserted,
         "snapshot_serial": report.snapshot_serial,
         "mode": report.mode,
         "source": report.source.display().to_string(),
@@ -274,7 +278,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!(
-        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} busy; stored {} networks + {} asn-ranges; {} registries idle)",
+        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} busy; {} registries idle)",
         report.stats.enqueued,
         report.source.display(),
         report.mode,
@@ -283,8 +287,6 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         report.stats.skipped_summary,
         report.stats.skipped_iana,
         report.stats.skipped_busy,
-        report.stats.networks_upserted,
-        report.stats.asns_upserted,
         report.allowed.len(),
     );
     Ok(())

@@ -1,20 +1,22 @@
 //! Enqueue pipeline for the `nro-enqueue` support binary.
 //!
-//! Reads the pipe-delimited NRO extended-stats stream and, per batch:
-//! 1. pushes every per-RIR delegation entry into the durable Postgres job queue
-//!    (the `db` crate's generic [`queue`]), and
-//! 2. UPSERTs the parsed records into the NRO delegation tables
-//!    ([`db::nro`]) — IP networks and ASN allocations keyed to their holding
-//!    organization `(registry, reg_id)`.
+//! Reads the pipe-delimited NRO extended-stats stream and pushes every per-RIR
+//! delegation entry into the durable Postgres job queue (the `db` crate's
+//! generic [`queue`]), per-registry topic by per-registry topic.
 //!
 //! The serial, aggregate-summary and IANA-reserved records are skipped via the
 //! pure classifiers in [`crate::nro`].
 //!
+//! **This pipeline only queues.** Populating the NRO delegation tables
+//! (`nro_ip_networks` / `nro_asn_allocations`) is the *producer's* job:
+//! `nro-extended-stats` UPSERTs each snapshot it downloads, through
+//! [`crate::nro_store`]. Splitting the two means the reference tables keep
+//! advancing even when every dequeue worker is busy and this enqueue refuses.
+//!
 //! Design notes:
 //! - **DB-backed, async.** Each batch is one transaction: a single
-//!   `INSERT .. ON CONFLICT DO NOTHING` against `queue_jobs` plus the network /
-//!   ASN upserts, so the queue and the delegation tables advance together and a
-//!   mid-batch failure leaves neither half-written.
+//!   `INSERT .. ON CONFLICT DO NOTHING` per topic touched, so a mid-batch
+//!   failure leaves no half-inserted batch.
 //! - **Content-addressed dedup.** By default (`dedup_salt = None`) every row's
 //!   `dedup_key` is the record line itself. The extended-stats line carries a
 //!   per-record integrity hash, so a delegation that is byte-identical across
@@ -37,12 +39,7 @@
 //! - **Per-registry idle gate.** The caller passes an `allowed` set of registries
 //!   (the ones whose dequeue worker is idle); records for a registry outside that
 //!   set are **not** enqueued (counted as `skipped_busy`) so a still-draining
-//!   RIR never gets a second snapshot piled on. The delegation-table upserts are
-//!   **not** gated — they are cheap latest-state reference data, not the
-//!   rate-limited resource.
-//! - **Delegation tables are latest-state.** The upserts key on `network` /
-//!   `(registry, asn_start)`, so re-loading a snapshot refreshes rows in place.
-//!   `snapshot_serial` records which snapshot last wrote each row.
+//!   RIR never gets a second snapshot piled on.
 //! - Lines are read with [`BufRead::lines`], which strips the line terminator
 //!   (LF or CRLF), so the field-based classifiers never see a stray `\r`.
 //! - **Orchestration lives here too.** [`run`] resolves the input file, runs the
@@ -60,14 +57,14 @@ use std::time::{Duration, UNIX_EPOCH};
 use thiserror::Error;
 
 use db::{
-    Db, nro, queue,
+    Db, queue,
     results::{Registry, all_registries},
 };
 
 use crate::cli::read_first_line;
 use crate::nro::{
-    DelegationRecord, NroError, is_iana_line, is_serial_line, is_summary_line, latest_stats_file,
-    parse_delegation_line, serial_of, validate_first_line,
+    NroError, is_iana_line, is_serial_line, is_summary_line, latest_stats_file, serial_of,
+    validate_first_line,
 };
 use crate::taskrun::{self, WorkerState};
 
@@ -105,25 +102,17 @@ pub struct EnqueueStats {
     /// IANA reserved records skipped.
     pub skipped_iana: usize,
     /// Delegation records NOT enqueued because their registry's dequeue worker
-    /// was not idle (the per-registry idle gate). Their reference-table rows are
-    /// still UPSERTed.
+    /// was not idle (the per-registry idle gate).
     pub skipped_busy: usize,
-    /// IP network rows UPSERTed into `nro_ip_networks` (inserted or updated).
-    pub networks_upserted: usize,
-    /// ASN allocation rows UPSERTed into `nro_asn_allocations` (inserted or
-    /// updated).
-    pub asns_upserted: usize,
 }
 
 /// Read `reader` line by line and enqueue every delegation entry into its
-/// per-registry queue topic, while UPSERTing the parsed records into the NRO
-/// delegation tables.
+/// per-registry queue topic.
 ///
 /// Blank lines are ignored; the serial / summary / iana records are counted as
 /// skipped; all other lines are buffered and flushed every `batch_size` entries
 /// (plus a final flush for the remainder). Each flush is one transaction that
-/// inserts the queue batch (grouped by topic) and upserts the network / ASN rows
-/// together.
+/// inserts the queue batch, grouped by topic.
 ///
 /// `allowed` is the per-registry idle gate: a record whose registry is in the set
 /// is enqueued under `topic_for(registry)`; a record whose registry is outside it
@@ -131,13 +120,11 @@ pub struct EnqueueStats {
 /// still-draining RIR's queue never grows by a second snapshot. A record whose
 /// registry field does not parse to a known RIR is still enqueued (under its raw
 /// name) so it is never silently dropped — it simply has no worker to drain it.
-/// The delegation-table upserts are **never** gated.
 ///
 /// `dedup_salt` scopes the per-row dedup key: `None` content-addresses each
 /// row by its line (unchanged records never re-enqueue across snapshots),
 /// while `Some(salt)` prefixes the key so a full-refresh run re-queues the
-/// whole snapshot. `snapshot_serial` is recorded as provenance on every
-/// delegation row written.
+/// whole snapshot.
 ///
 /// # Errors
 ///
@@ -147,7 +134,6 @@ pub async fn enqueue_stats<R: BufRead>(
     db: &Db,
     reader: R,
     dedup_salt: Option<&str>,
-    snapshot_serial: Option<&str>,
     batch_size: usize,
     allowed: &HashSet<Registry>,
 ) -> Result<EnqueueStats, NroError> {
@@ -159,19 +145,16 @@ pub async fn enqueue_stats<R: BufRead>(
     let dedup_salt = dedup_salt.filter(|s| !s.is_empty());
     let mut stats = EnqueueStats::default();
 
-    // Owned buffers for the current batch. The queue buffers (`lines`/`topics`/
-    // `partitions`) hold only the records that passed the idle gate; the
-    // delegation rows (`ip_rows`/`asn_rows`) hold every parsed record because the
-    // reference-table upserts are never gated. All are cleared together at each
+    // Owned buffers for the current batch. They hold only the records that
+    // passed the idle gate, stay in lockstep, and are cleared together at each
     // flush.
     let mut lines: Vec<String> = Vec::with_capacity(batch_size);
     let mut topics: Vec<String> = Vec::with_capacity(batch_size);
     let mut partitions: Vec<String> = Vec::with_capacity(batch_size);
-    let mut ip_rows: Vec<nro::NewIpNetwork> = Vec::new();
-    let mut asn_rows: Vec<nro::NewAsnAllocation> = Vec::new();
     // Source delegation lines seen since the last flush. The flush boundary is
     // this counter (not `lines.len()`) so that when many records are gated out,
-    // the ungated upsert rows still flush on schedule instead of accumulating.
+    // the batch still flushes on schedule instead of stalling on an almost-empty
+    // queue buffer.
     let mut batched: usize = 0;
 
     for line in reader.lines() {
@@ -220,113 +203,36 @@ pub async fn enqueue_stats<R: BufRead>(
             }
         }
 
-        // Parse the same line into a delegation row for the tables. A line that
-        // parses as a record contributes its network / ASN rows; a line that
-        // does not (malformed) stores nothing. This runs regardless of the idle
-        // gate — reference data always advances to the latest snapshot.
-        match parse_delegation_line(&line) {
-            Some(DelegationRecord::Ip {
-                registry,
-                cc,
-                nets,
-                record_date,
-                status,
-                reg_id,
-                record_count,
-            }) => {
-                for net in nets {
-                    ip_rows.push(nro::NewIpNetwork {
-                        registry,
-                        reg_id: reg_id.clone(),
-                        network: net,
-                        cc: cc.clone(),
-                        status: status.clone(),
-                        record_date,
-                        record_count,
-                        snapshot_serial: snapshot_serial.map(str::to_string),
-                    });
-                }
-            }
-            Some(DelegationRecord::Asn {
-                registry,
-                cc,
-                start,
-                end,
-                record_date,
-                status,
-                reg_id,
-            }) => {
-                asn_rows.push(nro::NewAsnAllocation {
-                    registry,
-                    reg_id,
-                    asn_start: start,
-                    asn_end: end,
-                    cc,
-                    status,
-                    record_date,
-                    snapshot_serial: snapshot_serial.map(str::to_string),
-                });
-            }
-            None => {}
-        }
-
         batched += 1;
         if batched >= batch_size {
-            flush(
-                db,
-                &lines,
-                &topics,
-                &partitions,
-                dedup_salt,
-                &ip_rows,
-                &asn_rows,
-                &mut stats,
-            )
-            .await?;
+            flush(db, &lines, &topics, &partitions, dedup_salt, &mut stats).await?;
             lines.clear();
             topics.clear();
             partitions.clear();
-            ip_rows.clear();
-            asn_rows.clear();
             batched = 0;
         }
     }
-    flush(
-        db,
-        &lines,
-        &topics,
-        &partitions,
-        dedup_salt,
-        &ip_rows,
-        &asn_rows,
-        &mut stats,
-    )
-    .await?;
+    flush(db, &lines, &topics, &partitions, dedup_salt, &mut stats).await?;
     Ok(stats)
 }
 
 /// Insert the buffered batch idempotently and fold the counts into `stats`.
 ///
-/// The queue insert and the delegation-table upserts run in one transaction so
-/// the two stores never diverge mid-batch. The queued lines are grouped by their
-/// per-registry topic and each topic gets one batched insert (the dedup index is
-/// per `(topic, dedup_key)`). In content-addressed mode (`dedup_salt = None`) the
-/// dedup key borrows the payload line directly, so the hot path allocates no
-/// per-row key; only the salted path builds the prefixed keys.
-#[allow(clippy::too_many_arguments)]
+/// The queued lines are grouped by their per-registry topic and each topic gets
+/// one batched insert (the dedup index is per `(topic, dedup_key)`), all inside
+/// a single transaction so a mid-batch failure leaves no half-inserted batch.
+/// In content-addressed mode (`dedup_salt = None`) the dedup key borrows the
+/// payload line directly, so the hot path allocates no per-row key; only the
+/// salted path builds the prefixed keys.
 async fn flush(
     db: &Db,
     lines: &[String],
     topics: &[String],
     partitions: &[String],
     dedup_salt: Option<&str>,
-    ip_rows: &[nro::NewIpNetwork],
-    asn_rows: &[nro::NewAsnAllocation],
     stats: &mut EnqueueStats,
 ) -> Result<(), NroError> {
-    // A batch can legitimately have no queued lines (every record gated out) but
-    // still carry upsert rows, so only skip when all three buffers are empty.
-    if lines.is_empty() && ip_rows.is_empty() && asn_rows.is_empty() {
+    if lines.is_empty() {
         return Ok(());
     }
     debug_assert_eq!(
@@ -381,12 +287,7 @@ async fn flush(
         stats.deduped += summary.deduped;
     }
 
-    let networks = nro::upsert_ip_networks_tx(&mut tx, ip_rows).await?;
-    let asns = nro::upsert_asn_allocations_tx(&mut tx, asn_rows).await?;
     tx.commit().await.map_err(|e| NroError::Queue(e.into()))?;
-
-    stats.networks_upserted += networks as usize;
-    stats.asns_upserted += asns as usize;
     Ok(())
 }
 
@@ -476,7 +377,7 @@ pub async fn run(db: &Db, config: &EnqueueConfig) -> Result<EnqueueReport, Enque
     let stats_path = resolve_stats_file(config)?;
 
     // Validate the payload is NRO extended stats before touching the queue, then
-    // derive the snapshot serial (provenance on every row) and the refresh salt.
+    // derive the snapshot serial (reported for provenance) and the refresh salt.
     let first_line = read_first_line(&stats_path)?;
     validate_first_line(&first_line)?;
     let snapshot_serial = serial_of(&first_line).map(str::to_string);
@@ -529,7 +430,6 @@ pub async fn run(db: &Db, config: &EnqueueConfig) -> Result<EnqueueReport, Enque
         db,
         reader,
         dedup_salt.as_deref(),
-        snapshot_serial.as_deref(),
         config.batch_size,
         &allowed,
     )

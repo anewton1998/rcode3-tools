@@ -1,34 +1,50 @@
 //! `nro-extended-stats` — download the NRO extended (combined) delegated-stats
-//! file into the work directory.
+//! file into the work directory and load it into the delegation tables.
 //!
 //! The Number Resource Organization merges the five RIR registries' delegated
 //! resource records into one pipe-delimited *extended* stream (per-record
 //! integrity hashes + `e-stats` markers). This binary fetches the live file and
 //! writes it to disk under a name stamped with the download time, e.g.
 //! `work/nro-delegated-stats-20261108T145855Z`, so each run leaves a
-//! timestamped snapshot of the moment the download completed.
+//! timestamped snapshot of the moment the download completed — and UPSERTs the
+//! parsed records into the NRO delegation tables (`nro_ip_networks` /
+//! `nro_asn_allocations`) through [`task_bin::nro_store`].
 //!
-//! The download is published **atomically**: the body is streamed to a
-//! per-process `.part` staging file, validated, and only then renamed to the
-//! final timestamped path. A mid-stream failure, an empty body, or a payload
-//! that fails the format guard therefore never leaves a corrupt file under the
-//! name consumers glob for.
+//! **The producer owns the reference tables; `nro-enqueue` owns the queue.**
+//! Loading the tables here rather than in the enqueue means the tables advance
+//! with every snapshot even when every `nro-dequeue` worker is still draining
+//! and the enqueue refuses — the two stores no longer share a fate.
+//!
+//! The run is published **atomically**: the body is streamed to a per-process
+//! `.part` staging file, validated, loaded into the tables, and only then
+//! renamed to the final timestamped path. The rename is the commit point, so a
+//! mid-stream failure, an empty body, a payload that fails the format guard, or
+//! a failed table load never leaves a file under the name consumers glob for
+//! whose reference tables are missing. The UPSERTs are idempotent, so a
+//! re-run converges.
+//!
+//! **A database is required.** Unlike `psl-extract`, this binary's real work
+//! *is* the database write, so a missing or unreachable `DATABASE_URL` fails
+//! the run — before spending the download — rather than degrading to a silent
+//! offline no-op.
 //!
 //! The pure logic (URL, filename stamp, payload guard) lives in the
-//! `task_bin::nro` library; the streaming download and first-line read are
-//! shared plumbing in `task_bin::cli`. This binary is a thin CLI over both.
+//! `task_bin::nro` library, the table loader in `task_bin::nro_store`, and the
+//! streaming download and first-line read are shared plumbing in
+//! `task_bin::cli`. This binary is a thin CLI over all three.
 //!
 //! **Every flag is also readable from the environment** (clap's `env` feature,
 //! after a local `.env` is loaded via `dotenvy`), so precedence is
-//! CLI flag → real env → `.env` file → built-in default. The source URL and
-//! request timeout are producer-specific (`NRO_EXTENDED_STATS_URL`,
-//! `NRO_EXTENDED_STATS_TIMEOUT_SECS`); the output directory, base name and
+//! CLI flag → real env → `.env` file → built-in default. The source URL,
+//! request timeout and table-write batch size are producer-specific
+//! (`NRO_EXTENDED_STATS_URL`, `NRO_EXTENDED_STATS_TIMEOUT_SECS`,
+//! `NRO_EXTENDED_STATS_BATCH_SIZE`); the output directory, base name and
 //! run-retention are shared with `nro-enqueue` (`NRO_WORK_DIR`,
 //! `NRO_BASE_NAME`, `NRO_KEEP_DAYS`). A blank value for any flag is an
 //! explicit startup error rather than a silent fallback — unset the variable
 //! to use the default.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -39,15 +55,19 @@ use task_bin::cli::{
     run_or_exit,
 };
 use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
-use task_bin::taskrun;
+use task_bin::nro_store::{self, StoreStats};
+use task_bin::taskrun::{self, RequiredRecorder};
 
 /// How long to wait for the ~57 MB download before giving up.
 const DEFAULT_TIMEOUT_SECS: u64 = 300;
+/// Default number of delegation records buffered per table-write batch.
+const DEFAULT_BATCH_SIZE: usize = 1000;
 /// The `task_runs` task name this binary records under.
 const TASK_NAME: &str = "nro-extended-stats";
 
 /// Download the NRO extended stats file into the work directory, stamping the
-/// file name with the download time.
+/// file name with the download time, and load its records into the NRO
+/// delegation tables.
 ///
 /// The output directory, base name and run-retention are shared with
 /// `nro-enqueue` via the environment (`NRO_WORK_DIR`, `NRO_BASE_NAME`,
@@ -86,9 +106,20 @@ struct Cli {
     )]
     timeout: u64,
 
+    /// Number of delegation records buffered per delegation-table write batch
+    /// (one transaction per batch). Smaller batches hold the write locks for
+    /// less time; larger batches mean fewer round trips.
+    /// Env: `NRO_EXTENDED_STATS_BATCH_SIZE` (1..=1000000).
+    #[arg(
+        long,
+        env = "NRO_EXTENDED_STATS_BATCH_SIZE",
+        default_value_t = DEFAULT_BATCH_SIZE,
+        value_parser = parse_batch_size
+    )]
+    batch_size: usize,
+
     /// Days of this task's own completed/failed run history to keep; older
-    /// terminal runs are pruned at startup. Recording is best-effort: with no
-    /// `DATABASE_URL` configured the binary runs exactly as before.
+    /// terminal runs are pruned at startup.
     /// Shared across the task binaries via `NRO_KEEP_DAYS`.
     #[arg(
         long,
@@ -99,8 +130,8 @@ struct Cli {
     keep_days: u64,
 
     /// Database connection settings (shared across the task binaries).
-    /// Optional here: with no `--database-url` / `DATABASE_URL` the binary runs
-    /// offline and records nothing.
+    /// This binary requires a database, so `--database-url` / `DATABASE_URL`
+    /// must be set.
     #[command(flatten)]
     db_args: DbArgs,
 }
@@ -109,6 +140,11 @@ struct Cli {
 /// (open-ended upper bound, >= 1).
 fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
     parse_bounded(raw, 1u64, None)
+}
+
+/// clap value parser for `--batch-size` / `NRO_EXTENDED_STATS_BATCH_SIZE`.
+fn parse_batch_size(raw: &str) -> Result<usize, String> {
+    parse_bounded(raw, 1usize, Some(1_000_000))
 }
 
 /// clap value parser for `--keep-days` / `NRO_KEEP_DAYS` (open-ended upper).
@@ -125,24 +161,42 @@ fn main() -> ExitCode {
     run_or_exit("nro-extended-stats", || run(&cli))
 }
 
-/// Run the download → guard → atomic-publish pipeline, recording the outcome
-/// in `task_runs` best-effort (a no-op when no database is configured).
+/// Run the download → guard → table-load → publish pipeline, recording the
+/// outcome in `task_runs`.
+///
+/// The database is resolved (and connected) before anything else: the
+/// delegation-table load is this run's primary output, so a missing connection
+/// must fail immediately rather than after a ~57 MB download.
 fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let rec = taskrun::SyncRecorder::begin(TASK_NAME, cli.keep_days, cli.db_args.to_db_config());
-    match publish(cli) {
-        Ok((bytes, out_path, stamp)) => {
+    let db_config = require_db_config(cli)?;
+    let rec = RequiredRecorder::begin(TASK_NAME, cli.keep_days, db_config)?;
+
+    match publish(cli, &rec) {
+        Ok(out) => {
             let detail = serde_json::json!({
-                "bytes": bytes,
-                "path": out_path.display().to_string(),
+                "bytes": out.bytes,
+                "path": out.path.display().to_string(),
                 "url": cli.url,
-                "downloaded": stamp,
+                "downloaded": out.stamp,
+                "snapshot_serial": out.snapshot_serial,
+                "networks_upserted": out.stored.networks_upserted,
+                "asns_upserted": out.stored.asns_upserted,
+                "skipped_serial": out.stored.skipped_serial,
+                "skipped_summary": out.stored.skipped_summary,
+                "skipped_iana": out.stored.skipped_iana,
+                "unparsed": out.stored.unparsed,
+                "batch_size": cli.batch_size,
             })
             .to_string();
             rec.finish(task_runs::TaskRunStatus::Completed, &detail, None);
             println!(
-                "wrote {bytes} bytes to {} (source {}, downloaded {stamp})",
-                out_path.display(),
-                cli.url
+                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges)",
+                out.bytes,
+                out.path.display(),
+                cli.url,
+                out.stamp,
+                out.stored.networks_upserted,
+                out.stored.asns_upserted,
             );
             Ok(())
         }
@@ -157,20 +211,54 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// The download → guard → atomic-publish pipeline proper. Returns the byte
-/// count, the published path and the download stamp so the caller can record
-/// and report them.
-fn publish(cli: &Cli) -> Result<(u64, PathBuf, String), Box<dyn std::error::Error>> {
+/// Resolve the database this binary requires, or the startup error [`run`]
+/// reports.
+///
+/// Factored out of [`run`] (which calls it, rather than duplicating the
+/// logic) so the required-database contract has a single source of truth:
+/// the message the tests assert on is the message the binary prints.
+fn require_db_config(cli: &Cli) -> Result<db::DbConfig, &'static str> {
+    cli.db_args
+        .to_db_config()
+        .ok_or("DATABASE_URL is required (set --database-url or the DATABASE_URL env var)")
+}
+
+/// What one successful run produced, for the run detail and the console report.
+struct Outcome {
+    /// Bytes downloaded.
+    bytes: u64,
+    /// The published snapshot path.
+    path: PathBuf,
+    /// The download stamp (compact UTC).
+    stamp: String,
+    /// The snapshot's NRO serial, if its first record carried one.
+    snapshot_serial: Option<String>,
+    /// The delegation-table write counts.
+    stored: StoreStats,
+}
+
+/// The download → guard → table-load → atomic-publish pipeline proper.
+///
+/// The tables are loaded from the **staged** file before it is renamed into
+/// place, so the rename is the commit point: `nro-enqueue` never discovers a
+/// snapshot whose reference tables were not written.
+fn publish(cli: &Cli, rec: &RequiredRecorder) -> Result<Outcome, Box<dyn std::error::Error>> {
     let client = http_client(Duration::from_secs(cli.timeout))?;
 
     // Stream into a per-process staging file so a failed or rejected download
     // never leaves a corrupt file under the final timestamped name. The
-    // process id keeps concurrent runs from clobbering each other's staging.
+    // process id keeps concurrent runs from clobbering each other's staging,
+    // and `nro::latest_stats_file` ignores `.part` names, so a leftover can
+    // never be mistaken for a published snapshot.
     let staging = cli
         .out_dir
         .join(format!("{}.{}.part", cli.base_name, std::process::id()));
 
-    let outcome = (|| -> Result<u64, Box<dyn std::error::Error>> {
+    // Everything before the commit point: download, format guard, table load.
+    // Any failure discards the staging file, so a persistent failure mode
+    // cannot pile up ~57 MB per run — the diagnosis lives in the `task_runs`
+    // error, not in a leftover artifact.
+    let staged = (|| -> Result<(u64, Option<String>, StoreStats), Box<dyn std::error::Error>> {
         let bytes = download_to_file(&client, &cli.url, &staging)?;
         if bytes == 0 {
             return Err(NroError::EmptyPayload.into());
@@ -178,33 +266,74 @@ fn publish(cli: &Cli) -> Result<(u64, PathBuf, String), Box<dyn std::error::Erro
         // Guard against a truncated or wrong download before publishing.
         let first_line = read_first_line(&staging)?;
         nro::validate_first_line(&first_line)?;
-        Ok(bytes)
+        let snapshot_serial = nro::serial_of(&first_line).map(str::to_string);
+        // The load `block_on`s the recorder's runtime, which is deliberately
+        // *not* entered during the blocking download above (a nested runtime
+        // would panic).
+        let stored = load_tables(&staging, snapshot_serial.as_deref(), cli.batch_size, rec)?;
+        Ok((bytes, snapshot_serial, stored))
     })();
 
-    if outcome.is_err() {
-        let _ = std::fs::remove_file(&staging);
-    }
-    let bytes = outcome?;
+    let (bytes, snapshot_serial, stored) = match staged {
+        Ok(ok) => ok,
+        Err(err) => {
+            let _ = std::fs::remove_file(&staging);
+            return Err(err);
+        }
+    };
 
     // Stamp with the completion time and publish atomically.
     let when = chrono::Utc::now();
     let out_path = nro::default_output_path(&cli.out_dir, &cli.base_name, when);
-    std::fs::rename(&staging, &out_path)?;
+    if let Err(err) = std::fs::rename(&staging, &out_path) {
+        let _ = std::fs::remove_file(&staging);
+        return Err(err.into());
+    }
 
-    Ok((bytes, out_path, when.format(STAMP_FORMAT).to_string()))
+    Ok(Outcome {
+        bytes,
+        path: out_path,
+        stamp: when.format(STAMP_FORMAT).to_string(),
+        snapshot_serial,
+        stored,
+    })
+}
+
+/// Stream `path` into the NRO delegation tables on the recorder's runtime.
+///
+/// A failure here propagates: the run is reported failed and nothing is
+/// published, so the queue can never advance past the reference data.
+fn load_tables(
+    path: &Path,
+    snapshot_serial: Option<&str>,
+    batch_size: usize,
+    rec: &RequiredRecorder,
+) -> Result<StoreStats, Box<dyn std::error::Error>> {
+    // A larger buffer keeps the read-syscall count low over the ~57 MB stream.
+    let file = std::fs::File::open(path)?;
+    let reader = std::io::BufReader::with_capacity(256 * 1024, file);
+    Ok(rec.block_on(nro_store::store_stats(
+        rec.db(),
+        reader,
+        snapshot_serial,
+        batch_size,
+    ))?)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every env var the CLI reads through clap's `env` feature.
-    const ENV_KEYS: [&str; 5] = [
+    /// Every env var this binary reads through clap's `env` feature, including
+    /// the shared `DATABASE_URL` the required-database check consumes.
+    const ENV_KEYS: [&str; 7] = [
         "NRO_WORK_DIR",
         "NRO_BASE_NAME",
         "NRO_EXTENDED_STATS_URL",
         "NRO_EXTENDED_STATS_TIMEOUT_SECS",
+        "NRO_EXTENDED_STATS_BATCH_SIZE",
         "NRO_KEEP_DAYS",
+        "DATABASE_URL",
     ];
 
     /// Clear every env var this binary reads. Each env-touching test calls this
@@ -236,6 +365,7 @@ mod tests {
         set_env(&[
             ("NRO_EXTENDED_STATS_URL", "https://mirror.example/stats"),
             ("NRO_EXTENDED_STATS_TIMEOUT_SECS", "120"),
+            ("NRO_EXTENDED_STATS_BATCH_SIZE", "250"),
             ("NRO_WORK_DIR", "/tmp/nro-out"),
             ("NRO_BASE_NAME", "custom-stats"),
             ("NRO_KEEP_DAYS", "7"),
@@ -245,6 +375,7 @@ mod tests {
         // THEN the values come from the environment
         assert_eq!(cli.url, "https://mirror.example/stats");
         assert_eq!(cli.timeout, 120);
+        assert_eq!(cli.batch_size, 250);
         assert_eq!(cli.out_dir, PathBuf::from("/tmp/nro-out"));
         assert_eq!(cli.base_name, "custom-stats");
         assert_eq!(cli.keep_days, 7);
@@ -254,11 +385,22 @@ mod tests {
     #[serial_test::serial(env)]
     fn cli_flags_override_env() {
         // GIVEN an env timeout and a conflicting CLI flag
-        set_env(&[("NRO_EXTENDED_STATS_TIMEOUT_SECS", "120")]);
-        // WHEN parsing with an explicit flag
-        let cli = Cli::try_parse_from(["nro-extended-stats", "--timeout", "45"]).expect("parse");
+        set_env(&[
+            ("NRO_EXTENDED_STATS_TIMEOUT_SECS", "120"),
+            ("NRO_EXTENDED_STATS_BATCH_SIZE", "250"),
+        ]);
+        // WHEN parsing with explicit flags
+        let cli = Cli::try_parse_from([
+            "nro-extended-stats",
+            "--timeout",
+            "45",
+            "--batch-size",
+            "999",
+        ])
+        .expect("parse");
         // THEN the CLI wins (clap's env precedence)
         assert_eq!(cli.timeout, 45);
+        assert_eq!(cli.batch_size, 999);
     }
 
     #[test]
@@ -271,6 +413,7 @@ mod tests {
         // THEN the built-in defaults hold
         assert_eq!(cli.url, NRO_EXTENDED_STATS_URL);
         assert_eq!(cli.timeout, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(cli.batch_size, DEFAULT_BATCH_SIZE);
         assert_eq!(cli.out_dir, PathBuf::from("work"));
         assert_eq!(cli.base_name, NRO_BASE_NAME);
         assert_eq!(cli.keep_days, taskrun::DEFAULT_KEEP_DAYS);
@@ -279,16 +422,19 @@ mod tests {
     #[test]
     #[serial_test::serial(env)]
     fn padded_env_values_are_trimmed() {
-        // GIVEN padded url and timeout env values (clap does not trim env)
+        // GIVEN padded url, timeout and batch-size env values (clap does not
+        // trim env)
         set_env(&[
             ("NRO_EXTENDED_STATS_URL", "  https://example.test/stats  "),
             ("NRO_EXTENDED_STATS_TIMEOUT_SECS", " 90 "),
+            ("NRO_EXTENDED_STATS_BATCH_SIZE", " 500 "),
         ]);
         // WHEN parsing
         let cli = Cli::try_parse_from(["nro-extended-stats"]).expect("parse");
         // THEN the parsers trim the padding
         assert_eq!(cli.url, "https://example.test/stats");
         assert_eq!(cli.timeout, 90);
+        assert_eq!(cli.batch_size, 500);
     }
 
     #[test]
@@ -325,5 +471,70 @@ mod tests {
         // THEN the bounded parser rejects it
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         assert!(err.to_string().contains("below minimum"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_batch_size_env_is_rejected() {
+        // GIVEN a blank NRO_EXTENDED_STATS_BATCH_SIZE
+        set_env(&[("NRO_EXTENDED_STATS_BATCH_SIZE", "")]);
+        // WHEN parsing
+        let err =
+            Cli::try_parse_from(["nro-extended-stats"]).expect_err("blank batch size must fail");
+        // THEN it is rejected rather than silently defaulting
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn out_of_range_batch_size_env_is_rejected() {
+        // GIVEN an over-max NRO_EXTENDED_STATS_BATCH_SIZE
+        set_env(&[("NRO_EXTENDED_STATS_BATCH_SIZE", "2000000")]);
+        // WHEN parsing
+        let err =
+            Cli::try_parse_from(["nro-extended-stats"]).expect_err("over max batch size must fail");
+        // THEN the bounded parser rejects it
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("above maximum"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn missing_database_url_is_reported_as_required() {
+        // GIVEN no connection string anywhere (this binary used to run offline)
+        clear_env();
+        let cli = Cli::try_parse_from(["nro-extended-stats"]).expect("parse");
+        // WHEN the run resolves its database — the same function `run` calls
+        // before it spends the download
+        // THEN a missing DATABASE_URL is the required-database error
+        let err = require_db_config(&cli).expect_err("missing DATABASE_URL must fail");
+        assert!(err.contains("DATABASE_URL is required"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn database_url_is_resolved_from_the_shared_db_args() {
+        // GIVEN a connection string via the shared DbArgs env
+        set_env(&[("DATABASE_URL", "postgres://h/db")]);
+        let cli = Cli::try_parse_from(["nro-extended-stats"]).expect("parse");
+        // WHEN the run resolves its database
+        let config = require_db_config(&cli).expect("db config");
+        // THEN it comes from the shared flags, unchanged
+        assert_eq!(config.url, "postgres://h/db");
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn an_explicit_database_url_flag_satisfies_the_requirement() {
+        // GIVEN no env connection string but an explicit flag
+        clear_env();
+        let cli =
+            Cli::try_parse_from(["nro-extended-stats", "--database-url", "postgres://flag/db"])
+                .expect("parse");
+        // WHEN the run resolves its database
+        let config = require_db_config(&cli).expect("db config");
+        // THEN the flag satisfies the required-database contract
+        assert_eq!(config.url, "postgres://flag/db");
     }
 }

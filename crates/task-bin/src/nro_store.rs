@@ -1,0 +1,306 @@
+//! Producer-side loader for the NRO delegation tables
+//! (`nro_ip_networks` / `nro_asn_allocations`, see [`db::nro`]).
+//!
+//! This is the half of the old `nro-enqueue` pipeline that populates the
+//! reference tables, split out so the **producer** binary
+//! (`nro-extended-stats`) owns it: every snapshot it downloads is UPSERTed
+//! into the delegation tables as part of the same run, independently of
+//! whether any dequeue worker is idle. `nro-enqueue` keeps only the queue.
+//!
+//! Design notes:
+//! - **Latest-state UPSERT.** Rows key on `network` / `(registry, asn_start)`,
+//!   so re-loading a snapshot refreshes rows in place and a load is idempotent:
+//!   a failed run can simply be re-run against the same artifact.
+//!   `snapshot_serial` records which snapshot last wrote each row.
+//! - **Batched transactions, per-batch atomicity only.** Persistable records
+//!   are buffered and flushed every `batch_size` records (plus a final
+//!   flush), one transaction per flush. Short transactions keep the write
+//!   locks off the gateway's readers; the batch size is the tuning knob if
+//!   contention ever shows up. A full feed is therefore ~800 independent
+//!   commits: a reader during a load sees some rows at snapshot *N* and
+//!   others at *N-1* until the run finishes. Each row is individually
+//!   whole (never half-written) and the mixed `snapshot_serial` values make
+//!   the window diagnosable, which is acceptable for daily reference data —
+//!   but there is no whole-load atomicity, and no tombstones: a delegation
+//!   dropped from the feed keeps its last-known row rather than being deleted.
+//! - **Unparsed lines are counted, never silent.** A line that is neither a
+//!   skipped record nor a parseable delegation is tallied in
+//!   [`StoreStats::unparsed`], so an upstream format change surfaces in the
+//!   run detail instead of quietly loading nothing.
+//! - **No idle gate.** The reference tables are cheap latest-state data, not
+//!   the rate-limited resource, so they always advance to the newest
+//!   snapshot — including when every `nro-dequeue` worker is still draining
+//!   (where the old combined enqueue would have refused and stalled them).
+
+use std::io::BufRead;
+
+use thiserror::Error;
+
+use db::{Db, nro};
+
+use crate::nro::{
+    DelegationRecord, is_iana_line, is_serial_line, is_summary_line, parse_delegation_line,
+};
+
+/// Counts produced by one [`store_stats`] pass over a stats stream.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StoreStats {
+    /// IP network rows UPSERTed into `nro_ip_networks` (inserted or updated).
+    pub networks_upserted: usize,
+    /// ASN allocation rows UPSERTed into `nro_asn_allocations` (inserted or
+    /// updated).
+    pub asns_upserted: usize,
+    /// NRO serial records skipped.
+    pub skipped_serial: usize,
+    /// Aggregate summary records skipped.
+    pub skipped_summary: usize,
+    /// IANA reserved records skipped.
+    pub skipped_iana: usize,
+    /// Lines that are neither skipped nor a parseable delegation record.
+    pub unparsed: usize,
+}
+
+/// Errors that abort a [`store_stats`] pass.
+#[derive(Debug, Error)]
+pub enum StoreError {
+    /// The stats stream could not be read.
+    #[error("read error: {0}")]
+    Read(#[from] std::io::Error),
+    /// A delegation-table transaction failed.
+    #[error("database error: {0}")]
+    Db(#[from] db::DbError),
+}
+
+/// What a single stream line contributes to the load.
+///
+/// Splitting the classification out keeps [`store_stats`] a thin accumulate-
+/// and-flush loop and makes the line routing testable without a database.
+#[derive(Debug, PartialEq, Eq)]
+enum LineKind {
+    /// Blank or whitespace-only: contributes nothing.
+    Blank,
+    /// The NRO serial record that opens the file.
+    Serial,
+    /// An NRO aggregate-summary record.
+    Summary,
+    /// An IANA reserved-resource record.
+    Iana,
+    /// A persistable delegation record.
+    Record(DelegationRecord),
+    /// Neither skipped nor parseable — a malformed line or a feed-format change.
+    Unparsed,
+}
+
+/// Route one stream line to its [`LineKind`].
+fn classify(line: &str) -> LineKind {
+    if line.trim().is_empty() {
+        return LineKind::Blank;
+    }
+    if is_serial_line(line) {
+        return LineKind::Serial;
+    }
+    if is_summary_line(line) {
+        return LineKind::Summary;
+    }
+    if is_iana_line(line) {
+        return LineKind::Iana;
+    }
+    match parse_delegation_line(line) {
+        Some(record) => LineKind::Record(record),
+        None => LineKind::Unparsed,
+    }
+}
+
+/// Read `reader` line by line and UPSERT every delegation record into the NRO
+/// delegation tables.
+///
+/// Skipped lines (serial / summary / IANA) are counted and ignored; unparseable
+/// lines are counted as [`StoreStats::unparsed`]. Everything else is buffered
+/// and flushed every `batch_size` records (plus a final flush for the
+/// remainder), each flush being one transaction that writes both tables.
+///
+/// `snapshot_serial` is recorded as provenance on every row written; pass the
+/// NRO serial from the file's opening record (see
+/// [`crate::nro::serial_of`](crate::nro::serial_of)).
+///
+/// # Errors
+///
+/// [`StoreError::Read`] when the stream cannot be read, [`StoreError::Db`]
+/// when a batch transaction fails.
+pub async fn store_stats<R: BufRead>(
+    db: &Db,
+    reader: R,
+    snapshot_serial: Option<&str>,
+    batch_size: usize,
+) -> Result<StoreStats, StoreError> {
+    // Guard against a zero batch size (the CLI already rejects it, but this
+    // function is public): a zero would flush one record at a time.
+    let batch_size = batch_size.max(1);
+    let mut stats = StoreStats::default();
+
+    // Owned buffers for the current batch, cleared together at each flush.
+    let mut ip_rows: Vec<nro::NewIpNetwork> = Vec::new();
+    let mut asn_rows: Vec<nro::NewAsnAllocation> = Vec::new();
+    // Persistable records seen since the last flush. The boundary is this
+    // counter rather than either row buffer's length because one IPv4 record
+    // can decompose into several network rows, so neither buffer tracks the
+    // record count — a buffer-length boundary would make the flush cadence
+    // depend on how the stream's records happen to decompose.
+    let mut batched: usize = 0;
+
+    for line in reader.lines() {
+        let line = line?;
+        match classify(&line) {
+            LineKind::Blank => continue,
+            LineKind::Serial => {
+                stats.skipped_serial += 1;
+                continue;
+            }
+            LineKind::Summary => {
+                stats.skipped_summary += 1;
+                continue;
+            }
+            LineKind::Iana => {
+                stats.skipped_iana += 1;
+                continue;
+            }
+            LineKind::Unparsed => {
+                stats.unparsed += 1;
+                continue;
+            }
+            LineKind::Record(DelegationRecord::Ip {
+                registry,
+                cc,
+                nets,
+                record_date,
+                status,
+                reg_id,
+                record_count,
+            }) => {
+                // A non-CIDR IPv4 record arrives already decomposed into its
+                // canonical blocks; every block carries the original host count
+                // so the rows tie back to one source record.
+                for net in nets {
+                    ip_rows.push(nro::NewIpNetwork {
+                        registry,
+                        reg_id: reg_id.clone(),
+                        network: net,
+                        cc: cc.clone(),
+                        status: status.clone(),
+                        record_date,
+                        record_count,
+                        snapshot_serial: snapshot_serial.map(str::to_string),
+                    });
+                }
+            }
+            LineKind::Record(DelegationRecord::Asn {
+                registry,
+                cc,
+                start,
+                end,
+                record_date,
+                status,
+                reg_id,
+            }) => {
+                asn_rows.push(nro::NewAsnAllocation {
+                    registry,
+                    reg_id,
+                    asn_start: start,
+                    asn_end: end,
+                    cc,
+                    status,
+                    record_date,
+                    snapshot_serial: snapshot_serial.map(str::to_string),
+                });
+            }
+        }
+
+        batched += 1;
+        if batched >= batch_size {
+            flush(db, &ip_rows, &asn_rows, &mut stats).await?;
+            ip_rows.clear();
+            asn_rows.clear();
+            batched = 0;
+        }
+    }
+    flush(db, &ip_rows, &asn_rows, &mut stats).await?;
+    Ok(stats)
+}
+
+/// UPSERT the buffered rows in one transaction and fold the counts into `stats`.
+async fn flush(
+    db: &Db,
+    ip_rows: &[nro::NewIpNetwork],
+    asn_rows: &[nro::NewAsnAllocation],
+    stats: &mut StoreStats,
+) -> Result<(), StoreError> {
+    if ip_rows.is_empty() && asn_rows.is_empty() {
+        return Ok(());
+    }
+    // `begin`/`commit` speak raw `sqlx::Error`; fold them into the crate's
+    // `DbError` so the `?` converts to `StoreError::Db` like the rest.
+    let mut tx = db
+        .pool()
+        .begin()
+        .await
+        .map_err(|e| StoreError::Db(e.into()))?;
+    let networks = nro::upsert_ip_networks_tx(&mut tx, ip_rows).await?;
+    let asns = nro::upsert_asn_allocations_tx(&mut tx, asn_rows).await?;
+    tx.commit().await.map_err(|e| StoreError::Db(e.into()))?;
+
+    stats.networks_upserted += networks as usize;
+    stats.asns_upserted += asns as usize;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classify_routes_blank_lines() {
+        // GIVEN empty and whitespace-only lines
+        // WHEN classified
+        // THEN they are Blank (and contribute nothing)
+        assert_eq!(classify(""), LineKind::Blank);
+        assert_eq!(classify("   "), LineKind::Blank);
+        assert_eq!(classify("\t "), LineKind::Blank);
+    }
+
+    #[test]
+    fn classify_routes_skipped_record_kinds() {
+        // GIVEN the serial / summary / IANA record kinds
+        // WHEN classified
+        // THEN each lands in its own skip bucket
+        assert_eq!(
+            classify("2|nro|20261108|775178|19821213|20261108|+0000"),
+            LineKind::Serial
+        );
+        assert_eq!(classify("nro|*|asn|*|117676|summary"), LineKind::Summary);
+        assert_eq!(
+            classify("iana|ZZ|asn|0|1|20140311|reserved|ietf|iana"),
+            LineKind::Iana
+        );
+    }
+
+    #[test]
+    fn classify_routes_a_delegation_record() {
+        // GIVEN a real RIR delegation line
+        // WHEN classified
+        // THEN it carries the parsed record
+        let line = "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|A91872ED|e-stats";
+        assert!(matches!(classify(line), LineKind::Record(_)));
+    }
+
+    #[test]
+    fn classify_flags_unparseable_and_unknown_registry_lines() {
+        // GIVEN a truncated line and one whose registry is not a known RIR
+        // WHEN classified
+        // THEN both are Unparsed rather than silently dropped
+        assert_eq!(classify("arin|US|ipv4"), LineKind::Unparsed);
+        assert_eq!(
+            classify("badreg|US|ipv4|1.0.0.0|256|20010101|assigned|x|e-stats"),
+            LineKind::Unparsed
+        );
+    }
+}

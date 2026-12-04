@@ -235,9 +235,10 @@ embedded migrations on connect. Modules:
 The CLI / task binaries that drive the data pipeline (all configured via clap's
 `env` feature + `dotenvy`):
 
-- `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs
+- `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs (queue only)
 - `nro-dequeue` — persistent per-registry dequeue worker (see Docker)
-- `nro-extended-stats` — producer: download NRO extended stats and persist them
+- `nro-extended-stats` — producer: download the NRO extended stats file and
+  load it into the delegation tables (`nro_ip_networks` / `nro_asn_allocations`)
 - `psl-extract` — download and extract the PSL / IANA RDAP TLD sets
 - `db-migrate` — apply pending sqlx migrations and exit (the deploy's schema step)
 
@@ -315,7 +316,10 @@ docker run -d --env-file .env \
 ```
 
 The default crontab (`docker/crontab`, baked in at `/app/crontab`) runs the
-three jobs daily at 01:00/02:00/03:00 UTC. Jobs inherit the container
+three jobs daily: the NRO producer at 01:00 UTC, the enqueue at 02:00 and the
+PSL extract at 03:00 — the producer runs first so the delegation tables and
+the queue both carry the newest snapshot by the time the enqueue reads it.
+Jobs inherit the container
 environment (`DATABASE_URL`, `RUST_LOG`, ...) and their output goes to the
 container's stdout. Override the schedule without rebuilding by bind-mounting
 your own file:
@@ -366,7 +370,9 @@ sits `running` past its lease where a peer could re-claim it.
 **Enqueue gating.** `nro-enqueue` reads each RIR worker's idle state and only
 enqueues to registries whose worker is idle (a still-draining RIR's records are
 skipped so its queue never doubles); it refuses (exits non-zero) only when no
-registry is idle. `--force` enqueues to every registry regardless.
+registry is idle. `--force` enqueues to every registry regardless. The
+delegation tables are **not** this binary's concern — the producer keeps them
+current, so a refused enqueue never stalls the reference data.
 
 **Enqueue configuration.** Every `nro-enqueue` flag is also readable from the
 environment (clap's `env` feature, with a local `.env` loaded first via
@@ -382,12 +388,24 @@ than a silent fallback — unset the variable to use the default.
 
 **Producer configuration.** `nro-extended-stats` is configured the same way
 (clap `env` + `dotenvy`, same precedence). Its producer-specific vars are
-`NRO_EXTENDED_STATS_URL` (the source file URL) and
-`NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`); the output
-directory, base name and run-retention are the shared `NRO_WORK_DIR`,
-`NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one `.env` points the producer and the
-consumer at the same snapshot directory. As with the enqueue binary, a blank
-value for any flag is rejected rather than silently defaulted.
+`NRO_EXTENDED_STATS_URL` (the source file URL),
+`NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`) and
+`NRO_EXTENDED_STATS_BATCH_SIZE` (delegation records per delegation-table write
+transaction, 1..=1000000, default 1000 — smaller batches hold the write locks
+for less time); the output directory, base name and run-retention are the
+shared `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one `.env`
+points the producer and the consumer at the same snapshot directory. As with
+the enqueue binary, a blank value for any flag is rejected rather than silently
+defaulted.
+
+The producer **requires** a database: it downloads the file, validates it,
+UPSERTs the parsed records into `nro_ip_networks` / `nro_asn_allocations`, and
+only then renames the staged file to its final timestamped name. The rename is
+the commit point, so a failed download or a failed table load never leaves a
+snapshot whose reference tables are missing, and the run exits non-zero.
+Because the load is an idempotent UPSERT keyed on `network` /
+`(registry, asn_start)`, re-running a failed snapshot converges rather than
+duplicating rows.
 
 **PSL extract configuration.** `psl-extract` is configured the same way
 (clap `env` + `dotenvy`, same precedence), but under its own self-contained
@@ -416,11 +434,12 @@ string is `--database-url` / `DATABASE_URL`; the pool knobs are
 `DB_ACQUIRE_TIMEOUT_SECS`, `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS` and
 `--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400) — all under the
 same clap `env` + `dotenvy` precedence as the other flags. `nro-enqueue`,
-`nro-dequeue` and `db-migrate` require a connection string and fail without one;
-the sync binaries `psl-extract` and `nro-extended-stats` treat an unset
-`DATABASE_URL` as "run offline, record nothing". As with the other flags, a blank
-value is rejected rather than silently defaulted — unset the variable to go
-offline.
+`nro-dequeue`, `nro-extended-stats` and `db-migrate` require a connection
+string and fail without one (the producer's real work is the delegation-table
+load, so it fails before downloading rather than writing nothing); only the
+sync binary `psl-extract` treats an unset `DATABASE_URL` as "run offline,
+record nothing". As with the other flags, a blank value is rejected rather
+than silently defaulted — unset the variable to go offline.
 
 ## Vendored assets
 
