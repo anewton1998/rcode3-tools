@@ -33,6 +33,22 @@ run-dns:
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools
 
+# ---- task binaries -----------------------------------------------------
+#
+# One-shot pipeline binaries (the same ones the cron container runs). They
+# read DATABASE_URL and their knobs from `.env` / the environment, so have
+# a `.env` in place or the vars exported. Extra flags pass through after
+# the recipe name, e.g.
+#   just queue-purge --keep-days 14 --topic nro-delegations/arin
+
+# Purge terminal (done/failed) queue jobs older than the retention window (default 7 days); active pending/running jobs are never touched.
+queue-purge *ARGS:
+    cargo run -q -p task-bin --bin queue-purge -- {{ARGS}}
+
+# Dry-run the queue purge: report what would be deleted, delete nothing.
+queue-purge-dry *ARGS:
+    cargo run -q -p task-bin --bin queue-purge -- --dry-run {{ARGS}}
+
 # ---- quality gates -------------------------------------------------------
 
 # Build the whole workspace.
