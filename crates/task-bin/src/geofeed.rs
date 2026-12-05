@@ -20,6 +20,12 @@
 //!   affects the entry counts.
 //! - Each remaining line is RFC 4180 CSV of the form
 //!   `ip_prefix,alpha2code,region,city,postal_code`.
+//!   - Every field is trimmed of leading and trailing whitespace before it is
+//!     validated or stored, so the rule and the persisted value see the same
+//!     bytes. The trim is Unicode `str::trim`, so a stray non-breaking space
+//!     reads as absent too. It runs after CSV unquoting, so a quoted
+//!     `"  City  "` is trimmed as well — quoting cannot preserve edge
+//!     whitespace.
 //!   - `ip_prefix` (field 0) is REQUIRED: a bare IPv4/IPv6 address, or a CIDR
 //!     network when it contains `/`. Unlike Appendix A, a non-canonical CIDR
 //!     (host bits set, e.g. `192.0.2.5/24`) is **accepted** — canonicality is
@@ -393,11 +399,34 @@ fn is_valid_region(s: &str) -> bool {
     }
 }
 
-/// Parse a single CSV line into its fields (RFC 4180 quoting). `None` if the
-/// line cannot be parsed as CSV (e.g. an unbalanced quote).
+/// Parse a single CSV line into its fields (RFC 4180 quoting), with every
+/// field's leading and trailing Unicode whitespace removed.
+///
+/// The trim belongs here rather than at each field's own validation site so the
+/// value a rule is checked against is the value that gets stored. Without it,
+/// `US-CA ` passes the region rule (its pre-dash segment is still a clean
+/// `US`) yet lands in the database as a value distinct from `US-CA`, and a
+/// leading space turns an otherwise valid `US-CA` into a three-byte prefix
+/// that fails. Trimming at the field boundary removes both failure modes at
+/// once.
+///
+/// It also makes a whitespace-only optional field read as absent, which is
+/// what a publisher who types a space instead of leaving the field blank
+/// means — rather than rejecting the whole line over it.
+///
+/// "Whitespace" is Unicode `str::trim`, not ASCII-only: this is the
+/// `StringRecord` path, where a non-breaking space or an ideographic space is
+/// whitespace too. csv's narrower ASCII-only `ByteRecord::trim` would be the
+/// inconsistent alternative here.
+///
+/// `None` if the line cannot be parsed as CSV (e.g. an unbalanced quote).
 fn parse_csv_line(line: &str) -> Option<Vec<String>> {
     let mut reader = csv::ReaderBuilder::new()
         .has_headers(false)
+        // `Fields` rather than `All`: this reader never reads headers, so
+        // naming the field-only variant states the intent instead of leaning
+        // on the two being equivalent here.
+        .trim(csv::Trim::Fields)
         .from_reader(line.as_bytes());
     let result = reader.records().next()?;
     let record = result.ok()?;
@@ -661,6 +690,89 @@ mod tests {
         assert_eq!(ok.valid_entries, 1);
         assert_eq!(bad.invalid_entries, 1);
         assert_eq!(bad.failures[0].field, "region");
+    }
+
+    #[test]
+    fn padded_fields_are_trimmed_before_validation() {
+        // GIVEN a line padded with spaces around every field
+        let report = validate(" 192.0.2.1 , US , US-CA , Somewhere , 12345 \n");
+        // THEN the line is valid and every stored field is the trimmed value:
+        // the rule and the persisted value see the same bytes
+        assert_eq!(report.valid_entries, 1);
+        assert!(report.failures.is_empty());
+        let e = &report.entries[0];
+        assert_eq!(e.alpha2code, "US");
+        assert_eq!(e.region, "US-CA");
+        assert_eq!(e.city, "Somewhere");
+        assert_eq!(e.postal_code, "12345");
+    }
+
+    #[test]
+    fn padded_region_neither_fails_nor_splits_the_value() {
+        // GIVEN the two shapes that used to be broken: a trailing space that
+        // validated but stored dirty, and a leading space that failed outright
+        let trailing = validate("192.0.2.1,US,US-CA ,,\n");
+        let leading = validate("192.0.2.1,US, US-CA,,\n");
+        // THEN both are valid and both store the identical clean value, so a
+        // publisher's padding can no longer make one province look like two
+        assert_eq!(trailing.valid_entries, 1);
+        assert_eq!(leading.valid_entries, 1);
+        assert_eq!(trailing.entries[0].region, "US-CA");
+        assert_eq!(leading.entries[0].region, "US-CA");
+    }
+
+    #[test]
+    fn whitespace_only_optional_field_reads_as_absent() {
+        // GIVEN each validated optional field holding a space rather than
+        // being left blank
+        let region = validate("192.0.2.1,US, ,,\n");
+        let alpha2 = validate("192.0.2.1, ,,,\n");
+        // THEN both lines are valid with that field simply absent, rather
+        // than the whole line being rejected over a typographical space
+        assert_eq!(region.valid_entries, 1);
+        assert!(region.failures.is_empty());
+        assert_eq!(region.entries[0].region, "");
+        // AND the same holds for the other validated field, so the two
+        // optional fields cannot diverge
+        assert_eq!(alpha2.valid_entries, 1);
+        assert!(alpha2.failures.is_empty());
+        assert_eq!(alpha2.entries[0].alpha2code, "");
+    }
+
+    #[test]
+    fn unicode_whitespace_is_whitespace() {
+        // GIVEN a region padded with non-breaking spaces (U+00A0), which an
+        // ASCII-only byte trim would leave alone
+        let report = validate("192.0.2.1,US,\u{a0}US-CA\u{a0},,\n");
+        // THEN it trims like any other space: this is the Unicode
+        // `StringRecord` path, and the padded value is the clean one
+        assert_eq!(report.valid_entries, 1);
+        assert!(report.failures.is_empty());
+        assert_eq!(report.entries[0].region, "US-CA");
+    }
+
+    #[test]
+    fn trimming_does_not_excuse_a_malformed_region() {
+        // GIVEN regions whose interior is wrong, which edge-trimming cannot
+        // rescue
+        let space_for_dash = validate("192.0.2.1,US,US CA,,\n");
+        let padded_three_letter = validate("192.0.2.1,US, USA-CA ,,\n");
+        // THEN both are still rejected — the trim normalises the edges, it
+        // does not turn a bad code into a good one
+        assert_eq!(space_for_dash.invalid_entries, 1);
+        assert_eq!(space_for_dash.failures[0].field, "region");
+        assert_eq!(padded_three_letter.invalid_entries, 1);
+        assert_eq!(padded_three_letter.failures[0].field, "region");
+    }
+
+    #[test]
+    fn quoted_field_edge_whitespace_is_trimmed_too() {
+        // GIVEN a quoted city padded with spaces. The trim runs after
+        // unquoting, so quoting deliberately cannot shield edge whitespace.
+        let report = validate("192.0.2.1,US,,\"  Somewhere  \",\n");
+        // THEN the stored city is clean, while the interior space is kept
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].city, "Somewhere");
     }
 
     #[test]
