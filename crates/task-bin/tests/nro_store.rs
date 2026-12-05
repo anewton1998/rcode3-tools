@@ -10,9 +10,11 @@
 //! always `Skipped(IncompleteFeed)`; the sweep tests use the `feed` /
 //! `feed_only` generators, which cover every registry on purpose.
 
+use std::collections::HashMap;
+
 use db::results::{Registry, all_registries};
 use task_bin::nro_store::{
-    self, MAX_STALE_DELETION_RATIO, SkipReason, StoreError, StoreStats, SweepOutcome,
+    self, MAX_STALE_DELETION_RATIO, RegistryStats, SkipReason, StoreError, StoreStats, SweepOutcome,
 };
 
 /// [`nro_store::store_stats`] called with the production default deletion
@@ -68,6 +70,30 @@ async fn store_populates_the_delegation_tables() {
         .await
         .expect("store");
     // THEN two networks and one ASN range were written, the rest skipped
+    let mut expected_by_registry = HashMap::new();
+    expected_by_registry.insert(
+        Registry::Apnic,
+        RegistryStats {
+            ip_records: 1,
+            ipv4_rows: 1,
+            ..Default::default()
+        },
+    );
+    expected_by_registry.insert(
+        Registry::Ripencc,
+        RegistryStats {
+            ip_records: 1,
+            ipv6_rows: 1,
+            ..Default::default()
+        },
+    );
+    expected_by_registry.insert(
+        Registry::Arin,
+        RegistryStats {
+            asn_records: 1,
+            ..Default::default()
+        },
+    );
     assert_eq!(
         stats,
         StoreStats {
@@ -80,6 +106,8 @@ async fn store_populates_the_delegation_tables() {
             // FIXTURE covers three RIRs, so the completeness guard holds the
             // sweep back rather than deleting the other two registries' rows.
             sweep: SweepOutcome::Skipped(SkipReason::IncompleteFeed),
+            by_registry: expected_by_registry,
+            unknown_unparsed: 0,
         }
     );
     // AND the network is queryable by containment with the org + serial
@@ -194,6 +222,209 @@ apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|APNIC-ORG|e-stats\n";
     assert_eq!(stats.unparsed, 2);
     assert_eq!(stats.networks_upserted, 1);
     assert_eq!(db::nro::count_ip_networks(&ctx.db).await.expect("count"), 1);
+}
+
+/// Assert the per-registry breakdown reconciles with the flat counters for a
+/// well-formed feed: every row counted corresponds to exactly one row
+/// written, and every unparsed line is attributed either to a registry or
+/// to the unknown bucket.
+///
+/// The pushed-vs-written divergence `StoreStats::by_registry` documents
+/// cannot show up in these fixtures because none carries duplicate conflict
+/// keys; `duplicate_lines_in_one_batch_push_more_rows_than_the_tables_hold`
+/// pins that case separately.
+fn assert_registry_totals_match_flat(stats: &StoreStats) {
+    let v4: usize = stats.by_registry.values().map(|s| s.ipv4_rows).sum();
+    let v6: usize = stats.by_registry.values().map(|s| s.ipv6_rows).sum();
+    let asns: usize = stats.by_registry.values().map(|s| s.asn_records).sum();
+    let unparsed: usize = stats.by_registry.values().map(|s| s.unparsed).sum();
+    assert_eq!(
+        v4 + v6,
+        stats.networks_upserted,
+        "per-registry network rows must sum to the flat network count"
+    );
+    assert_eq!(
+        asns, stats.asns_upserted,
+        "per-registry asn rows must sum to the flat asn count"
+    );
+    assert_eq!(
+        unparsed + stats.unknown_unparsed,
+        stats.unparsed,
+        "every unparsed line must be attributed to a registry or to unknown"
+    );
+}
+
+#[tokio::test]
+async fn the_per_registry_breakdown_splits_every_rir() {
+    // GIVEN a feed covering all five RIRs with two networks and two ASNs each
+    let ctx = db::testutil::fresh_db().await;
+    // WHEN loaded
+    let stats = store(&ctx.db, feed(2, &[]).as_bytes(), Some("1"), 50)
+        .await
+        .expect("store");
+    // THEN every registry reports the same share, split by resource type
+    let expected = all_registries()
+        .into_iter()
+        .map(|registry| {
+            (
+                registry,
+                RegistryStats {
+                    ip_records: 2,
+                    ipv4_rows: 2,
+                    ipv6_rows: 0,
+                    asn_records: 2,
+                    unparsed: 0,
+                },
+            )
+        })
+        .collect::<HashMap<_, _>>();
+    assert_eq!(stats.by_registry, expected);
+    assert_eq!(stats.unknown_unparsed, 0);
+    assert_registry_totals_match_flat(&stats);
+}
+
+#[tokio::test]
+async fn a_decomposed_record_counts_its_rows_under_its_registry() {
+    // GIVEN one non-CIDR IPv4 record from ripe
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "ripencc|US|ipv4|13.120.0.0|196608|19860425|assigned|RIPE-ORG|e-stats\n";
+    // WHEN loaded
+    let stats = store(&ctx.db, stream.as_bytes(), Some("1"), 4)
+        .await
+        .expect("store");
+    // THEN the feed said one record and the tables got many rows, all under
+    // the one registry that minted it
+    let ripe = stats
+        .by_registry
+        .get(&Registry::Ripencc)
+        .copied()
+        .expect("ripe counted");
+    assert_eq!(ripe.ip_records, 1, "one source record");
+    assert!(
+        ripe.ipv4_rows > 1,
+        "the non-CIDR record should decompose into >1 row, got {}",
+        ripe.ipv4_rows
+    );
+    assert_eq!(ripe.ipv6_rows, 0);
+    // AND the rows are exactly what the flat counter wrote
+    assert_registry_totals_match_flat(&stats);
+}
+
+#[tokio::test]
+async fn unparsed_lines_are_attributed_to_the_registry_they_name() {
+    // GIVEN a truncated arin line, a record from an unknown registry, and
+    // one good apnic record
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "arin|US|ipv4\n\
+badreg|US|ipv4|1.0.0.0|256|20010101|assigned|x|e-stats\n\
+apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|APNIC-ORG|e-stats\n";
+    // WHEN loaded
+    let stats = store(&ctx.db, stream.as_bytes(), Some("1"), 4)
+        .await
+        .expect("store");
+    // THEN the truncated line lands on arin, the unknown-registry line does
+    // not land on any registry, and the good record is untouched by either
+    let arin = stats
+        .by_registry
+        .get(&Registry::Arin)
+        .copied()
+        .expect("arin attributed");
+    assert_eq!(arin.unparsed, 1, "the truncated arin line is arin's");
+    assert_eq!(arin.ip_records, 0, "arin wrote nothing");
+    assert_eq!(
+        stats.by_registry.get(&Registry::Apnic).map(|s| s.unparsed),
+        Some(0),
+        "the good apnic record must not be counted as unparsed"
+    );
+    // AND the `badreg` line is kept apart rather than diluted into a
+    // registry's numbers
+    assert_eq!(stats.unknown_unparsed, 1);
+    assert_eq!(stats.unparsed, 2);
+    assert_registry_totals_match_flat(&stats);
+}
+
+#[tokio::test]
+async fn duplicate_lines_in_one_batch_push_more_rows_than_the_tables_hold() {
+    // GIVEN one batch carrying the same network twice and the same ASN start
+    // twice — a feed hiccup, two spellings that collide on the conflict keys
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "arin|US|ipv4|198.51.100.0|256|20200101|assigned|DUP|e-stats\n\
+                 arin|US|ipv4|198.51.100.0|256|20200101|available|DUP|e-stats\n\
+                 arin|US|asn|65000|1|20200101|assigned|DUP|e-stats\n\
+                 arin|US|asn|65000|9|20200101|assigned|DUP|e-stats\n";
+    // WHEN the whole stream goes through as a single batch
+    let stats = store(&ctx.db, stream.as_bytes(), Some("1"), 100)
+        .await
+        .expect("store");
+    // THEN the per-registry counts report what the feed *pushed* while the
+    // flat counters report what the tables *hold*. This is the divergence
+    // `StoreStats::by_registry` documents, pinned so a future "fix" that
+    // made the two agree cannot silently invalidate that documentation.
+    let arin = stats.by_registry[&Registry::Arin];
+    assert_eq!(arin.ipv4_rows, 2, "both network pushes are counted");
+    assert_eq!(arin.asn_records, 2, "both asn pushes are counted");
+    assert_eq!(
+        stats.networks_upserted, 1,
+        "the duplicate network collapsed"
+    );
+    assert_eq!(stats.asns_upserted, 1, "the duplicate asn collapsed");
+    // AND the collapse is keep-last, matching the queue's last-write-wins
+    let hits = db::nro::networks_containing(&ctx.db, "198.51.100.1/32".parse().expect("cidr"))
+        .await
+        .expect("containment");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].status, "available", "the later line won the row");
+    let asns = db::nro::asns_for_org(&ctx.db, Registry::Arin, "DUP")
+        .await
+        .expect("asns for org");
+    assert_eq!(asns.len(), 1);
+    assert_eq!((asns[0].asn_start, asns[0].asn_end), (65000, 65008));
+}
+
+#[tokio::test]
+async fn the_per_registry_breakdown_is_stable_across_reruns() {
+    // GIVEN a mixed v4/v6 feed already loaded
+    let ctx = db::testutil::fresh_db().await;
+    let stream = feed(
+        1,
+        &["apnic|DE|ipv6|2001:db8::|32|20100101|assigned|V6-ORG|e-stats"],
+    );
+    let first = store(&ctx.db, stream.as_bytes(), Some("1"), 50)
+        .await
+        .expect("first store");
+    // THEN the families split where they should: ripe/arin/lacnic/afrinic are
+    // v4-only, apnic carries the extra v6 record
+    assert_eq!(
+        first.by_registry[&Registry::Apnic].ipv6_rows,
+        1,
+        "apnic owns the v6 record"
+    );
+    assert_eq!(
+        first.by_registry[&Registry::Apnic].ip_records,
+        2,
+        "apnic saw the v4 and the v6 record"
+    );
+    for registry in [
+        Registry::Arin,
+        Registry::Ripencc,
+        Registry::Lacnic,
+        Registry::Afrinic,
+    ] {
+        assert_eq!(
+            first.by_registry[&registry].ipv6_rows, 0,
+            "{registry} should have no v6 rows"
+        );
+    }
+    assert_registry_totals_match_flat(&first);
+
+    // WHEN the same snapshot is loaded again
+    let second = store(&ctx.db, stream.as_bytes(), Some("1"), 50)
+        .await
+        .expect("second store");
+    // THEN the breakdown is identical — it counts what the feed carried, not
+    // what changed on disk
+    assert_eq!(second.by_registry, first.by_registry);
+    assert_eq!(second.unknown_unparsed, first.unknown_unparsed);
 }
 
 #[tokio::test]

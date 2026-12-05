@@ -29,6 +29,15 @@
 //! one destructive thing this binary does, and its outcome — performed, or
 //! withheld and why — is in the run detail under `sweep`.
 //!
+//! The run detail also breaks the load down **by registry** under
+//! `by_registry`: for each of the five RIRs the source IP records, the
+//! IPv4/IPv6 network rows pushed, the ASN records pushed, and the lines
+//! that named that registry but failed to parse. All five handles are
+//! always present, zero-filled, so a registry that went quiet reads as `0`
+//! rather than a missing key — which is how a partial upstream merge or a
+//! single RIR's format break becomes visible without grepping the feed.
+//! Lines that name no known RIR are counted apart as `unknown_unparsed`.
+//!
 //! **A database is required.** Unlike `psl-extract`, this binary's real work
 //! *is* the database write, so a missing or unreachable `DATABASE_URL` fails
 //! the run — before spending the download — rather than degrading to a silent
@@ -55,7 +64,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use clap::Parser;
-use db::task_runs;
+use db::{results::all_registries, task_runs};
 use task_bin::cli::{
     DbArgs, download_to_file, http_client, parse_bounded, parse_nonempty, read_first_line,
     run_or_exit,
@@ -240,6 +249,8 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "skipped_summary": out.stored.skipped_summary,
                 "skipped_iana": out.stored.skipped_iana,
                 "unparsed": out.stored.unparsed,
+                "by_registry": registry_detail_json(&out.stored),
+                "unknown_unparsed": out.stored.unknown_unparsed,
                 "batch_size": cli.batch_size,
                 "max_stale_deletion_ratio": cli.max_stale_deletion_ratio,
                 "sweep": sweep_detail(out.stored.sweep),
@@ -247,7 +258,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
             .to_string();
             rec.finish(task_runs::TaskRunStatus::Completed, &detail, None);
             println!(
-                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges; {})",
+                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges; {}; {})",
                 out.bytes,
                 out.path.display(),
                 cli.url,
@@ -255,6 +266,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 out.stored.networks_upserted,
                 out.stored.asns_upserted,
                 sweep_summary(out.stored.sweep),
+                registry_summary(&out.stored),
             );
             Ok(())
         }
@@ -313,6 +325,65 @@ fn sweep_summary(sweep: SweepOutcome) -> String {
         SweepOutcome::Skipped(reason) => format!("sweep skipped: {}", reason.as_str()),
         SweepOutcome::NotRun => "sweep not run".to_string(),
     }
+}
+
+/// The per-registry counts as a stable JSON fragment for the run detail.
+///
+/// Always emits all five RIR handles, zero-filled, so a registry that
+/// contributed nothing reads as `0` rather than an absent key: the
+/// difference between "this RIR had no churn today" and "this build forgot
+/// the RIR". Keyed by the lowercase handle (`arin`, `ripencc`, …), the
+/// same spelling the feed and the queue use.
+fn registry_detail_json(stats: &StoreStats) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    for registry in all_registries() {
+        let counts = stats
+            .by_registry
+            .get(&registry)
+            .copied()
+            .unwrap_or_default();
+        map.insert(
+            registry.to_string(),
+            serde_json::json!({
+                "ip_records": counts.ip_records,
+                "ipv4_rows": counts.ipv4_rows,
+                "ipv6_rows": counts.ipv6_rows,
+                "asn_records": counts.asn_records,
+                "unparsed": counts.unparsed,
+            }),
+        );
+    }
+    serde_json::Value::Object(map)
+}
+
+/// One-line rendering of the per-registry counts for stdout, in the stable
+/// registry order.
+///
+/// A registry's unparsed rejections are shown only when nonzero, so the
+/// common all-clean line stays short; the unknown bucket gets its own term
+/// under the same condition.
+fn registry_summary(stats: &StoreStats) -> String {
+    let parts: Vec<String> = all_registries()
+        .iter()
+        .map(|registry| {
+            let counts = stats.by_registry.get(registry).copied().unwrap_or_default();
+            let unparsed = if counts.unparsed == 0 {
+                String::new()
+            } else {
+                format!(" +{} unparsed", counts.unparsed)
+            };
+            format!(
+                "{registry} {}v4+{}v6/{}asn{unparsed}",
+                counts.ipv4_rows, counts.ipv6_rows, counts.asn_records
+            )
+        })
+        .collect();
+    let unknown = if stats.unknown_unparsed == 0 {
+        String::new()
+    } else {
+        format!(", unknown +{} unparsed", stats.unknown_unparsed)
+    };
+    format!("by registry: {}{unknown}", parts.join(", "))
 }
 
 /// What one successful run produced, for the run detail and the console report.
@@ -423,6 +494,8 @@ fn load_tables(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use db::results::Registry;
+    use task_bin::nro_store::RegistryStats;
 
     /// Every env var this binary reads through clap's `env` feature, including
     /// the shared `DATABASE_URL` the required-database check consumes.
@@ -724,5 +797,123 @@ mod tests {
         let config = require_db_config(&cli).expect("db config");
         // THEN the flag satisfies the required-database contract
         assert_eq!(config.url, "postgres://flag/db");
+    }
+
+    /// The five RIR handles this binary must always report.
+    const HANDLES: [&str; 5] = ["arin", "ripencc", "apnic", "lacnic", "afrinic"];
+
+    /// A `StoreStats` carrying one registry's counts, for the renderers.
+    fn stats_with(registry: Registry, counts: RegistryStats) -> StoreStats {
+        let mut stats = StoreStats::default();
+        stats.by_registry.insert(registry, counts);
+        stats
+    }
+
+    #[test]
+    fn registry_detail_json_emits_all_five_handles_zero_filled() {
+        // GIVEN a pass that wrote nothing at all
+        let stats = StoreStats::default();
+        // WHEN rendered for the run detail
+        let json = registry_detail_json(&stats);
+        // THEN all five RIRs are present — a quiet registry reads as zero,
+        // never as a missing key
+        let map = json.as_object().expect("a JSON object");
+        let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["afrinic", "apnic", "arin", "lacnic", "ripencc"]);
+        // AND each carries the full stable field set at zero
+        for handle in HANDLES {
+            assert_eq!(
+                map[handle],
+                serde_json::json!({
+                    "ip_records": 0,
+                    "ipv4_rows": 0,
+                    "ipv6_rows": 0,
+                    "asn_records": 0,
+                    "unparsed": 0,
+                }),
+                "{handle} should be zero-filled"
+            );
+        }
+    }
+
+    #[test]
+    fn registry_detail_json_reports_each_registry_separately() {
+        // GIVEN a pass that wrote v4 + v6 for arin and left the others alone
+        let mut stats = stats_with(
+            Registry::Arin,
+            RegistryStats {
+                ip_records: 3,
+                ipv4_rows: 5,
+                ipv6_rows: 1,
+                asn_records: 2,
+                unparsed: 4,
+            },
+        );
+        stats.by_registry.insert(
+            Registry::Apnic,
+            RegistryStats {
+                ipv6_rows: 7,
+                ..Default::default()
+            },
+        );
+        // WHEN rendered
+        let map = registry_detail_json(&stats)
+            .as_object()
+            .expect("a JSON object")
+            .clone();
+        // THEN each registry reports its own numbers and the untouched ones
+        // stay zero
+        assert_eq!(
+            map["arin"],
+            serde_json::json!({
+                "ip_records": 3,
+                "ipv4_rows": 5,
+                "ipv6_rows": 1,
+                "asn_records": 2,
+                "unparsed": 4,
+            })
+        );
+        assert_eq!(map["apnic"]["ipv6_rows"], serde_json::json!(7));
+        assert_eq!(map["apnic"]["ipv4_rows"], serde_json::json!(0));
+        assert_eq!(map["ripencc"]["asn_records"], serde_json::json!(0));
+    }
+
+    #[test]
+    fn registry_summary_lists_every_registry_in_the_stable_order() {
+        // GIVEN a pass that wrote nothing
+        // WHEN rendered for stdout
+        let line = registry_summary(&StoreStats::default());
+        // THEN every registry appears, in the canonical order, with no
+        // unparsed term
+        assert_eq!(
+            line,
+            "by registry: arin 0v4+0v6/0asn, ripencc 0v4+0v6/0asn, apnic 0v4+0v6/0asn, \
+             lacnic 0v4+0v6/0asn, afrinic 0v4+0v6/0asn"
+        );
+    }
+
+    #[test]
+    fn registry_summary_shows_unparsed_only_where_it_happened() {
+        // GIVEN arin with rejections of its own, plus unattributable ones
+        let mut stats = stats_with(
+            Registry::Arin,
+            RegistryStats {
+                ipv4_rows: 2,
+                asn_records: 1,
+                unparsed: 3,
+                ..Default::default()
+            },
+        );
+        stats.unknown_unparsed = 2;
+        // WHEN rendered
+        let line = registry_summary(&stats);
+        // THEN arin's term carries its unparsed count, the clean registries
+        // do not, and the unknown bucket gets its own term
+        assert_eq!(
+            line,
+            "by registry: arin 2v4+0v6/1asn +3 unparsed, ripencc 0v4+0v6/0asn, \
+             apnic 0v4+0v6/0asn, lacnic 0v4+0v6/0asn, afrinic 0v4+0v6/0asn, unknown +2 unparsed"
+        );
     }
 }

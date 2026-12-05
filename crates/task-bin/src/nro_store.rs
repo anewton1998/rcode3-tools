@@ -28,6 +28,15 @@
 //!   skipped record nor a parseable delegation is tallied in
 //!   [`StoreStats::unparsed`], so an upstream format change surfaces in the
 //!   run detail instead of quietly loading nothing.
+//! - **Per-registry breakdown.** Every write and every rejection is also
+//!   kept per RIR ([`StoreStats::by_registry`]): source records, network
+//!   rows by family, ASN records, and the lines that named the registry but
+//!   failed to parse. A registry whose records stop parsing is therefore
+//!   visible as its own `unparsed` count rather than diluted into the global
+//!   one, and a registry the feed dropped shows up as an absent key (the
+//!   producer's run detail renders all five, zero-filled). A line that
+//!   names no known RIR at all is kept apart in
+//!   [`StoreStats::unknown_unparsed`].
 //! - **No idle gate.** The reference tables are cheap latest-state data, not
 //!   the rate-limited resource, so they always advance to the newest
 //!   snapshot — including when every `nro-dequeue` worker is still draining
@@ -55,7 +64,7 @@
 //!   but the load as a whole assumes exclusive write access; overlapping runs
 //!   are serialized only for the destructive step.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
 
 use thiserror::Error;
@@ -85,7 +94,7 @@ use crate::nro::{
 pub const MAX_STALE_DELETION_RATIO: f64 = 0.05;
 
 /// Counts produced by one [`store_stats`] pass over a stats stream.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StoreStats {
     /// IP network rows UPSERTed into `nro_ip_networks` (inserted or updated).
     pub networks_upserted: usize,
@@ -100,8 +109,60 @@ pub struct StoreStats {
     pub skipped_iana: usize,
     /// Lines that are neither skipped nor a parseable delegation record.
     pub unparsed: usize,
-    /// What the post-load staleness sweep decided to do.
+    /// What the post-load staleness sweep ([`sweep`]) decided to do.
     pub sweep: SweepOutcome,
+    /// The same write/reject counts broken down by RIR, so an operator can
+    /// see which registry contributed rows — and which one's records stopped
+    /// parsing — without grepping the feed.
+    ///
+    /// A registry appears here as soon as the pass sees *any* line naming it,
+    /// including lines that failed to parse (counted in
+    /// [`RegistryStats::unparsed`]). Registries the feed never mentioned are
+    /// absent from the map; the run-detail JSON renders them zero-filled
+    /// rather than leaving the key out.
+    ///
+    /// The row counts are rows **pushed** by this pass, not rows the tables
+    /// ended up holding. They can exceed the flat
+    /// [`Self::networks_upserted`] / [`Self::asns_upserted`] when one batch
+    /// carries duplicate conflict keys, because the DB collapses those
+    /// before the `UNNEST`: on `network` for networks
+    /// (`db::nro::upsert_ip_networks_tx`) and on `(registry, asn_start)`
+    /// for ASNs (`db::nro::upsert_asn_allocations_tx`). The network key is
+    /// global rather than per-registry, so a cross-registry collision — a
+    /// malformed feed, since two RIRs cannot both delegate one block — would
+    /// leave a registry's count claiming a row that now belongs to another
+    /// RIR. The flat counters stay the authoritative write count, and a
+    /// well-formed feed has no such duplicates, so the two agree.
+    pub by_registry: HashMap<Registry, RegistryStats>,
+    /// Unparsed lines whose first field names no known RIR — a truncated
+    /// line, a stray record from a feed-format change. Kept separate from
+    /// [`Self::unparsed`]'s per-registry split so "we could not attribute
+    /// this" never hides inside a registry's numbers.
+    pub unknown_unparsed: usize,
+}
+
+/// One RIR's share of a [`store_stats`] pass.
+///
+/// Records and rows are counted separately on purpose: a non-CIDR IPv4
+/// record decomposes into several canonical blocks, so one source record
+/// can push many network rows. `ip_records` is what the feed said,
+/// `ipv4_rows` / `ipv6_rows` is what this pass pushed toward the tables —
+/// see [`StoreStats::by_registry`] for why that is not necessarily what the
+/// tables ended up holding.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct RegistryStats {
+    /// Successfully parsed IP delegation records pushed for this registry.
+    pub ip_records: usize,
+    /// IPv4 network rows pushed (one per canonical block of a decomposed
+    /// record).
+    pub ipv4_rows: usize,
+    /// IPv6 network rows pushed (always one per record).
+    pub ipv6_rows: usize,
+    /// ASN delegation records pushed for this registry.
+    pub asn_records: usize,
+    /// Lines whose first field names this registry but that failed to parse
+    /// as a delegation record — the shape of a per-registry format break.
+    pub unparsed: usize,
 }
 
 /// What the post-load staleness sweep ([`sweep`]) decided.
@@ -214,6 +275,18 @@ fn classify(line: &str) -> LineKind {
     }
 }
 
+/// The RIR a stream line names in its first field, if any.
+///
+/// Used to attribute *unparsed* lines to the registry they came from, so a
+/// registry whose records suddenly stop parsing shows up per registry rather
+/// than only in the global [`StoreStats::unparsed`] count. A line whose
+/// first field is not a known RIR handle — a truncated line, a stray
+/// record from a feed-format change — names none, and the caller keeps it in
+/// the unknown bucket.
+fn registry_of(line: &str) -> Option<Registry> {
+    line.split('|').next().and_then(|f| f.parse().ok())
+}
+
 /// Read `reader` line by line and UPSERT every delegation record into the NRO
 /// delegation tables.
 ///
@@ -289,6 +362,12 @@ pub async fn store_stats<R: BufRead>(
             }
             LineKind::Unparsed => {
                 stats.unparsed += 1;
+                // Attribute the rejection to the registry the line names, so
+                // one RIR's format break is not mistaken for global noise.
+                match registry_of(&line) {
+                    Some(registry) => stats.by_registry.entry(registry).or_default().unparsed += 1,
+                    None => stats.unknown_unparsed += 1,
+                }
                 continue;
             }
             LineKind::Record(DelegationRecord::Ip {
@@ -301,10 +380,17 @@ pub async fn store_stats<R: BufRead>(
                 record_count,
             }) => {
                 touched.insert(registry);
+                let counts = stats.by_registry.entry(registry).or_default();
+                counts.ip_records += 1;
                 // A non-CIDR IPv4 record arrives already decomposed into its
                 // canonical blocks; every block carries the original host count
                 // so the rows tie back to one source record.
                 for net in nets {
+                    if net.network().is_ipv4() {
+                        counts.ipv4_rows += 1;
+                    } else {
+                        counts.ipv6_rows += 1;
+                    }
                     ip_rows.push(nro::NewIpNetwork {
                         registry,
                         reg_id: reg_id.clone(),
@@ -327,6 +413,7 @@ pub async fn store_stats<R: BufRead>(
                 reg_id,
             }) => {
                 touched.insert(registry);
+                stats.by_registry.entry(registry).or_default().asn_records += 1;
                 asn_rows.push(nro::NewAsnAllocation {
                     registry,
                     reg_id,
@@ -710,6 +797,56 @@ mod tests {
         assert!(over_tolerance(1, 100, 0.0));
         // AND -0.0 is just zero: any stale row trips
         assert!(over_tolerance(1, 100, -0.0));
+    }
+
+    #[test]
+    fn registry_of_names_the_line_owning_rir() {
+        // GIVEN lines whose first field is a known RIR handle
+        // WHEN the attribution helper reads them
+        // THEN each names its registry, whatever else is wrong with the line
+        assert_eq!(registry_of("arin|US|ipv4"), Some(Registry::Arin));
+        assert_eq!(
+            registry_of("ripencc|DE|ipv6|2001:db8::|32|20100101|assigned|x|e-stats"),
+            Some(Registry::Ripencc)
+        );
+        assert_eq!(registry_of("afrinic|ZZ|asn|1|1"), Some(Registry::Afrinic));
+    }
+
+    #[test]
+    fn registry_of_names_nothing_for_an_unknown_or_absent_handle() {
+        // GIVEN a line from an unknown registry, a line with no field at all,
+        // and an empty line
+        // WHEN the attribution helper reads them
+        // THEN none claims a registry — they belong in the unknown bucket
+        assert_eq!(
+            registry_of("badreg|US|ipv4|1.0.0.0|256|20010101|assigned|x|e-stats"),
+            None
+        );
+        assert_eq!(registry_of("summary"), None);
+        assert_eq!(registry_of(""), None);
+        // AND the handle must be the whole first field: a prefix match is not
+        // an attribution
+        assert_eq!(registry_of("arin-extra|US|ipv4"), None);
+        // AND attribution is case-exact, so a feed that switched to uppercase
+        // handles dumps into the unknown bucket rather than misattributing —
+        // fail-visible, which is the right direction
+        assert_eq!(registry_of("ARIN|US|ipv4"), None);
+        assert_eq!(registry_of("RipeNcc|DE|ipv6"), None);
+    }
+
+    #[test]
+    fn a_registry_named_summary_line_is_skipped_before_any_attribution() {
+        // GIVEN a summary record that names a real RIR in field 0 — the one
+        // skipped shape `registry_of` would claim if it ever saw it
+        let line = "arin|*|asn|*|5|summary";
+        // WHEN classified, and when the attribution helper reads the same line
+        // THEN classify routes it to Summary before any parse is attempted,
+        // so the unparsed arm — the only caller of `registry_of` — never
+        // sees it
+        assert_eq!(classify(line), LineKind::Summary);
+        // AND the helper *would* have claimed it for arin: the classify
+        // ordering is the guarantee here, not the helper being conservative
+        assert_eq!(registry_of(line), Some(Registry::Arin));
     }
 
     #[test]
