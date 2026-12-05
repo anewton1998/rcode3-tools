@@ -241,8 +241,10 @@ embedded migrations on connect. Modules:
 
 ### crates/task-bin
 
-The CLI / task binaries that drive the data pipeline (all configured via clap's
-`env` feature + `dotenvy`):
+The CLI / task binaries that drive the data pipeline. All of them resolve config
+the same way — CLI flag → real env → `.env` file → built-in default (clap's
+`env` feature + `dotenvy`) — and a blank value is a startup error: unset the
+variable to use the default.
 
 - `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs (queue only)
 - `nro-dequeue` — persistent per-registry dequeue worker (see Docker)
@@ -340,17 +342,10 @@ your own file:
 supercronic forwards SIGTERM to the running job and exits, so `docker stop`
 shuts the cron container down cleanly.
 
-**Dequeue worker** — `nro-dequeue` runs as a **persistent set of per-registry
-workers**: launching the binary starts one worker per RIR (or the subset given by
-`--registry`), each draining its own registry-scoped queue
-(`nro-delegations/<registry>`) and enforcing its **own** per-host rate limit, so
-one slow or heavily-limited RIR never throttles the others. When a queue is empty
-its worker idles (`--idle-poll-secs`, default 30) and re-checks rather than
-exiting, so it picks up newly enqueued work without a restart. A single `SIGTERM`
-(or Ctrl-C) shuts **all** workers down **gracefully**: each stops claiming new
-rounds, releases any claimed-but-unstarted rows back to `pending`, and lets its
-one in-flight RDAP/geofeed item finish before the process exits — so `docker
-stop` never strands a row in `running`.
+**Dequeue worker** — `nro-dequeue` runs as a persistent set of per-registry
+workers: one per RIR (or the `--registry` subset), each draining its own queue
+topic (`nro-delegations/<registry>`) with its own per-host rate limit, so one
+slow RIR never throttles the others.
 
 ```sh
 docker run -d --restart=unless-stopped --env-file .env \
@@ -358,37 +353,31 @@ docker run -d --restart=unless-stopped --env-file .env \
   /app/bin/nro-dequeue
 ```
 
-**Per-registry rate limiting.** A global `--requests-per-min`/`--burst` (env
-`NRO_REQUESTS_PER_MIN`/`NRO_BURST`) is the default for every RIR;
-`--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`, comma-separated)
-overrides it for a named registry, e.g. `--rate-limit arin=12/2` or
-`NRO_RATE_LIMITS=arin=12/2,apnic=4`. All three env vars are read by clap's
-`env` feature, and a local `.env` file is loaded first (`dotenvy`), so
-precedence is CLI flag → real env → `.env` file → built-in (6/min, burst 1);
-a `--rate-limit` flag replaces `NRO_RATE_LIMITS` entirely rather than merging
-with it. An empty or blank value (e.g. a bare `NRO_BURST=` line) is an
-explicit startup error — unset the variable to use the default.
+- An empty queue makes a worker idle `--idle-poll-secs` (default 30) and
+  re-check, so new work is picked up without a restart.
+- One `SIGTERM` (or Ctrl-C) shuts all workers down gracefully: claimed-but-
+  unstarted rows go back to `pending` and the one in-flight item finishes, so
+  `docker stop` never strands a row in `running`.
+- `--once` drains and exits (one-shot / cron-style runs).
+- Several dequeue containers can run concurrently: claims are leased, and each
+  worker caps its `--claim-batch` to the rate × lease window so a batch always
+  drains within one lease.
 
-Pass `--once` for the drain-and-exit behaviour (useful for one-shot or
-cron-style runs). Jobs are claimed with a lease, so running several dequeue
-containers concurrently is safe. To keep that guarantee, each worker caps its
-effective `--claim-batch` to `requests_per_min × lease_minutes`, so a claimed
-batch always drains within one lease at the configured rate and its tail never
-sits `running` past its lease where a peer could re-claim it.
+Rate limiting: a global `--requests-per-min`/`--burst` (default 6/min, burst 1)
+applies to every RIR; override per registry with
+`--rate-limit REG=RPM[/BURST]` / `NRO_RATE_LIMITS=arin=12/2,apnic=4`.
 
 **Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
 worker is idle, skipping still-draining ones; it refuses (exits non-zero) only
 when none is idle. `--force` enqueues to every registry regardless.
 
-**Enqueue configuration.** Every flag is env-readable (CLI → env → `.env` →
-default); a blank value is a startup error. Enqueue-specific vars:
+**Enqueue configuration.** Enqueue-specific vars:
 `NRO_ENQUEUE_STATS_FILE`, `NRO_ENQUEUE_REFRESH`, `NRO_ENQUEUE_BATCH_SIZE`
 (1..=1000000), `NRO_ENQUEUE_FORCE`, and `NRO_ENQUEUE_DEQUEUE_IDLE_MAX_SECS`
 (1..=86400, keep larger than the dequeue `--idle-poll-secs`); plus the shared
 `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`.
 
-**Producer configuration.** `nro-extended-stats` is configured the same way
-(clap `env` + `dotenvy`, same precedence). Its producer-specific vars are
+**Producer configuration.** `nro-extended-stats`' producer-specific vars are
 `NRO_EXTENDED_STATS_URL` (the source file URL),
 `NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`),
 `NRO_EXTENDED_STATS_BATCH_SIZE` (delegation records per delegation-table write
@@ -397,9 +386,7 @@ for less time) and `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO` (how much of
 a delegation table the staleness sweep may delete in one pass, `0.0..=1.0`,
 default 0.05 — see below); the output directory, base name and run-retention
 are the shared `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one
-`.env` points the producer and the consumer at the same snapshot directory. As
-with the enqueue binary, a blank value for any flag is rejected rather than
-silently defaulted.
+`.env` points the producer and the consumer at the same snapshot directory.
 
 The producer **requires** a database: it downloads the file, validates it,
 UPSERTs the parsed records into `nro_ip_networks` / `nro_asn_allocations`, and
@@ -456,13 +443,11 @@ anything and the tables are drifting stale while still reporting success —
 investigate the feed before trusting the tables' answers. `serial_backwards`
 on a scheduled run means the source URL is pointing at an old artifact.
 
-**PSL extract configuration.** `psl-extract` is configured the same way
-(clap `env` + `dotenvy`, same precedence) under its own `PSL_EXTRACT_*`
-namespace: `PSL_EXTRACT_URL` / `PSL_EXTRACT_RDAP_URL` (the two source payloads),
+**PSL extract configuration.** `psl-extract`'s own `PSL_EXTRACT_*` namespace:
+`PSL_EXTRACT_URL` / `PSL_EXTRACT_RDAP_URL` (the two source payloads),
 `PSL_EXTRACT_TIMEOUT_SECS` (`>= 1`), `PSL_EXTRACT_MIN_LABELS` (`>= 1`), the
 three output paths `PSL_EXTRACT_OUT` / `PSL_EXTRACT_PSL_OUT` /
-`PSL_EXTRACT_RDAP_OUT`, and `PSL_EXTRACT_KEEP_DAYS` (`>= 1`). A blank value is
-rejected rather than silently defaulted — unset the variable to use the default.
+`PSL_EXTRACT_RDAP_OUT`, and `PSL_EXTRACT_KEEP_DAYS` (`>= 1`).
 The full ICANN list is also persisted to `psl_entries` with a `has_rdap` column
 flagging RDAP-covered TLDs, so non-RDAP TLDs (e.g. `de`) are retained, not
 dropped.
@@ -474,14 +459,12 @@ string is `--database-url` / `DATABASE_URL`; the pool knobs are
 `--max-connections` / `DB_MAX_CONNECTIONS` (1..=1000), `--min-connections` /
 `DB_MIN_CONNECTIONS` (0..=1000), `--acquire-timeout-secs` /
 `DB_ACQUIRE_TIMEOUT_SECS`, `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS` and
-`--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400) — all under the
-same clap `env` + `dotenvy` precedence as the other flags. `nro-enqueue`,
-`nro-dequeue`, `nro-extended-stats` and `db-migrate` require a connection
-string and fail without one (the producer's real work is the delegation-table
-load, so it fails before downloading rather than writing nothing); only the
-sync binary `psl-extract` treats an unset `DATABASE_URL` as "run offline,
-record nothing". As with the other flags, a blank value is rejected rather
-than silently defaulted — unset the variable to go offline.
+`--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400).
+`nro-enqueue`, `nro-dequeue`, `nro-extended-stats` and `db-migrate` require a
+connection string and fail without one (the producer's real work is the
+delegation-table load, so it fails before downloading rather than writing
+nothing); only the sync binary `psl-extract` treats an unset `DATABASE_URL` as
+"run offline, record nothing" — to go offline, unset the variable.
 
 ## Vendored assets
 

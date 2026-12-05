@@ -6,35 +6,21 @@
 //! geofeed file the response advertises. AS-number (`asn`/`autnum`) records are
 //! discarded.
 //!
-//! **One process, one worker per RIR.** Launching the binary starts a worker for
-//! every registry (or the subset given by `--registry`). Each worker drains its
-//! own registry-scoped topic (`nro-delegations/<registry>`) and enforces its own
-//! per-host token bucket, so one slow or heavily-limited RIR never throttles the
-//! others. Each worker records its own `task_runs` row (`nro-dequeue/<registry>`)
-//! and heartbeats it idle/running — the signal `nro-enqueue` gates on per RIR.
+//! **One process, one worker per RIR** (all five by default, or the
+//! `--registry` subset). Each worker drains its own registry-scoped topic
+//! (`nro-delegations/<registry>`) with its own per-host token bucket, and
+//! heartbeats its own `task_runs` row (`nro-dequeue/<registry>`) idle/running
+//! — the signal `nro-enqueue` gates on per RIR.
 //!
-//! **Rate limiting** is per registry: a global `--requests-per-min`/`--burst`
-//! (env `NRO_REQUESTS_PER_MIN`/`NRO_BURST`) is the default, and
-//! `--rate-limit REG=RPM[/BURST]` (env `NRO_RATE_LIMITS`, comma-separated)
-//! overrides it for a named registry. All three env vars are read by clap's
-//! `env` feature (after a local `.env` is loaded via `dotenvy`), so precedence
-//! is CLI flag → real env → `.env` file → built-in default; a `--rate-limit`
-//! flag replaces `NRO_RATE_LIMITS` entirely rather than merging with it. An
-//! empty or blank value is an explicit startup error — a forgotten value must
-//! surface, not silently fall back to the default; unset the variable to use
-//! the default.
+//! The process is a persistent worker set: an empty queue sleeps
+//! `--idle-poll-secs` and re-checks rather than exiting; `--once` drains and
+//! exits instead. A single SIGTERM (or Ctrl-C) shuts all workers down
+//! gracefully — each stops claiming, releases claimed-but-unstarted rows to
+//! `pending`, and lets its one in-flight item finish. The effective
+//! `--claim-batch` is capped to the rate × lease window (see the cap site).
 //!
-//! By default the process runs as a **persistent worker set**: when a queue is
-//! empty its worker sleeps `--idle-poll-secs` and re-checks instead of exiting.
-//! A single SIGTERM (or Ctrl-C) shuts **all** workers down gracefully: each stops
-//! claiming new rounds, releases every claimed-but-unstarted row back to
-//! `pending`, and lets its one in-flight item finish before the process exits.
-//! Pass `--once` for the drain-and-exit behaviour.
-//!
-//! The classification, rate limiting and the async claim loop all live in
-//! `task_bin::nro_dequeue`; this binary is a thin CLI that wires up the clients,
-//! the database, the per-registry fan-out, the shutdown signal and the tracing
-//! subscriber.
+//! The pipeline itself lives in [`task_bin::nro_dequeue`]; this binary is a
+//! thin CLI that wires up the clients, database, fan-out, shutdown and tracing.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};

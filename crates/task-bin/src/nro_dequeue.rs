@@ -14,46 +14,34 @@
 //! - **AS-number records are discarded.** A record whose type field is
 //!   `asn`/`autnum` is not an IP resource, so it is dropped (counted as
 //!   `discarded_asn`). Only `ipv4`/`ipv6` records are queried.
-//! - **Geofeed lines are classified against the query network.** Each stored
-//!   geofeed line records a [`db::geofeed::GeofeedClaim`] describing how its
-//!   prefix relates to the IP network of the RDAP query that referenced the
-//!   feed (the network object's start–end range, via [`query_network`]):
-//!   `contained`, `partially_overclaimed`, `overclaimed`, or `not_applicable`
-//!   when there is no comparable network. This surfaces feeds that geolocate
-//!   networks the queried resource does not own.
-//! - **Signatures are classified against the query network too.** The same
-//!   four-way claim is computed once per *signed* feed, with the RFC 9632
-//!   signature's declared range as the subject instead of a line's prefix, and
-//!   stored on the result row as `geofeed_sig_query_claim`. That is the axis
-//!   the per-line claims cannot reach: a signature broader than the queried
-//!   resource leaves every line `contained` while the authenticator itself
-//!   overclaims. Tallied as the `sig_query_*` counters, which sum to
-//!   `geofeeds_signed`.
+//! - **Geofeed claims are classified against the query network.** Each stored
+//!   line records a [`db::geofeed::GeofeedClaim`] for its prefix vs. the IP
+//!   network of the RDAP query that referenced the feed (via [`query_network`]),
+//!   and each *signed* feed records the same four-way claim for the RFC 9632
+//!   signature's declared range (`geofeed_sig_query_claim`, tallied as the
+//!   `sig_query_*` counters). The signature axis catches what per-line claims
+//!   cannot: a signature broader than the queried resource leaves every line
+//!   `contained` while the authenticator itself overclaims.
 //! - **Per-registry queue + rate limiting.** Each worker drains one
 //!   registry-scoped topic (`nro-delegations/<registry>`) with
 //!   [`queue::claim_many`], and its in-memory [`HostRateLimiter`] applies a
 //!   per-host token bucket (`requests_per_min` sustained rate, `burst`
 //!   capacity) keyed on the host — the registry name maps 1:1 to the RDAP host
-//!   in practice (the geofeed host is tracked under its own key). Because each
-//!   RIR has its own worker and its own limiter, one slow or heavily-limited
-//!   registry never throttles the others.
+//!   in practice (the geofeed host is tracked under its own key).
 //! - **Dry-run restores the queue.** It claims (to exercise scheduling), counts,
 //!   and then releases every claimed row back to `pending` with its `attempts`
 //!   restored — no network, no stores.
 //! - **Errors are per-item.** A failed query/store is logged and counted as
 //!   `failed` and the row is retried with backoff until `max_attempts`; the run
 //!   continues so a long drain is not aborted by one bad record.
-//! - **Serve mode + graceful shutdown.** With `idle_poll` set, an empty round
-//!   sleeps for the poll interval and re-checks instead of exiting, so the worker
-//!   stays resident. A [`Shutdown`] flag (driven by SIGTERM/Ctrl-C in the
-//!   binary) is observed at safe points: the loop stops claiming new rounds,
-//!   releases every claimed-but-unstarted row back to `pending`, and lets the
-//!   one in-flight item finish before returning.
-//! - **Idle reporting.** When `config.run_id` names a `task_runs` row, the loop
-//!   heartbeats that row each round — `idle` after an empty claim, `running`
-//!   after a productive one — so `nro-enqueue` can gate itself on the worker
-//!   having drained (see [`crate::taskrun`] and [`db::task_runs::latest_run_idle`]).
-//!   A heartbeat failure is logged and never aborts the run.
+//! - **Serve mode + idle reporting.** With `idle_poll` set, an empty round
+//!   sleeps and re-checks instead of exiting, so the worker stays resident, and
+//!   each round heartbeats the `task_runs` row named by `config.run_id`
+//!   `idle`/`running` so `nro-enqueue` can gate on the drain (see
+//!   [`crate::taskrun`] and [`db::task_runs::latest_run_idle`]); heartbeat
+//!   failures are logged, never fatal. On [`Shutdown`], the loop stops claiming
+//!   at safe points, releases claimed-but-unstarted rows to `pending`, and
+//!   lets the one in-flight item finish.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
