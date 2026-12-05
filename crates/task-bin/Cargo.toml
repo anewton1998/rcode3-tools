@@ -49,6 +49,9 @@ tracing-subscriber = { workspace = true }
 [dev-dependencies]
 # Integration tests reuse the `db` crate's testcontainers-backed `fresh_db()`.
 db = { path = "../db", features = ["testutil"] }
+# The dequeue tests read `queue_jobs.last_error` directly to assert the failed
+# query URL was persisted; `db`'s `Job` row type does not carry that column.
+sqlx.workspace = true
 # The dequeue CLI env-var tests mutate the process environment (clap's `env`
 # feature reads it at parse time); `serial` keeps those tests from racing.
 serial_test = "3"

@@ -31,9 +31,24 @@
 //! - **Dry-run restores the queue.** It claims (to exercise scheduling), counts,
 //!   and then releases every claimed row back to `pending` with its `attempts`
 //!   restored — no network, no stores.
-//! - **Errors are per-item.** A failed query/store is logged and counted as
-//!   `failed` and the row is retried with backoff until `max_attempts`; the run
-//!   continues so a long drain is not aborted by one bad record.
+//! - **Errors are per-item and name the URL.** A failed query/store is logged
+//!   with the RDAP query URL and persisted to `queue_jobs.last_error`, counted
+//!   as `failed`, and the row is retried with backoff until `max_attempts`; the
+//!   run continues so a long drain is not aborted by one bad record. A failure
+//!   raised before any request was issued (a bootstrap error) has no URL to
+//!   name and logs `url=unknown` beside the address.
+//! - **Non-2xx RDAP responses are not successes.** `icann-rdap-client` hands
+//!   back any status as an ordinary `Ok` response, so the status is classified
+//!   here: a 404 means the object is permanently absent, finishing the job with
+//!   nothing stored (counted as `not_found`, never retried), while any other
+//!   non-2xx is a retryable per-item failure. The classification reads the
+//!   status of a response the client accepted as RDAP; a 404 whose body is not
+//!   valid RDAP JSON (a captive portal, a broken proxy) surfaces instead as a
+//!   parse failure and is retried — deliberately, since such a body is not a
+//!   trustworthy "this object is absent" signal. A 404 deletes nothing: a row
+//!   an earlier successful query left for the same address stays in
+//!   `rdap_results`, because retiring stored results is out of this pipeline's
+//!   scope (`db::results::delete_rdap_result` exists for callers that want it).
 //! - **Serve mode + idle reporting.** With `idle_poll` set, an empty round
 //!   sleeps and re-checks instead of exiting, so the worker stays resident, and
 //!   each round heartbeats the `task_runs` row named by `config.run_id`
@@ -50,6 +65,7 @@ use std::time::Duration;
 
 use db::{Db, geofeed, queue, results, results::Registry, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
+use icann_rdap_client::RdapClientError;
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
 use icann_rdap_common::prelude::RdapResponse;
@@ -126,6 +142,9 @@ pub struct DequeueStats {
     pub discarded_asn: usize,
     /// Serial / summary / iana records skipped.
     pub skipped: usize,
+    /// RDAP queries answered 404: the object is permanently absent, so the job
+    /// is finished with nothing stored and no retry consumed.
+    pub not_found: usize,
     /// Items that failed at the query/store stage.
     pub failed: usize,
 }
@@ -155,6 +174,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.sig_query_not_applicable += o.sig_query_not_applicable;
         self.discarded_asn += o.discarded_asn;
         self.skipped += o.skipped;
+        self.not_found += o.not_found;
         self.failed += o.failed;
     }
 }
@@ -422,8 +442,11 @@ pub struct DequeueConfig {
 ///
 /// Returns [`DequeueError::Db`] if a queue read/claim/mark fails, or
 /// [`DequeueError::RateLimit`] if the limiter tunables are zero. Per-item
-/// RDAP or store failures do **not** abort the run; they are logged, counted
-/// in [`DequeueStats::failed`] and retried with backoff.
+/// RDAP or store failures do **not** abort the run; they are logged with the
+/// RDAP query URL, counted in [`DequeueStats::failed`], persisted to
+/// `queue_jobs.last_error` (URL included) and retried with backoff. A 404 is
+/// not a failure: it ends the job immediately, counted in
+/// [`DequeueStats::not_found`].
 pub async fn dequeue_all(
     db: &Db,
     topic: &str,
@@ -538,9 +561,27 @@ pub async fn dequeue_all(
                         )
                         .await
                         {
-                            Ok(()) => queue::mark_done(db, job.id).await?,
+                            Ok(ItemOutcome::Stored) => queue::mark_done(db, job.id).await?,
+                            Ok(ItemOutcome::NotFound { url }) => {
+                                // A 404 is a permanent answer, so the job is
+                                // finished rather than retried — but the URL is
+                                // still worth logging, because "the RIR says
+                                // this delegation has no RDAP object" is exactly
+                                // the kind of thing an operator audits. The
+                                // counter itself is tallied in `process_item`,
+                                // beside the classification that produced it.
+                                tracing::warn!(
+                                    %registry,
+                                    %addr,
+                                    %url,
+                                    "rdap query returned 404: record absent, nothing stored"
+                                );
+                                queue::mark_done(db, job.id).await?;
+                            }
                             Err(err) => {
                                 stats.failed += 1;
+                                // `ItemFailure`'s Display leads with the URL, so
+                                // `last_error` names the request too.
                                 let outcome = queue::mark_failed(
                                     db,
                                     job.id,
@@ -553,14 +594,18 @@ pub async fn dequeue_all(
                                     queue::JobOutcome::Requeued => {
                                         tracing::warn!(
                                             %registry,
-                                            error = %err,
+                                            %addr,
+                                            url = %err.url_field(),
+                                            error = %err.source,
                                             "item failed, will retry"
                                         );
                                     }
                                     queue::JobOutcome::Failed => {
                                         tracing::error!(
                                             %registry,
-                                            error = %err,
+                                            %addr,
+                                            url = %err.url_field(),
+                                            error = %err.source,
                                             "item failed permanently"
                                         );
                                     }
@@ -635,7 +680,166 @@ async fn finalize_or_release(
     Ok(())
 }
 
+/// What an RDAP HTTP status code means for the queued item.
+///
+/// `icann-rdap-client` deliberately does not turn a non-2xx response into an
+/// error — its wrapped request leaves `error_for_status` unused — so a 404 or a
+/// 503 arrives as an ordinary `Ok` response. The dequeue pipeline classifies
+/// the status itself rather than storing every answer as if it were good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusOutcome {
+    /// 2xx — the response is good and should be stored.
+    Found,
+    /// 404 — the object does not exist. Permanent: finish the job, store
+    /// nothing, consume no retry.
+    NotFound,
+    /// Anything else (3xx, non-404 4xx, 5xx) — assume the server may answer
+    /// correctly later, so the item should be retried rather than stored.
+    Retryable,
+}
+
+/// Map an RDAP HTTP status code onto its [`StatusOutcome`].
+fn classify_status(status: u16) -> StatusOutcome {
+    match status {
+        200..=299 => StatusOutcome::Found,
+        404 => StatusOutcome::NotFound,
+        _ => StatusOutcome::Retryable,
+    }
+}
+
+/// Recover the RDAP request URL a client error was raised against.
+///
+/// Only some [`RdapClientError`] variants carry it: transport failures keep the
+/// URL on the inner `reqwest::Error`, and a body that failed to parse keeps it
+/// on the parsing info's HTTP data. Two families report no URL, and for
+/// different reasons:
+///
+/// - Bootstrap-stage failures (`BootstrapUnavailable`, an IANA fetch error, a
+///   poisoned lock) happen before any RDAP request exists.
+/// - `Response` — the body parsed as JSON but is not a valid RDAP document —
+///   is raised after the request, but `RdapResponseError` carries no HTTP data
+///   to recover the URL from.
+fn url_from_client_error(err: &RdapClientError) -> Option<String> {
+    match err {
+        RdapClientError::Client(e) => e.url().map(|url| url.to_string()),
+        RdapClientError::ParsingError(info) => info.http_data.request_uri.clone(),
+        _ => None,
+    }
+}
+
+/// A per-item failure that carries the RDAP query URL when one is known, so
+/// both the worker's log line and the `queue_jobs.last_error` column name the
+/// exact request that failed and can be replayed by hand.
+#[derive(Debug)]
+struct ItemFailure {
+    /// The RDAP query URL, if the failure has one.
+    url: Option<String>,
+    /// What went wrong.
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
+
+/// A message that stands in for an upstream `Display` too generic to be worth
+/// persisting, while keeping the original error reachable in the source chain.
+#[derive(Debug)]
+struct DetailedFailure {
+    message: String,
+    source: RdapClientError,
+}
+
+impl std::fmt::Display for DetailedFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DetailedFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
+}
+
+impl ItemFailure {
+    /// Wrap an error raised after the query URL was known (a non-2xx status, a
+    /// geofeed download, a result-store write).
+    fn with_url<E>(url: impl Into<String>, err: E) -> Self
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        Self {
+            url: Some(url.into()),
+            source: err.into(),
+        }
+    }
+
+    /// Wrap an RDAP client error, recovering the request URL from whichever
+    /// variant (if any) carries it.
+    fn from_client_error(err: RdapClientError) -> Self {
+        // `ParsingError`'s `Display` is the fixed string "Error parsing
+        // response" and it does not expose the boxed info as a source, so the
+        // serde message that actually explains the failure would never reach
+        // `last_error`. Substitute a message built from the inner error for
+        // that one variant; every other variant renders usefully by itself.
+        let url = url_from_client_error(&err);
+        let message = match &err {
+            RdapClientError::ParsingError(info) => {
+                Some(format!("rdap response parse failed: {}", info.error))
+            }
+            _ => None,
+        };
+        let source: Box<dyn std::error::Error + Send + Sync> = match message {
+            Some(message) => Box::new(DetailedFailure {
+                message,
+                source: err,
+            }),
+            None => Box::new(err),
+        };
+        Self { url, source }
+    }
+
+    /// The URL as a structured log field value, naming the absence explicitly
+    /// so a log query never has to distinguish a missing field from a null one.
+    fn url_field(&self) -> &str {
+        self.url.as_deref().unwrap_or("unknown")
+    }
+}
+
+impl std::fmt::Display for ItemFailure {
+    /// The URL leads when there is one, because this string is what
+    /// [`queue::mark_failed`] persists into `last_error` — the record an
+    /// operator reads when triaging a dead job.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.url {
+            Some(url) => write!(f, "{url}: {}", self.source),
+            None => write!(f, "{} (no request url recorded)", self.source),
+        }
+    }
+}
+
+impl std::error::Error for ItemFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&*self.source as &(dyn std::error::Error + 'static))
+    }
+}
+
+/// What [`process_item`] did with one queued IP record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ItemOutcome {
+    /// The RDAP response (and any geofeed) was stored.
+    Stored,
+    /// RDAP answered 404: the record is permanently absent, so nothing was
+    /// stored and the job needs no retry.
+    NotFound {
+        /// The RDAP query URL that returned 404.
+        url: String,
+    },
+}
+
 /// Query RDAP for one IP record, store the response, and fetch any geofeed.
+///
+/// The RDAP query URL is recovered as soon as the client can name it and is
+/// carried on every failure out of this function, so the caller can log and
+/// persist it. A 404 is reported as [`ItemOutcome::NotFound`] rather than an
+/// error: the object is permanently absent, so retrying would never help.
 #[allow(clippy::too_many_arguments)]
 async fn process_item(
     db: &Db,
@@ -647,13 +851,15 @@ async fn process_item(
     geofeed_client: &reqwest::Client,
     limiter: &HostRateLimiter,
     stats: &mut DequeueStats,
-) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+) -> Result<ItemOutcome, ItemFailure> {
     let query = match addr {
         IpAddr::V4(v4) => QueryType::IpV4Addr(v4),
         IpAddr::V6(v6) => QueryType::IpV6Addr(v6),
     };
 
-    let response = rdap_bootstrapped_request(&query, client, store, |_| {}).await?;
+    let response = rdap_bootstrapped_request(&query, client, store, |_| {})
+        .await
+        .map_err(ItemFailure::from_client_error)?;
     stats.queried += 1;
 
     // Fall back to an address-keyed pseudo-URL if the client did not record the
@@ -663,7 +869,25 @@ async fn process_item(
         .request_uri
         .clone()
         .unwrap_or_else(|| format!("unknown/{addr}"));
-    let json = serde_json::to_string(&response.rdap)?;
+
+    // The client reports any status as a plain success, so decide here what
+    // this one means before touching the geofeed or the store.
+    match classify_status(response.http_data.status_code) {
+        StatusOutcome::Found => {}
+        StatusOutcome::NotFound => {
+            stats.not_found += 1;
+            return Ok(ItemOutcome::NotFound { url });
+        }
+        StatusOutcome::Retryable => {
+            return Err(ItemFailure::with_url(
+                url,
+                format!("rdap http status {}", response.http_data.status_code),
+            ));
+        }
+    }
+
+    let json =
+        serde_json::to_string(&response.rdap).map_err(|err| ItemFailure::with_url(&url, err))?;
 
     let href = geofeed_href(&response.rdap);
     // The IP network of this RDAP query (its start–end range), used to classify
@@ -675,15 +899,25 @@ async fn process_item(
     let mut signature: Option<results::NewGeofeedSignature> = None;
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
-        let resp = geofeed_client.get(href).send().await?;
+        let resp = geofeed_client
+            .get(href)
+            .send()
+            .await
+            .map_err(|err| ItemFailure::with_url(&url, err))?;
         // A non-success status means we could not fetch the feed at all (a 404,
         // a 5xx outage, a redirect loop, …). That is a transient fetch failure,
         // not a format verdict, so surface it as an error and let the job retry
         // rather than mis-classifying a broken host as a permanently-bad feed.
         if !resp.status().is_success() {
-            return Err(format!("geofeed {href}: HTTP {}", resp.status()).into());
+            return Err(ItemFailure::with_url(
+                url,
+                format!("geofeed {href}: HTTP {}", resp.status()),
+            ));
         }
-        let bytes = resp.bytes().await?;
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|err| ItemFailure::with_url(&url, err))?;
         // Validate the download against RFC 8805 before storing it. Field-level
         // failures are logged regardless of the file-level outcome; a file with
         // no valid entries (or non-UTF-8 bytes) is rejected and its CSV is
@@ -748,26 +982,34 @@ async fn process_item(
     // replace runs even when `entries` is empty, so a feed that is absent or has
     // become invalid clears any rows left by an earlier run. The result row is
     // written first because `geofeed_entries` has a foreign key to it.
-    let mut tx = db.pool().begin().await?;
-    results::upsert_rdap_result_tx(
-        &mut tx,
-        addr,
-        registry,
-        Some(job_id),
-        Some(&url),
-        &json,
-        href.as_deref(),
-        csv.as_deref(),
-        signature.as_ref(),
-        qnet,
-    )
-    .await?;
-    let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
-    tx.commit().await?;
+    //
+    // The whole store is one fallible unit so any of its failures can be
+    // reported with the query URL that produced the data being stored.
+    let inserted = async {
+        let mut tx = db.pool().begin().await?;
+        results::upsert_rdap_result_tx(
+            &mut tx,
+            addr,
+            registry,
+            Some(job_id),
+            Some(&url),
+            &json,
+            href.as_deref(),
+            csv.as_deref(),
+            signature.as_ref(),
+            qnet,
+        )
+        .await?;
+        let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
+        tx.commit().await?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(inserted)
+    }
+    .await
+    .map_err(|err| ItemFailure::with_url(&url, err))?;
     stats.saved += 1;
     stats.geofeed_rows += usize::try_from(inserted).unwrap_or(usize::MAX);
     tracing::info!(%url, %addr, "rdap result stored");
-    Ok(())
+    Ok(ItemOutcome::Stored)
 }
 
 /// Map an empty geofeed field to `NULL` so absent values aren't stored as `""`.
@@ -863,6 +1105,9 @@ mod tests {
     use governor::middleware::NoOpMiddleware;
     use governor::nanos::Nanos;
     use governor::state::keyed::DashMapStateStore;
+    use icann_rdap_client::ParsingErrorInfo;
+    use icann_rdap_common::httpdata::HttpData;
+    use icann_rdap_common::response::RdapResponseError;
     use std::time::Instant;
 
     #[test]
@@ -1267,6 +1512,179 @@ mod tests {
         assert_eq!(a.sig_query_partially_overclaimed, 2);
         assert_eq!(a.sig_query_overclaimed, 2);
         assert_eq!(a.sig_query_not_applicable, 2);
+    }
+
+    #[test]
+    fn classify_status_splits_storable_absent_and_retryable() {
+        // GIVEN the status codes an RDAP server may answer with
+        // WHEN each is classified
+        // THEN 2xx is storable, 404 is permanently absent, everything else
+        // is a transient server failure (never stored as if it were good)
+        assert_eq!(classify_status(200), StatusOutcome::Found);
+        assert_eq!(classify_status(204), StatusOutcome::Found);
+        assert_eq!(classify_status(299), StatusOutcome::Found);
+        assert_eq!(classify_status(404), StatusOutcome::NotFound);
+        for status in [100, 301, 302, 400, 403, 422, 429, 500, 502, 503] {
+            assert_eq!(
+                classify_status(status),
+                StatusOutcome::Retryable,
+                "{status} must not be treated as a success"
+            );
+        }
+    }
+
+    #[test]
+    fn failure_display_leads_with_the_url_so_last_error_is_replayable() {
+        // GIVEN a failure that knows the RDAP query URL
+        let failure =
+            ItemFailure::with_url("https://rdap.apnic.net/ip/1.0.0.0", "rdap http status 503");
+        // WHEN rendered (this string is what `mark_failed` persists)
+        let text = failure.to_string();
+        // THEN the URL leads, so a dead queue row names a request to re-run
+        assert_eq!(
+            text,
+            "https://rdap.apnic.net/ip/1.0.0.0: rdap http status 503"
+        );
+        assert_eq!(failure.url_field(), "https://rdap.apnic.net/ip/1.0.0.0");
+    }
+
+    #[test]
+    fn failure_without_a_url_says_so_explicitly() {
+        // GIVEN a bootstrap-stage failure: no RDAP request was ever issued
+        let failure = ItemFailure::from_client_error(RdapClientError::BootstrapUnavailable);
+        // WHEN rendered
+        let text = failure.to_string();
+        // THEN the missing URL is stated rather than silently blank
+        assert!(
+            text.contains("no request url recorded"),
+            "expected the no-url marker, got {text}"
+        );
+        assert!(
+            text.contains("Bootstrap unavailable"),
+            "the underlying reason must survive, got {text}"
+        );
+        assert_eq!(failure.url_field(), "unknown");
+    }
+
+    #[test]
+    fn url_is_recovered_from_a_parse_failure() {
+        // GIVEN a body that failed to parse, carrying the request URI it came from
+        let http_data = HttpData::now()
+            .scheme("https".to_string())
+            .host("rdap.example".to_string())
+            .request_uri("https://rdap.example/ip/192.0.2.1".to_string())
+            .build();
+        let parse_error = serde_json::from_str::<serde_json::Value>("<html>not rdap</html>")
+            .expect_err("fixture must not parse as JSON");
+        let err = RdapClientError::ParsingError(Box::new(ParsingErrorInfo {
+            text: "<html>not rdap</html>".to_string(),
+            http_data,
+            error: parse_error,
+        }));
+        // WHEN the URL is recovered for the failure log
+        // THEN it is the recorded request URI, not just the host
+        assert_eq!(
+            url_from_client_error(&err).as_deref(),
+            Some("https://rdap.example/ip/192.0.2.1")
+        );
+    }
+
+    #[tokio::test]
+    async fn url_is_recovered_from_a_transport_failure() {
+        // GIVEN a port that was just released: connecting to it is refused
+        // immediately, rather than possibly black-holed by a firewall rule on
+        // low ports (which would hang this test instead of failing it).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind a free port");
+        let url = format!(
+            "http://{}/registry/ip/192.0.2.1",
+            listener.local_addr().expect("listener addr")
+        );
+        drop(listener);
+
+        let client = reqwest::Client::new();
+        let err = client
+            .get(&url)
+            .send()
+            .await
+            .expect_err("nothing holds the port, so the connect must fail");
+
+        // WHEN the transport error is wrapped for the failure log
+        let failure = ItemFailure::from_client_error(RdapClientError::Client(err));
+        // THEN the URL the request was aimed at survives the wrap
+        assert_eq!(failure.url_field(), url);
+    }
+
+    #[test]
+    fn a_parse_failure_keeps_the_serde_message_that_explains_it() {
+        // GIVEN a body the client could not parse as RDAP JSON
+        let http_data = HttpData::now()
+            .scheme("https".to_string())
+            .host("rdap.example".to_string())
+            .request_uri("https://rdap.example/ip/192.0.2.1".to_string())
+            .build();
+        let err = RdapClientError::ParsingError(Box::new(ParsingErrorInfo {
+            text: "<html>not rdap</html>".to_string(),
+            http_data,
+            error: serde_json::from_str::<serde_json::Value>("<html>not rdap</html>")
+                .expect_err("fixture must not parse as JSON"),
+        }));
+        // WHEN wrapped for the failure log (the client's own Display is the
+        // fixed string "Error parsing response", which explains nothing)
+        let failure = ItemFailure::from_client_error(err);
+        let text = failure.to_string();
+        // THEN the persisted text carries the URL and the real serde message
+        assert!(
+            text.starts_with("https://rdap.example/ip/192.0.2.1: "),
+            "the url must lead, got {text}"
+        );
+        assert!(
+            text.contains("rdap response parse failed"),
+            "the failure must say what kind of parse failed, got {text}"
+        );
+        assert!(
+            text.contains("expected") || text.contains("line"),
+            "the serde explanation must survive, got {text}"
+        );
+        // AND the original client error is still reachable down the chain
+        assert!(
+            format!("{:?}", failure.source.source()).contains("ParsingError"),
+            "the client error must remain in the source chain"
+        );
+    }
+
+    #[test]
+    fn a_non_rdap_body_reports_no_url_because_the_error_carries_none() {
+        // GIVEN a body that parsed as JSON but is not a valid RDAP document.
+        // This failure happens *after* the request, yet `RdapResponseError`
+        // keeps no HTTP data, so the URL is unrecoverable by design.
+        let err = RdapClientError::Response(RdapResponseError::UnknownRdapResponse);
+        // WHEN the URL is recovered for the failure log
+        // THEN nothing is available, and the log will show `url=unknown`
+        assert_eq!(url_from_client_error(&err), None);
+        assert_eq!(ItemFailure::from_client_error(err).url_field(), "unknown");
+    }
+
+    #[test]
+    fn not_found_and_failed_counters_fold_across_worker_stats() {
+        // GIVEN two per-registry workers, one of which saw three 404s and a
+        // failure, the other four 404s and two failures
+        let mut a = DequeueStats {
+            not_found: 3,
+            failed: 1,
+            ..Default::default()
+        };
+        let b = DequeueStats {
+            not_found: 4,
+            failed: 2,
+            ..Default::default()
+        };
+        // WHEN the workers are aggregated
+        a += b;
+        // THEN both new counters are carried (guards a missed AddAssign arm)
+        assert_eq!(a.not_found, 7);
+        assert_eq!(a.failed, 3);
     }
 
     /// Build a fake-clock keyed limiter with the same shape as `HostRateLimiter`

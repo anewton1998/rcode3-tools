@@ -3640,6 +3640,7 @@ dependencies = [
  "reqwest",
  "serde_json",
  "serial_test",
+ "sqlx",
  "thiserror",
  "tokio",
  "tracing",

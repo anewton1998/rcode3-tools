@@ -367,6 +367,21 @@ Rate limiting: a global `--requests-per-min`/`--burst` (default 6/min, burst 1)
 applies to every RIR; override per registry with
 `--rate-limit REG=RPM[/BURST]` / `NRO_RATE_LIMITS=arin=12/2,apnic=4`.
 
+**Failure observability.** Every per-item failure names the RDAP query URL: it
+is logged as a structured `url` field and written to the queue row's
+`last_error`, so a dead job can be replayed by hand. A failure raised before
+any request was issued (an IANA bootstrap error) has no URL to name and logs
+`url=unknown` beside the address — as does a body that parsed as JSON but is
+not a valid RDAP document, whose client error carries no HTTP data. Non-2xx
+answers are no longer stored as if they were good: a `404` means the object is
+permanently absent, so the job finishes with nothing stored and is counted as
+`not_found`, while any other non-2xx (a `429` or a `5xx`) is a retryable
+failure counted in `failed`. A `404` whose body is not valid RDAP JSON (a
+captive portal, a broken proxy) is treated as the parse failure it is —
+retried, not marked absent — because such a body cannot be trusted as an
+"object does not exist" answer. A `404` deletes nothing: a result row an
+earlier successful query left for the same address is left in place.
+
 **Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
 worker is idle, skipping still-draining ones; it refuses (exits non-zero) only
 when none is idle. `--force` enqueues to every registry regardless.

@@ -462,6 +462,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         geofeed_rows = total.geofeed_rows,
         discarded_asn = total.discarded_asn,
         skipped = total.skipped,
+        not_found = total.not_found,
         failed = total.failed,
         "dequeue complete (all workers)"
     );
@@ -603,6 +604,7 @@ fn stats_detail(
         "sig_query_not_applicable": stats.sig_query_not_applicable,
         "discarded_asn": stats.discarded_asn,
         "skipped": stats.skipped,
+        "not_found": stats.not_found,
         "failed": stats.failed,
         "dry_run": dry_run,
     })

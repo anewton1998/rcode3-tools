@@ -4,16 +4,25 @@
 //! Each worker drains one registry-scoped topic, so the single-topic tests call
 //! `dequeue_all` with `topic_for(registry)`. The graceful-shutdown test fans out
 //! several per-registry workers over a shared `Shutdown` to mirror the binary.
-//! The real-RDAP test is `#[ignore]`d (it hits the live internet).
+//! The status-handling tests (404 and 5xx) point the bootstrap store at a local
+//! mock RDAP server, so the whole failure path is exercised without any live
+//! RDAP traffic. The one real-RDAP test is `#[ignore]`d (it hits the live
+//! internet).
 
-use std::sync::Arc;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use db::results::Registry;
+use icann_rdap_client::http::Client as RdapClient;
+use icann_rdap_client::iana::BootstrapStore;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, create_client};
+use icann_rdap_common::httpdata::HttpData;
+use icann_rdap_common::iana::{IanaRegistry, IanaRegistryType, RdapBootstrapRegistry};
 use task_bin::nro_dequeue::{DequeueConfig, dequeue_all};
 use task_bin::nro_queue::topic_for;
 use task_bin::shutdown::Shutdown;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Build the RDAP + geofeed clients the dequeue needs (unused in dry-run).
 fn build_clients() -> (
@@ -44,6 +53,157 @@ fn dry_config(max_items: Option<usize>) -> DequeueConfig {
         idle_poll: None,
         // These tests don't exercise run-history reporting.
         run_id: None,
+    }
+}
+
+/// A real (non-dry-run) config for the mock-backed tests: fast rate, short
+/// lease, two attempts so one failure requeues instead of going terminal.
+fn live_config() -> DequeueConfig {
+    DequeueConfig {
+        requests_per_min: 6_000,
+        burst: 1,
+        lease: Duration::from_secs(60),
+        max_attempts: 2,
+        retry_backoff: Duration::from_secs(1),
+        claim_batch: 10,
+        dry_run: false,
+        max_items: None,
+        idle_poll: None,
+        run_id: None,
+    }
+}
+
+/// A throwaway HTTP/1.1 server that answers every request with the same canned
+/// status and body, so the dequeue pipeline can be driven against a
+/// controllable "RDAP server" without touching the internet. Returns the port
+/// it listens on; the serving task lives until the test process ends.
+async fn spawn_mock_rdap(status: u16, body: String) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock rdap bind");
+    let port = listener.local_addr().expect("mock rdap addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            // Read (and discard) the request so the client finishes sending.
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status} Mock\r\ncontent-type: application/rdap+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    port
+}
+
+/// Seed a bootstrap store so every IPv4 query resolves to the mock server:
+/// the registry claims `1.0.0.0/24` is served from `http://127.0.0.1:<port>`,
+/// and the freshly-stamped `HttpData` stops the store treating that as expired
+/// (which would send the client to the real IANA registry instead).
+fn mock_bootstrap_store(port: u16) -> MemoryBootstrapStore {
+    let store = MemoryBootstrapStore::new();
+    let registry = IanaRegistry::RdapBootstrapRegistry(RdapBootstrapRegistry {
+        version: "test".to_string(),
+        publication: "2026-01-01T00:00:00Z".to_string(),
+        description: None,
+        services: vec![vec![
+            vec!["1.0.0.0/24".to_string()],
+            vec![format!("http://127.0.0.1:{port}")],
+        ]],
+    });
+    let http_data = HttpData::now()
+        .scheme("http".to_string())
+        .host(format!("127.0.0.1:{port}"))
+        .build();
+    store
+        .put_bootstrap_registry(&IanaRegistryType::RdapBootstrapIpv4, registry, http_data)
+        .expect("seed mock bootstrap");
+    store
+}
+
+/// An RDAP client that tolerates the mock's plain-HTTP base URL — the
+/// production default is HTTPS-only.
+fn mock_rdap_client() -> Arc<RdapClient> {
+    let config = ClientConfig::builder().https_only(false).build();
+    Arc::new(create_client(&config).expect("mock rdap client"))
+}
+
+/// Enqueue one APNIC ipv4 record for `addr` onto `topic`.
+async fn enqueue_apnic_ipv4(db: &db::Db, topic: &str, addr: &str) {
+    let payload = format!("apnic|AU|ipv4|{addr}|256|20110811|assigned|A|e-stats");
+    db::queue::enqueue(db, topic, &payload, "apnic", None)
+        .await
+        .expect("enqueue apnic ipv4");
+}
+
+/// The `last_error` recorded against the single job on `topic`. `db`'s `Job`
+/// row type does not carry the column, so the failure text is read directly.
+async fn only_job_last_error(db: &db::Db, topic: &str) -> Option<String> {
+    sqlx::query_scalar("SELECT last_error FROM queue_jobs WHERE topic = $1")
+        .bind(topic)
+        .fetch_one(db.pool())
+        .await
+        .expect("read last_error")
+}
+
+/// A `MakeWriter` that appends everything it is handed to a shared buffer, so
+/// a test can assert on what the worker actually logged.
+#[derive(Clone)]
+struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+
+impl std::io::Write for CaptureWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut guard = self.0.lock().expect("log buffer");
+        std::io::Write::write(&mut *guard, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut guard = self.0.lock().expect("log buffer");
+        std::io::Write::flush(&mut *guard)
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureWriter {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Install a capturing `tracing` subscriber for one drain and return the
+/// stats alongside everything the worker logged at `WARN` or worse.
+///
+/// `#[tokio::test]` runs on a single-threaded runtime, so the thread-local
+/// default installed here covers every span the drain emits.
+struct CapturedLogs {
+    buffer: Arc<Mutex<Vec<u8>>>,
+    _guard: tracing::subscriber::DefaultGuard,
+}
+
+fn capture_logs() -> CapturedLogs {
+    let buffer = Arc::<Mutex<Vec<u8>>>::default();
+    let guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_writer(CaptureWriter(Arc::clone(&buffer)))
+            .with_max_level(tracing::Level::WARN)
+            // No ANSI: the assertions below match on the rendered `url=...`
+            // text, which colour codes would break up.
+            .with_ansi(false)
+            .finish(),
+    );
+    CapturedLogs {
+        buffer,
+        _guard: guard,
+    }
+}
+
+impl CapturedLogs {
+    /// The captured log output as text.
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.buffer.lock().expect("log buffer")).to_string()
     }
 }
 
@@ -357,4 +517,124 @@ async fn heartbeat_reports_idle_after_draining() {
         .expect("present");
     assert_eq!(run.status, db::task_runs::TaskRunStatus::Idle);
     assert!(run.heartbeat_at >= run.started_at);
+}
+
+#[tokio::test]
+async fn a_404_finishes_the_job_without_storing() {
+    // GIVEN a mock RDAP server that answers 404, and a queue holding one
+    // address from the network it claims to serve
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained for real
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the query ran, but nothing was stored and it is not counted as a
+    // failure — a 404 is an answer, not an outage
+    assert_eq!(stats.queried, 1);
+    assert_eq!(stats.not_found, 1);
+    assert_eq!(stats.saved, 0);
+    assert_eq!(stats.failed, 0);
+    // AND the job is done rather than requeued: retrying could not change it
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Done), Some(&1));
+    // AND no result row was written for the address
+    let addr: IpAddr = "1.0.0.0".parse().unwrap();
+    assert!(
+        db::results::get_rdap_result(&ctx.db, addr)
+            .await
+            .expect("get result")
+            .is_none(),
+        "a 404 must not store a result row"
+    );
+    // AND the warning that reports it names the RDAP query URL, which is the
+    // only place a 404's URL surfaces (a done job keeps no `last_error`)
+    let expected_url = format!("url=http://127.0.0.1:{port}/ip/1.0.0.0");
+    let logged = logs.text();
+    assert!(
+        logged.contains(&expected_url),
+        "the 404 warning should carry {expected_url}, got: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_retries_and_records_the_query_url() {
+    // GIVEN a mock RDAP server that answers 503 (a transient server failure)
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(
+        503,
+        r#"{"errorCode":503,"title":"Server Error"}"#.to_string(),
+    )
+    .await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.1").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once (attempt 1 of 2)
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN it failed rather than being stored as if it were good
+    assert_eq!(stats.queried, 1);
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.saved, 0);
+    assert_eq!(stats.not_found, 0);
+    // AND the row is back to pending for its retry
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&1));
+    // AND the persisted failure names the exact RDAP query URL, so a dead job
+    // can be reproduced by hand
+    let last_error = only_job_last_error(&ctx.db, &apnic)
+        .await
+        .expect("a failed job must record a last_error");
+    let expected_url = format!("http://127.0.0.1:{port}/ip/1.0.0.1");
+    assert!(
+        last_error.contains(&expected_url),
+        "last_error {last_error:?} should name {expected_url}"
+    );
+    assert!(
+        last_error.contains("503"),
+        "last_error {last_error:?} should carry the HTTP status"
+    );
+    // AND the retry warning carries the same URL as a structured field
+    let logged_url = format!("url={expected_url}");
+    let logged = logs.text();
+    assert!(
+        logged.contains(&logged_url),
+        "the retry warning should carry {logged_url}, got: {logged}"
+    );
 }
