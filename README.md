@@ -221,7 +221,9 @@ embedded migrations on connect. Modules:
   `FOR UPDATE SKIP LOCKED`, leases + retry)
 - `results` — the RDAP result store (latest-per-address `inet` upsert)
 - `geofeed` — per-line geofeed store (each valid RFC 8805 line mapped back to its
-  `rdap_results` row, queryable by `inet` containment)
+  `rdap_results` row, queryable by `inet` containment, by registry, and by
+  country — `alpha2code` is stored canonical-uppercase so `us` and `US` are one
+  country, and `list_countries` summarises the set)
 - `psl` — Public Suffix List store (rows keyed by reversed labels; `psl::resolve`
   answers whether a domain is within a public suffix's scope, and its eTLD / eTLD+1)
 - `nro` — NRO extended delegated-stats store (IP networks and ASN ranges by

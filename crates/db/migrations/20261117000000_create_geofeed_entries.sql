@@ -29,6 +29,26 @@
 -- line inside the range the signature actually covers" — a line the signature
 -- does not cover is `overclaimed`. When the feed is unsigned (or its signature
 -- block is malformed) every line is `not_applicable`.
+--
+-- `alpha2code` is stored as exactly two ASCII `A-Z` bytes, or NULL when the line
+-- declared no country. RFC 8805 §2.1.1.2 accepts the code case-insensitively,
+-- so a feed may write `us` where another writes `US`; folding to one case keeps
+-- them the same country rather than two silently distinct ones, and
+-- `db::geofeed::replace_entries` applies that fold on every write.
+--
+-- The CHECK pins the *shape* as well as the case, which is what makes the
+-- country index and `list_countries` trustworthy: an uppercase-but-bogus value
+-- (`USA`, `D1`, `DÉ`) or the empty string would otherwise index, and
+-- `list_countries` would report it as a country. The regex is matched under
+-- `COLLATE "C"` so `[A-Z]` means bytes 0x41-0x5A regardless of the database's
+-- default collation — a locale-dependent range here would make the constraint
+-- mean different things in different databases.
+--
+-- Note the fold is ASCII-only (`to_ascii_uppercase`), so a non-ASCII value is
+-- left as written and then rejected by the CHECK. That fails the whole
+-- `UNNEST` batch, not just the offending row: unreachable through the task
+-- pipeline, whose validator rejects non-ASCII first, but a caller of the public
+-- `replace_entries` should validate before calling.
 
 -- How a geofeed line's prefix relates to the referencing RDAP query network.
 CREATE TYPE geofeed_claim AS ENUM (
@@ -44,7 +64,7 @@ CREATE TABLE geofeed_entries (
     prefix              inet        NOT NULL,
     claim               geofeed_claim NOT NULL DEFAULT 'not_applicable',
     sig_claim           geofeed_claim NOT NULL DEFAULT 'not_applicable',
-    alpha2code          text,
+    alpha2code          text CHECK (alpha2code IS NULL OR (alpha2code COLLATE "C") ~ '^[A-Z]{2}$'),  -- exactly two ASCII A-Z; NULL means the line declared no country
     region              text,
     city                text,
     postal_code         text,
@@ -81,3 +101,25 @@ CREATE INDEX geofeed_entries_result_idx ON geofeed_entries (rdap_result_address)
 -- ordered scans.
 CREATE INDEX geofeed_entries_contained_prefix_idx
     ON geofeed_entries (prefix, id) WHERE claim = 'contained';
+
+-- Country-scoped listing of the contained set: `WHERE claim = 'contained' AND
+-- alpha2code = $1 [AND prefix > $2] ORDER BY prefix, id LIMIT $3`.
+--
+-- Same shape as the index above, with the equality column in front: `alpha2code`
+-- leads so the country filter is an index seek, `prefix` follows so the keyset
+-- cursor and the ORDER BY are both satisfied by index order, and `id` completes
+-- the key so `DISTINCT ON (prefix)`'s tiebreak needs no blocking sort.
+--
+-- This index also serves `list_countries` as an index-only scan: the distinct
+-- `(alpha2code, prefix)` pairs it folds are exactly the index's leading
+-- columns, so with the visibility map caught up (autovacuum) the query reads no
+-- heap pages at all.
+--
+-- `alpha2code IS NOT NULL` is part of the partial predicate to keep un-geolocated
+-- lines out of the index entirely — they can never satisfy `= $1`, and
+-- `list_countries` filters them out anyway. The planner still matches the
+-- equality against this index, since `alpha2code = $1` implies `IS NOT NULL`
+-- (verified under both custom and forced-generic plans).
+CREATE INDEX geofeed_entries_country_contained_idx
+    ON geofeed_entries (alpha2code, prefix, id)
+    WHERE claim = 'contained' AND alpha2code IS NOT NULL;

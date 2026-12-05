@@ -44,6 +44,27 @@ fn entry_with_claims(
     }
 }
 
+/// A `contained` entry with an explicit country (`None` = the line declared
+/// none). Region is left unset on purpose: it plays no part in the country reads,
+/// and setting it would suggest it participates in matching.
+fn entry_country(prefix: &str, line: i64, country: Option<&str>) -> NewGeofeedEntry {
+    NewGeofeedEntry {
+        prefix: prefix.parse().expect("prefix parses"),
+        claim: GeofeedClaim::Contained,
+        sig_claim: GeofeedClaim::NotApplicable,
+        alpha2code: country.map(str::to_string),
+        region: None,
+        city: None,
+        postal_code: None,
+        line_number: line,
+    }
+}
+
+/// The country codes of a country listing, for order/identity assertions.
+fn codes(summaries: &[geofeed::CountrySummary]) -> Vec<String> {
+    summaries.iter().map(|c| c.alpha2code.clone()).collect()
+}
+
 async fn seed_result_with_registry(ctx: &TestDb, addr: IpAddr, registry: Registry) {
     results::upsert_rdap_result(&ctx.db, addr, registry, None, None, "{}", None, None, None)
         .await
@@ -61,6 +82,25 @@ async fn store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> u64 {
         .expect("replace entries");
     tx.commit().await.expect("commit");
     n
+}
+
+/// A distinct, schema-valid alpha-2 code per index: `AA`, `AB`, … `AZ`, `BA`, …
+/// Two ASCII uppercase letters, which is exactly what the `alpha2code` column's
+/// `CHECK` admits. Used as a positional witness that survives the shape gate.
+fn alpha2_for(i: i64) -> String {
+    let hi = (b'A' + (i % 26) as u8) as char;
+    let lo = (b'A' + ((i / 26) % 26) as u8) as char;
+    format!("{hi}{lo}")
+}
+
+/// [`store`], but hands back the `Result` instead of unwinding, so a test can
+/// assert that a write was *rejected*. The transaction rolls back on drop when
+/// the replace fails, so a rejected write leaves nothing behind.
+async fn try_store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> db::Result<u64> {
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    let n = geofeed::replace_entries(&mut tx, addr, entries).await?;
+    tx.commit().await.expect("commit");
+    Ok(n)
 }
 
 #[tokio::test]
@@ -287,7 +327,7 @@ async fn large_batch_preserves_positional_alignment() {
                 _ => GeofeedClaim::NotApplicable,
             },
             alpha2code: if i % 2 == 0 {
-                Some(format!("C{i}"))
+                Some(alpha2_for(i))
             } else {
                 None
             },
@@ -323,6 +363,14 @@ async fn large_batch_preserves_positional_alignment() {
         let row = &hits[0];
         assert_eq!(row.line_number, i + 1);
         assert_eq!(row.alpha2code.is_some(), i % 2 == 0, "row {i} alpha2");
+        if i % 2 == 0 {
+            // AND the value itself lines up, not just its presence
+            assert_eq!(
+                row.alpha2code.as_deref(),
+                Some(alpha2_for(i).as_str()),
+                "row {i} alpha2 value must line up with its position"
+            );
+        }
         assert_eq!(row.region.is_some(), i % 3 == 0, "row {i} region");
         assert_eq!(row.city.is_some(), i % 5 == 0, "row {i} city");
         assert_eq!(row.postal_code.is_some(), i % 7 == 0, "row {i} postal");
@@ -676,4 +724,651 @@ async fn list_contained_cursor_is_exclusive_at_and_above_the_end() {
         "cursor is exclusive: the row itself must not reappear"
     );
     assert!(after_above.is_empty(), "nothing exists above the cursor");
+}
+
+#[tokio::test]
+async fn list_contained_for_country_filters_to_one_country() {
+    // GIVEN a contained prefix geolocated to DE under one result and one to FR
+    // under another
+    let ctx = fresh_db().await;
+    let de_addr: IpAddr = "198.51.100.1".parse().unwrap();
+    let fr_addr: IpAddr = "203.0.113.1".parse().unwrap();
+    seed_result_with_registry(&ctx, de_addr, Registry::Apnic).await;
+    seed_result_with_registry(&ctx, fr_addr, Registry::Arin).await;
+    store(
+        &ctx,
+        de_addr,
+        &[entry_country("198.51.100.0/24", 1, Some("DE"))],
+    )
+    .await;
+    store(
+        &ctx,
+        fr_addr,
+        &[entry_country("203.0.113.0/24", 1, Some("FR"))],
+    )
+    .await;
+    // WHEN filtering to DE
+    let de = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("list DE");
+    // THEN only the DE-attributed prefix comes back, tagged with its registry
+    assert_eq!(de.len(), 1, "DE should see exactly one prefix");
+    assert_eq!(de[0].prefix.to_string(), "198.51.100.0/24");
+    assert_eq!(de[0].alpha2code.as_deref(), Some("DE"));
+    assert_eq!(de[0].registry, Registry::Apnic);
+    // AND filtering to FR sees the other one
+    let fr = geofeed::list_contained_for_country(&ctx.db, "FR", None, 10)
+        .await
+        .expect("list FR");
+    assert_eq!(fr.len(), 1, "FR should see exactly one prefix");
+    assert_eq!(fr[0].prefix.to_string(), "203.0.113.0/24");
+    assert_eq!(fr[0].registry, Registry::Arin);
+    // AND a country with nothing seeded yields no rows
+    let gb = geofeed::list_contained_for_country(&ctx.db, "GB", None, 10)
+        .await
+        .expect("list GB");
+    assert!(gb.is_empty(), "no GB rows were seeded");
+    // AND the unfiltered listing sees both
+    let all = geofeed::list_contained(&ctx.db, None, 10)
+        .await
+        .expect("list all");
+    assert_eq!(all.len(), 2, "unfiltered listing should see both countries");
+}
+
+#[tokio::test]
+async fn list_contained_for_country_matches_lowercase_input() {
+    // GIVEN an entry written from a feed that used a lowercase country code
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[entry_country("198.51.100.0/24", 1, Some("de"))],
+    )
+    .await;
+    // AND the write path folded it to the canonical case on the way in
+    let hits = geofeed::find_containing(&ctx.db, "198.51.100.9/32".parse::<IpNet>().unwrap())
+        .await
+        .expect("find");
+    assert_eq!(
+        hits[0].alpha2code.as_deref(),
+        Some("DE"),
+        "replace_entries must store the canonical case"
+    );
+    // WHEN querying with either case
+    let lower = geofeed::list_contained_for_country(&ctx.db, "de", None, 10)
+        .await
+        .expect("lowercase query");
+    let upper = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("uppercase query");
+    // THEN both return the same row — the API is case-insensitive
+    assert_eq!(lower.len(), 1, "lowercase input must still match");
+    assert_eq!(upper.len(), 1);
+    assert_eq!(lower[0].prefix, upper[0].prefix);
+}
+
+#[tokio::test]
+async fn list_contained_for_country_excludes_null_country() {
+    // GIVEN a contained entry that declared no country at all
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(&ctx, addr, &[entry_country("198.51.100.0/24", 1, None)]).await;
+    assert_eq!(
+        geofeed::count_for_result(&ctx.db, addr).await.unwrap(),
+        1,
+        "the row exists"
+    );
+    // WHEN listing for a real country, and for the empty code
+    let de = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("list DE");
+    let empty = geofeed::list_contained_for_country(&ctx.db, "", None, 10)
+        .await
+        .expect("list empty");
+    // THEN neither surfaces the un-geolocated row
+    assert!(de.is_empty(), "a NULL country matches no country code");
+    assert!(empty.is_empty(), "the empty code is not a country either");
+    // AND the unfiltered listing still sees it, with its country absent
+    let all = geofeed::list_contained(&ctx.db, None, 10)
+        .await
+        .expect("list all");
+    assert_eq!(all.len(), 1);
+    assert_eq!(all[0].alpha2code, None);
+}
+
+#[tokio::test]
+async fn list_contained_for_country_excludes_other_claim_classes() {
+    // GIVEN one prefix per claim class, every one geolocated to DE
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let mut entries = Vec::new();
+    for (prefix, line, claim) in [
+        ("198.51.100.0/24", 1, GeofeedClaim::Contained),
+        ("203.0.113.0/24", 2, GeofeedClaim::PartiallyOverclaimed),
+        ("203.0.114.0/24", 3, GeofeedClaim::Overclaimed),
+        ("203.0.115.0/24", 4, GeofeedClaim::NotApplicable),
+    ] {
+        let mut e = entry_with_claim(prefix, line, claim);
+        e.alpha2code = Some("DE".into());
+        entries.push(e);
+    }
+    store(&ctx, addr, &entries).await;
+    // WHEN listing by country
+    let de = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("list DE");
+    // THEN only the contained prefix appears — the country filter must not
+    // widen the set past the claim boundary the other listings respect
+    assert_eq!(de.len(), 1, "only the contained prefix should be listed");
+    assert_eq!(de[0].prefix.to_string(), "198.51.100.0/24");
+}
+
+#[tokio::test]
+async fn list_contained_for_country_collapses_a_prefix_shared_by_two_results() {
+    // GIVEN the same contained prefix stored under two results, both geolocated
+    // to the same country
+    let ctx = fresh_db().await;
+    let a: IpAddr = "192.0.2.1".parse().unwrap();
+    let b: IpAddr = "192.0.2.2".parse().unwrap();
+    seed_result(&ctx, a).await;
+    seed_result(&ctx, b).await;
+    store(&ctx, a, &[entry_country("198.51.100.0/24", 1, Some("DE"))]).await;
+    store(&ctx, b, &[entry_country("198.51.100.0/24", 7, Some("DE"))]).await;
+    // AND the raw table really does hold the duplication
+    assert_eq!(geofeed::count_for_result(&ctx.db, a).await.unwrap(), 1);
+    assert_eq!(geofeed::count_for_result(&ctx.db, b).await.unwrap(), 1);
+    // WHEN listing by country
+    let de = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("list DE");
+    // THEN the fan-out collapses to one row per distinct prefix, keeping the
+    // lowest-`id` (oldest) insert as the representative
+    assert_eq!(de.len(), 1, "shared prefix should yield one row");
+    assert_eq!(
+        de[0].line_number, 1,
+        "lowest-id (oldest) row should win the DISTINCT ON tiebreak"
+    );
+    assert_eq!(de[0].rdap_result_address, a);
+}
+
+#[tokio::test]
+async fn list_contained_for_country_shows_a_disputed_prefix_in_both_countries() {
+    // GIVEN one prefix that two feeds geolocate differently: DE under one
+    // result, FR under another
+    let ctx = fresh_db().await;
+    let de_addr: IpAddr = "192.0.2.1".parse().unwrap();
+    let fr_addr: IpAddr = "192.0.2.2".parse().unwrap();
+    seed_result(&ctx, de_addr).await;
+    seed_result(&ctx, fr_addr).await;
+    store(
+        &ctx,
+        de_addr,
+        &[entry_country("198.51.100.0/24", 1, Some("DE"))],
+    )
+    .await;
+    store(
+        &ctx,
+        fr_addr,
+        &[entry_country("198.51.100.0/24", 2, Some("FR"))],
+    )
+    .await;
+    // WHEN listing each country
+    let de = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("list DE");
+    let fr = geofeed::list_contained_for_country(&ctx.db, "FR", None, 10)
+        .await
+        .expect("list FR");
+    // THEN the disputed prefix surfaces once in each listing — the country axis
+    // keeps conflicting feeds visible rather than silently merging them
+    assert_eq!(de.len(), 1, "DE should see the prefix");
+    assert_eq!(de[0].alpha2code.as_deref(), Some("DE"));
+    assert_eq!(fr.len(), 1, "FR should see the same prefix too");
+    assert_eq!(fr[0].alpha2code.as_deref(), Some("FR"));
+    assert_eq!(de[0].prefix, fr[0].prefix, "both listings name one prefix");
+    // AND the unfiltered listing still collapses it to a single row, whose
+    // country is the winning row's rather than the prefix's
+    let all = geofeed::list_contained(&ctx.db, None, 10)
+        .await
+        .expect("list all");
+    assert_eq!(all.len(), 1, "unfiltered listing collapses to one row");
+    assert_eq!(
+        all[0].alpha2code.as_deref(),
+        Some("DE"),
+        "the collapsed row reports the lowest-id row's country, not the prefix's"
+    );
+}
+
+#[tokio::test]
+async fn list_contained_for_country_keyset_walk_covers_every_prefix_once() {
+    // GIVEN eight distinct contained prefixes all geolocated to DE, straddling
+    // the ordering boundaries that matter (a same-address /8-vs-/16 tiebreak,
+    // and the v4/v6 family boundary), plus two FR decoys that must never enter
+    // the walk
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let de_prefixes = [
+        "10.0.0.0/8",
+        "10.0.0.0/16",
+        "10.1.0.0/24",
+        "10.2.0.0/24",
+        "10.3.0.0/24",
+        "10.4.0.0/24",
+        "2001:db8::/32",
+        "2001:db8:1::/48",
+    ];
+    let mut entries: Vec<NewGeofeedEntry> = de_prefixes
+        .iter()
+        .enumerate()
+        .map(|(i, p)| entry_country(p, i as i64 + 1, Some("DE")))
+        .collect();
+    entries.push(entry_country("172.16.0.0/12", 100, Some("FR")));
+    entries.push(entry_country("172.17.0.0/16", 101, Some("FR")));
+    store(&ctx, addr, &entries).await;
+    // WHEN paging through DE with a page size of 3 until a short page arrives
+    let mut got: Vec<IpNet> = Vec::new();
+    let mut after: Option<IpNet> = None;
+    let mut pages = 0usize;
+    loop {
+        let page = geofeed::list_contained_for_country(&ctx.db, "DE", after, 3)
+            .await
+            .expect("page");
+        let len = page.len();
+        pages += 1;
+        for row in page {
+            assert_eq!(
+                row.alpha2code.as_deref(),
+                Some("DE"),
+                "no other country may leak into the walk"
+            );
+            after = Some(row.prefix);
+            got.push(row.prefix);
+        }
+        assert!(pages <= 20, "keyset walk failed to terminate");
+        if len < 3 {
+            break;
+        }
+    }
+    // THEN the walk covered exactly the DE set, with no repeats and no decoys
+    let expected: std::collections::HashSet<IpNet> =
+        de_prefixes.iter().map(|p| p.parse().unwrap()).collect();
+    let seen: std::collections::HashSet<IpNet> = got.iter().copied().collect();
+    assert_eq!(seen, expected, "walk should cover exactly the DE prefixes");
+    assert_eq!(got.len(), 8, "no prefix should repeat across pages");
+    // AND the walk advanced strictly forward
+    for w in got.windows(2) {
+        assert!(
+            pg_inet_key(w[0]) < pg_inet_key(w[1]),
+            "walk must be strictly increasing: {} then {}",
+            w[0],
+            w[1]
+        );
+    }
+    // AND the same-address mask tiebreak came back ascending by mask
+    assert_eq!(got[0].to_string(), "10.0.0.0/8");
+    assert_eq!(got[1].to_string(), "10.0.0.0/16");
+    // AND the v6 pair closed the walk, after every v4 prefix
+    assert_eq!(got[6].to_string(), "2001:db8::/32");
+    assert_eq!(got[7].to_string(), "2001:db8:1::/48");
+}
+
+#[tokio::test]
+async fn list_countries_returns_each_country_once_sorted() {
+    // GIVEN contained prefixes across three countries, seeded out of order and
+    // with DE written twice (once lowercase)
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_country("10.1.0.0/24", 1, Some("FR")),
+            entry_country("10.2.0.0/24", 2, Some("DE")),
+            entry_country("10.3.0.0/24", 3, Some("GB")),
+            entry_country("10.4.0.0/24", 4, Some("de")),
+        ],
+    )
+    .await;
+    // WHEN listing the countries
+    let got = codes(&geofeed::list_countries(&ctx.db).await.expect("countries"));
+    // THEN each country appears exactly once, in canonical uppercase, ordered
+    // by code — the lowercase write folded into the same entry as its twin
+    assert_eq!(got, vec!["DE", "FR", "GB"]);
+}
+
+#[tokio::test]
+async fn list_countries_counts_distinct_prefixes_not_rows() {
+    // GIVEN one DE prefix stored under two results (the fan-out) plus a second
+    // distinct DE prefix
+    let ctx = fresh_db().await;
+    let a: IpAddr = "192.0.2.1".parse().unwrap();
+    let b: IpAddr = "192.0.2.2".parse().unwrap();
+    seed_result(&ctx, a).await;
+    seed_result(&ctx, b).await;
+    store(
+        &ctx,
+        a,
+        &[
+            entry_country("198.51.100.0/24", 1, Some("DE")),
+            entry_country("198.51.101.0/24", 2, Some("DE")),
+        ],
+    )
+    .await;
+    store(&ctx, b, &[entry_country("198.51.100.0/24", 3, Some("DE"))]).await;
+    // AND the raw table really does hold three DE rows
+    assert_eq!(geofeed::count_for_result(&ctx.db, a).await.unwrap(), 2);
+    assert_eq!(geofeed::count_for_result(&ctx.db, b).await.unwrap(), 1);
+    // WHEN counting by country
+    let countries = geofeed::list_countries(&ctx.db).await.expect("countries");
+    // THEN the count is distinct prefixes, not rows — the fan-out must not
+    // inflate the address space a country appears to own
+    assert_eq!(countries.len(), 1);
+    assert_eq!(countries[0].alpha2code, "DE");
+    assert_eq!(
+        countries[0].prefixes, 2,
+        "three rows must collapse to two distinct prefixes"
+    );
+}
+
+#[tokio::test]
+async fn list_countries_excludes_null_country_and_other_claims() {
+    // GIVEN a contained DE prefix, a contained prefix with no country, and an
+    // overclaimed FR prefix
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let mut overclaimed = entry_with_claim("203.0.113.0/24", 3, GeofeedClaim::Overclaimed);
+    overclaimed.alpha2code = Some("FR".into());
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_country("198.51.100.0/24", 1, Some("DE")),
+            entry_country("198.51.102.0/24", 2, None),
+            overclaimed,
+        ],
+    )
+    .await;
+    // WHEN listing countries
+    let got = codes(&geofeed::list_countries(&ctx.db).await.expect("countries"));
+    // THEN only the contained, country-bearing prefix contributes: an
+    // undeclared country is not a country, and the listing is scoped to the
+    // same claim class `list_contained_for_country` reads
+    assert_eq!(got, vec!["DE"]);
+}
+
+#[tokio::test]
+async fn list_countries_agrees_with_the_country_listings() {
+    // GIVEN three countries with different prefix counts, plus fan-out and a
+    // country-less row
+    let ctx = fresh_db().await;
+    let a: IpAddr = "192.0.2.1".parse().unwrap();
+    let b: IpAddr = "192.0.2.2".parse().unwrap();
+    seed_result(&ctx, a).await;
+    seed_result(&ctx, b).await;
+    store(
+        &ctx,
+        a,
+        &[
+            entry_country("10.1.0.0/24", 1, Some("DE")),
+            entry_country("10.2.0.0/24", 2, Some("DE")),
+            entry_country("10.3.0.0/24", 3, Some("FR")),
+            entry_country("10.4.0.0/24", 4, None),
+        ],
+    )
+    .await;
+    store(
+        &ctx,
+        b,
+        &[
+            entry_country("10.1.0.0/24", 5, Some("DE")),
+            entry_country("10.5.0.0/24", 6, Some("GB")),
+        ],
+    )
+    .await;
+    // WHEN comparing each summary against the listing it claims to describe
+    let countries = geofeed::list_countries(&ctx.db).await.expect("countries");
+    // THEN every summary's count equals the rows its country listing returns —
+    // the two reads must stay honest with each other
+    assert_eq!(countries.len(), 3, "DE, FR and GB own prefixes");
+    for summary in &countries {
+        let rows = geofeed::list_contained_for_country(&ctx.db, &summary.alpha2code, None, 1000)
+            .await
+            .expect("listing");
+        assert_eq!(
+            rows.len() as i64,
+            summary.prefixes,
+            "{}: summary count must match the listing",
+            summary.alpha2code
+        );
+    }
+    // AND the split is what the seed data says it is
+    let counts: Vec<(&str, i64)> = countries
+        .iter()
+        .map(|c| (c.alpha2code.as_str(), c.prefixes))
+        .collect();
+    assert_eq!(counts, vec![("DE", 2), ("FR", 1), ("GB", 1)]);
+}
+
+#[tokio::test]
+async fn replace_entries_stores_alpha2code_uppercase() {
+    // GIVEN entries written in mixed case, one already canonical, and one with
+    // no country
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_country("198.51.100.0/24", 1, Some("us")),
+            entry_country("198.51.101.0/24", 2, Some("De")),
+            entry_country("198.51.102.0/24", 3, Some("JP")),
+            entry_country("198.51.103.0/24", 4, None),
+        ],
+    )
+    .await;
+    // WHEN reading the rows back (listing order is inet order: 100, 101, 102, 103)
+    let rows = geofeed::list_contained(&ctx.db, None, 10)
+        .await
+        .expect("list");
+    // THEN every stored code is uppercase, and an absent country stayed absent
+    // rather than being folded into a sentinel
+    let stored: Vec<Option<String>> = rows.iter().map(|r| r.alpha2code.clone()).collect();
+    assert_eq!(
+        stored,
+        vec![
+            Some("US".into()),
+            Some("DE".into()),
+            Some("JP".into()),
+            None,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn lowercase_insert_bypassing_replace_entries_is_rejected() {
+    // GIVEN a seeded result to satisfy the foreign key
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    const INSERT: &str = "INSERT INTO geofeed_entries
+         (rdap_result_address, prefix, claim, sig_claim, alpha2code, line_number)
+     VALUES ($1, $2, 'contained', 'not_applicable', $3, 1)";
+    // WHEN a raw insert bypasses `replace_entries` with a lowercase code
+    let bad = sqlx::query(INSERT)
+        .bind(IpNet::from(addr))
+        .bind("198.51.100.0/24".parse::<IpNet>().unwrap())
+        .bind("us")
+        .execute(ctx.db.pool())
+        .await;
+    // THEN the column CHECK rejects it: the canonical-case invariant the
+    // country index is keyed on cannot be bypassed by a writer that skips the
+    // crate's own write path
+    assert!(
+        bad.is_err(),
+        "the CHECK must reject a non-uppercase country code"
+    );
+    // AND the same raw path accepts a canonical code
+    let ok = sqlx::query(INSERT)
+        .bind(IpNet::from(addr))
+        .bind("198.51.101.0/24".parse::<IpNet>().unwrap())
+        .bind("US")
+        .execute(ctx.db.pool())
+        .await;
+    assert!(ok.is_ok(), "a canonical code must pass the CHECK");
+    // AND a NULL country is still allowed through the raw path
+    let null_ok = sqlx::query(INSERT)
+        .bind(IpNet::from(addr))
+        .bind("198.51.102.0/24".parse::<IpNet>().unwrap())
+        .bind(None::<String>)
+        .execute(ctx.db.pool())
+        .await;
+    assert!(null_ok.is_ok(), "an undeclared country must pass the CHECK");
+}
+
+#[tokio::test]
+async fn replace_entries_rejects_empty_country() {
+    // GIVEN an otherwise-valid batch whose country is the empty string. The old
+    // case-only CHECK let this through (`'' = upper('')` is true), and it then
+    // surfaced as a country in `list_countries`.
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    // WHEN storing it
+    let res = try_store(&ctx, addr, &[entry_country("198.51.100.0/24", 1, Some(""))]).await;
+    // THEN the shape CHECK rejects it
+    assert!(res.is_err(), "an empty country code must be rejected");
+    // AND nothing was stored
+    assert_eq!(
+        geofeed::count_for_result(&ctx.db, addr).await.unwrap(),
+        0,
+        "a rejected write must leave no row"
+    );
+}
+
+#[tokio::test]
+async fn replace_entries_rejects_malformed_country() {
+    // GIVEN codes that are uppercase-but-not-a-country: too long, too short,
+    // non-alphabetic, non-ASCII, and whitespace
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    // WHEN each is stored
+    for bad in ["USA", "D1", "1", "ZZZ", "DÉ", " ", "2"] {
+        let res = try_store(
+            &ctx,
+            addr,
+            &[entry_country("198.51.100.0/24", 1, Some(bad))],
+        )
+        .await;
+        // THEN each is rejected by the shape CHECK
+        assert!(res.is_err(), "{bad:?} must be rejected as a country code");
+    }
+    assert_eq!(geofeed::count_for_result(&ctx.db, addr).await.unwrap(), 0);
+    // AND a well-formed code through the same helper does store, so the gate is
+    // the shape and not something blanket about the batch
+    let ok = try_store(
+        &ctx,
+        addr,
+        &[entry_country("198.51.100.0/24", 1, Some("DE"))],
+    )
+    .await;
+    assert!(ok.is_ok(), "a well-formed code must be accepted");
+}
+
+#[tokio::test]
+async fn one_bad_country_fails_the_whole_batch() {
+    // GIVEN a batch of valid entries with one malformed country in the middle
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let entries = [
+        entry_country("198.51.100.0/24", 1, Some("DE")),
+        entry_country("198.51.101.0/24", 2, Some("USA")),
+        entry_country("198.51.102.0/24", 3, Some("FR")),
+    ];
+    // WHEN storing the batch
+    let res = try_store(&ctx, addr, &entries).await;
+    // THEN the single UNNEST insert fails for all three rows, not just the bad
+    // one — the batch-failure mode documented on `replace_entries`
+    assert!(res.is_err(), "one bad code must fail the whole batch");
+    assert_eq!(
+        geofeed::count_for_result(&ctx.db, addr).await.unwrap(),
+        0,
+        "the failed batch must leave no partial rows"
+    );
+}
+
+#[tokio::test]
+async fn list_contained_for_country_limit_contract() {
+    // GIVEN one contained DE prefix
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[entry_country("198.51.100.0/24", 1, Some("DE"))],
+    )
+    .await;
+    // WHEN asking for a zero-sized page
+    let zero = geofeed::list_contained_for_country(&ctx.db, "DE", None, 0)
+        .await
+        .expect("zero limit");
+    // THEN the page is empty — indistinguishable from end-of-set, exactly as
+    // `list_contained` behaves and the shared contract says
+    assert!(zero.is_empty(), "limit 0 yields an empty page");
+    // AND a negative limit is a database error rather than a silent empty page
+    let negative = geofeed::list_contained_for_country(&ctx.db, "DE", None, -1).await;
+    assert!(negative.is_err(), "a negative limit must be rejected");
+}
+
+#[tokio::test]
+async fn list_countries_on_an_empty_database_returns_nothing() {
+    // GIVEN a fresh database with no geofeed entries at all
+    let ctx = fresh_db().await;
+    // WHEN listing countries
+    let got = geofeed::list_countries(&ctx.db).await.expect("countries");
+    // THEN the result is an empty list, not an error and not a NULL row
+    assert!(got.is_empty(), "no entries means no countries");
+}
+
+#[tokio::test]
+async fn list_contained_for_country_cursor_from_another_country_pages_correctly() {
+    // GIVEN a DE prefix below an FR prefix, and a second DE prefix above it
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[
+            entry_country("10.0.0.0/8", 1, Some("DE")),
+            entry_country("10.128.0.0/9", 2, Some("FR")),
+            entry_country("172.16.0.0/12", 3, Some("DE")),
+        ],
+    )
+    .await;
+    // WHEN resuming the DE listing from a cursor that names the FR prefix
+    let cursor = "10.128.0.0/9".parse::<IpNet>().unwrap();
+    let page = geofeed::list_contained_for_country(&ctx.db, "DE", Some(cursor), 10)
+        .await
+        .expect("page");
+    // THEN the walk resumes above the cursor: the DE prefix below it is behind
+    // it, and the FR row the cursor names is never yielded into this listing
+    let got: Vec<String> = page.iter().map(|r| r.prefix.to_string()).collect();
+    assert_eq!(got, vec!["172.16.0.0/12"]);
+    // AND from no cursor the DE listing sees both of its own prefixes
+    let all = geofeed::list_contained_for_country(&ctx.db, "DE", None, 10)
+        .await
+        .expect("first page");
+    let all_got: Vec<String> = all.iter().map(|r| r.prefix.to_string()).collect();
+    assert_eq!(all_got, vec!["10.0.0.0/8", "172.16.0.0/12"]);
 }

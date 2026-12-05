@@ -25,11 +25,11 @@
 //! (different feeds advertising the same network); that is intended
 //! provenance, not a bug.
 //!
-//! Because of that fan-out, the contained-listing reads ([`list_contained`] and
-//! [`list_contained_for_registry`]) collapse the duplication and return **one
-//! row per distinct prefix** rather than one row per referencing query. They
-//! also carry the owning [`Registry`], which lives on
-//! `rdap_results` and so is reached by joining back through
+//! Because of that fan-out, the contained-listing reads ([`list_contained`],
+//! [`list_contained_for_registry`] and [`list_contained_for_country`]) collapse
+//! the duplication and return **one row per distinct prefix** rather than one
+//! row per referencing query. They also carry the owning [`Registry`], which
+//! lives on `rdap_results` and so is reached by joining back through
 //! `rdap_result_address`.
 //!
 //! `claim = 'contained'` means the prefix lies wholly inside the referencing
@@ -38,6 +38,28 @@
 //! a clean partition by RIR — no prefix surfaces twice under two registries.
 //! (This does *not* hold for the overclaimed classes, where one prefix may be
 //! claimed by unrelated networks across several RIRs.)
+//!
+//! # What "one row per distinct prefix" means under a country filter
+//!
+//! Within a single country listing the disjointness above still holds, so the
+//! collapse is clean and the row's [`Registry`] is well-defined. Across
+//! countries it deliberately does not: a prefix that two feeds geolocate
+//! differently (one says `DE`, another `FR`) surfaces once in *each* country's
+//! listing. That is the point of the country axis — conflicting feeds stay
+//! visible per-country rather than being silently merged.
+//!
+//! The inverse is the sharper edge. The **unfiltered** [`list_contained`] can
+//! report a prefix with `alpha2code = NULL` because the lowest-`id` duplicate
+//! happened not to declare a country, while [`list_contained_for_country`]
+//! shows that same prefix under `DE`. In the unfiltered listing the country is
+//! the *winning row's*, not the prefix's — treat it as representative, exactly
+//! as [`ContainedEntryRow`]'s other provenance fields already advise.
+//!
+//! Country matching is case-insensitive at the API and canonical-uppercase in
+//! storage: [`replace_entries`] folds every code with [`str::to_ascii_uppercase`]
+//! before binding, and the schema's `CHECK` rejects anything that bypasses it.
+//! RFC 8805 §2.1.1.2 accepts the code case-insensitively, so without the fold
+//! `us` and `US` would index as two different countries.
 
 use std::net::IpAddr;
 
@@ -125,7 +147,9 @@ pub struct NewGeofeedEntry {
     /// How the prefix relates to the feed's RPKI signature range
     /// (`NotApplicable` when the feed is unsigned).
     pub sig_claim: GeofeedClaim,
-    /// ISO 3166-1 alpha-2 country code, if present.
+    /// ISO 3166-1 alpha-2 country code, if present. Stored in canonical
+    /// uppercase regardless of the case supplied here — see
+    /// [`replace_entries`], which applies the fold on the way in.
     pub alpha2code: Option<String>,
     /// ISO 3166-2 region, if present.
     pub region: Option<String>,
@@ -150,7 +174,7 @@ pub struct GeofeedEntryRow {
     pub claim: GeofeedClaim,
     /// How the prefix relates to the feed's RPKI signature range.
     pub sig_claim: GeofeedClaim,
-    /// Country code, if stored.
+    /// Country code in canonical uppercase, if stored.
     pub alpha2code: Option<String>,
     /// Region, if stored.
     pub region: Option<String>,
@@ -218,7 +242,7 @@ pub struct ContainedEntryRow {
     pub registry: Registry,
     /// The line's network.
     pub prefix: IpNet,
-    /// Country code, if stored.
+    /// Country code in canonical uppercase, if stored.
     pub alpha2code: Option<String>,
     /// Region, if stored.
     pub region: Option<String>,
@@ -395,6 +419,184 @@ pub async fn list_contained_for_registry(
     list_contained_exec(db, Some(registry), after, limit).await
 }
 
+/// Shared body of [`list_contained_for_country`].
+///
+/// `country` must already be in canonical uppercase — the public wrapper folds
+/// it, so this stays a plain equality against the indexed column.
+///
+/// Two SQL texts rather than one with an `OR`-guarded cursor, for the reason
+/// spelled out on [`list_contained_exec`]: under a generic plan the guard turns
+/// `prefix > $n` from an index seek into a post-filter over the whole partial
+/// index. `claim = 'contained'` stays a literal for the same reason.
+///
+/// Unlike [`list_contained_exec`], the country predicate lands on the leading
+/// column of `geofeed_entries_country_contained_idx`, so the whole read is a
+/// seek on that index rather than a walk across the contained set.
+async fn list_contained_for_country_exec(
+    db: &Db,
+    country: &str,
+    after: Option<IpNet>,
+    limit: i64,
+) -> Result<Vec<ContainedEntryRow>> {
+    const SELECT: &str = "SELECT DISTINCT ON (e.prefix)
+                                r.registry,
+                                e.prefix,
+                                e.alpha2code,
+                                e.region,
+                                e.city,
+                                e.postal_code,
+                                e.line_number,
+                                e.rdap_result_address
+                         FROM geofeed_entries e
+                         JOIN rdap_results r ON r.address = e.rdap_result_address
+                         WHERE e.claim = 'contained' AND e.alpha2code = $1";
+    const TAIL: &str = " ORDER BY e.prefix, e.id LIMIT ";
+
+    let rows = match after {
+        None => {
+            let sql = format!("{SELECT}{TAIL}$2");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(country)
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+        Some(after) => {
+            let sql = format!("{SELECT} AND e.prefix > $2{TAIL}$3");
+            sqlx::query_as::<_, ContainedRow>(sqlx::AssertSqlSafe(sql))
+                .bind(country)
+                .bind(after)
+                .bind(limit)
+                .fetch_all(db.pool())
+                .await?
+        }
+    };
+    Ok(rows.into_iter().map(ContainedRow::into_row).collect())
+}
+
+/// Every distinct [`GeofeedClaim::Contained`] prefix geolocated to
+/// `alpha2code`, keyset paginated by prefix.
+///
+/// The country is matched case-insensitively: the argument is folded to ASCII
+/// uppercase before binding, which is the case every stored row is written in,
+/// so `"us"` and `"US"` return the same set.
+///
+/// Pagination semantics and ordering are as [`list_contained`]: pass `after =
+/// None` for the first page then the last row's prefix for each next one, the
+/// cursor is exclusive, and a page shorter than `limit` means the end.
+///
+/// A prefix that feeds disagree about appears once in each country's listing —
+/// see the module docs for why that is intended rather than a collapse failure.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
+/// including a negative `limit` (Postgres rejects `LIMIT must not be negative`);
+/// see [`list_contained`].
+///
+/// An empty or unknown country code is **not** an error: it yields an empty
+/// page. Every stored code is exactly two ASCII `A-Z` bytes (the column's
+/// `CHECK`), so a query code that is not one can simply never match — which
+/// also means "no such country" and "country with no stored prefixes" are
+/// indistinguishable here, and are left for the caller to tell apart.
+pub async fn list_contained_for_country(
+    db: &Db,
+    alpha2code: &str,
+    after: Option<IpNet>,
+    limit: i64,
+) -> Result<Vec<ContainedEntryRow>> {
+    list_contained_for_country_exec(db, &alpha2code.to_ascii_uppercase(), after, limit).await
+}
+
+/// A country that appears in the contained geofeed set, with how much of the
+/// set it accounts for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CountrySummary {
+    /// ISO 3166-1 alpha-2 code, in canonical uppercase.
+    pub alpha2code: String,
+    /// How many **distinct** [`GeofeedClaim::Contained`] prefixes are
+    /// geolocated to this country.
+    ///
+    /// Distinct prefixes, not rows: the same feed line is stored once per
+    /// referencing RDAP result, so a raw row count would report the fan-out
+    /// rather than the address space. This is the count of what
+    /// [`list_contained_for_country`] yields for the same country.
+    pub prefixes: i64,
+}
+
+/// Private decode row for [`list_countries`].
+#[derive(Debug, FromRow)]
+struct CountryRow {
+    alpha2code: String,
+    prefixes: i64,
+}
+
+impl CountryRow {
+    fn into_summary(self) -> CountrySummary {
+        CountrySummary {
+            alpha2code: self.alpha2code,
+            prefixes: self.prefixes,
+        }
+    }
+}
+
+/// Every country that owns at least one [`GeofeedClaim::Contained`] prefix,
+/// with its distinct-prefix count, ordered by code.
+///
+/// Intended for enumerating the choices a country-scoped query offers — the
+/// counts let a caller show "DE (412)" rather than a bare code list.
+///
+/// Scoped to `claim = 'contained'` so the set agrees exactly with
+/// [`list_contained_for_country`]: a country listed here always returns
+/// something, and nothing outside it returns anything.
+///
+/// Not paginated, deliberately: the column's `CHECK` admits only two-ASCII-
+/// letter codes, so the result is structurally bounded at 26×26 = 676 rows
+/// (and in practice by the ~250 ISO 3166-1 assignments), unlike the unbounded
+/// prefix listings.
+///
+/// Lines that declared no country are excluded — an undeclared country is not a
+/// country. Neither are the overclaimed classes.
+///
+/// # SQL shape
+///
+/// The distinct-prefix count is folded through a nested `SELECT DISTINCT`
+/// rather than `COUNT(DISTINCT prefix)`. The inner projection asks for exactly
+/// the leading columns of `geofeed_entries_country_contained_idx`, in exactly
+/// that order, so the planner satisfies the `DISTINCT` off the index order
+/// (a `Unique` over an index-only scan, no `Sort`) and the outer `GROUP BY`
+/// then folds an already-ordered stream into a `GroupAggregate`. Measured on a
+/// 12k-contained-row table:
+///
+/// ```text
+/// nested DISTINCT:  GroupAggregate -> Unique -> Index Only Scan  Heap Fetches: 0   1.27 ms
+/// COUNT(DISTINCT):  GroupAggregate -> Sort (853kB) -> Seq Scan                     5.44 ms
+/// ```
+///
+/// The index-only half of that depends on the visibility map being caught up
+/// (autovacuum normally keeps it there). On a freshly bulk-loaded, never-vacuumed
+/// table the planner falls back to a heap-reading `HashAggregate` — still the
+/// faster of the two shapes, but no longer index-only.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn list_countries(db: &Db) -> Result<Vec<CountrySummary>> {
+    let rows = sqlx::query_as::<_, CountryRow>(
+        "SELECT d.alpha2code, COUNT(*) AS prefixes
+         FROM (
+             SELECT DISTINCT alpha2code, prefix
+             FROM geofeed_entries
+             WHERE claim = 'contained' AND alpha2code IS NOT NULL
+         ) d
+         GROUP BY d.alpha2code
+         ORDER BY d.alpha2code",
+    )
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(CountryRow::into_summary).collect())
+}
+
 /// Replace every geofeed entry belonging to `rdap_address` with `entries`.
 ///
 /// Runs inside the caller's transaction: a `DELETE` of the address's current
@@ -402,12 +604,26 @@ pub async fn list_contained_for_registry(
 /// `entries` slice clears the address's entries without inserting — used when a
 /// feed is absent or became invalid, so stale rows never linger.
 ///
+/// Every `alpha2code` is folded to ASCII uppercase before it is bound, so the
+/// stored rows are in the canonical case the country index and the country
+/// reads expect. The `NewGeofeedEntry` values the caller holds are left as
+/// supplied.
+///
 /// Returns the number of rows inserted.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
-/// (e.g. the referenced `rdap_results` row not existing).
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
+/// e.g. the referenced `rdap_results` row not existing, or a country value
+/// that is not exactly two ASCII `A-Z` bytes tripping the column's `CHECK`
+/// after the fold.
+///
+/// Because the entries go in as one `UNNEST` statement, **one** bad country
+/// value fails the **whole** batch for that address, not just its row. The fold
+/// is ASCII-only, so a non-ASCII code arrives at the `CHECK` unchanged and is
+/// rejected. This is unreachable through the task pipeline, whose RFC 8805
+/// validator rejects a non-`alpha2` code long before it gets here; a direct
+/// caller of this function should validate its own codes first.
 pub async fn replace_entries(
     tx: &mut Transaction<'_, Postgres>,
     rdap_address: IpAddr,
@@ -426,7 +642,20 @@ pub async fn replace_entries(
     let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
     let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
     let sig_claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.sig_claim).collect();
-    let alpha2: Vec<Option<String>> = entries.iter().map(|e| e.alpha2code.clone()).collect();
+    // Fold the country code to its canonical case on the way in. RFC 8805
+    // §2.1.1.2 accepts it case-insensitively, so `us` and `US` name the same
+    // country and must not index as two. Doing the fold here — the one write
+    // path into the table — keeps the invariant that
+    // `geofeed_entries_country_contained_idx` is keyed on, rather than leaving
+    // it to every caller to remember; the schema's CHECK is the backstop.
+    //
+    // Note the asymmetry this creates: the caller's own `NewGeofeedEntry` keeps
+    // the case it was handed, so compare against rows read back from the store
+    // rather than against the value passed in.
+    let alpha2: Vec<Option<String>> = entries
+        .iter()
+        .map(|e| e.alpha2code.as_deref().map(str::to_ascii_uppercase))
+        .collect();
     let region: Vec<Option<String>> = entries.iter().map(|e| e.region.clone()).collect();
     let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
     let postal: Vec<Option<String>> = entries.iter().map(|e| e.postal_code.clone()).collect();

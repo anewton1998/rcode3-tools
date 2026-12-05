@@ -46,3 +46,7 @@ testcontainers-modules = { workspace = true, optional = true }
 tokio = { workspace = true }
 # Tests build `IpNet` query values for the geofeed containment store.
 ipnet = "2"
+# A few tests need raw SQL to poke at the schema directly — chiefly to confirm a
+# column `CHECK` fires for a write that bypasses the crate's own write path.
+# Already compiled for the crate itself, so this costs no extra build time.
+sqlx = { workspace = true, features = ["ipnet"] }

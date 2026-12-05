@@ -12,7 +12,8 @@
 //!   `FOR UPDATE SKIP LOCKED`, leases + retry).
 //! - [`results`] — the RDAP result store (latest-per-address `inet` upsert).
 //! - [`geofeed`] — per-line geofeed entry store (each valid RFC 8805 line,
-//!   mapped back to its `rdap_results` row, queryable by `inet` containment).
+//!   mapped back to its `rdap_results` row, queryable by `inet` containment,
+//!   by registry, and by country).
 //! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
 //!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
 //!   domain is within the scope of a public suffix (and its eTLD / eTLD+1),
