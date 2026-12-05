@@ -1,63 +1,32 @@
-//! `nro-extended-stats` — download the NRO extended (combined) delegated-stats
-//! file into the work directory and load it into the delegation tables.
+//! `nro-extended-stats` — download the NRO extended delegated-stats file into
+//! the work directory and load it into the NRO delegation tables.
 //!
-//! The Number Resource Organization merges the five RIR registries' delegated
-//! resource records into one pipe-delimited *extended* stream (per-record
-//! integrity hashes + `e-stats` markers). This binary fetches the live file and
-//! writes it to disk under a name stamped with the download time, e.g.
-//! `work/nro-delegated-stats-20261108T145855Z`, so each run leaves a
-//! timestamped snapshot of the moment the download completed — and UPSERTs the
-//! parsed records into the NRO delegation tables (`nro_ip_networks` /
-//! `nro_asn_allocations`) through [`task_bin::nro_store`].
+//! - **Atomic publish.** The body streams to a per-process `.part` file, is
+//!   validated and loaded into the tables, then renamed into place. The rename
+//!   is the commit point, so `nro-enqueue` never globs a snapshot whose
+//!   reference tables were not written. UPSERTs are idempotent: a re-run
+//!   converges.
+//! - **Producer-owned tables, enqueue-owned queue.** The delegation tables
+//!   advance with every snapshot even when every `nro-dequeue` worker is still
+//!   draining and the enqueue refuses.
+//! - **Loading also deletes.** The file is a complete snapshot, so rows the
+//!   snapshot left out are retired — the only destructive step here. The
+//!   outcome (performed, or withheld and why) is in the run detail under
+//!   `sweep`; the guards live in [`task_bin::nro_store`].
+//! - **A database is required.** The table write *is* the run's output, so a
+//!   missing `DATABASE_URL` fails before spending the ~57 MB download rather
+//!   than degrading to a silent no-op.
 //!
-//! **The producer owns the reference tables; `nro-enqueue` owns the queue.**
-//! Loading the tables here rather than in the enqueue means the tables advance
-//! with every snapshot even when every `nro-dequeue` worker is still draining
-//! and the enqueue refuses — the two stores no longer share a fate.
+//! The run detail carries the load's shape: flat counters, a `by_registry`
+//! breakdown (all five RIRs, zero-filled), and `unknown_unparsed` for lines
+//! naming no known RIR. Logic lives in `task_bin::nro` (URL, stamp, guard),
+//! `task_bin::nro_store` (loader) and `task_bin::cli` (download plumbing).
 //!
-//! The run is published **atomically**: the body is streamed to a per-process
-//! `.part` staging file, validated, loaded into the tables, and only then
-//! renamed to the final timestamped path. The rename is the commit point, so a
-//! mid-stream failure, an empty body, a payload that fails the format guard, or
-//! a failed table load never leaves a file under the name consumers glob for
-//! whose reference tables are missing. The UPSERTs are idempotent, so a
-//! re-run converges.
-//!
-//! Loading also **deletes**: because the file is a complete snapshot, the
-//! loader retires rows the snapshot left out (see
-//! [`task_bin::nro_store`](task_bin::nro_store) for the guards). That is the
-//! one destructive thing this binary does, and its outcome — performed, or
-//! withheld and why — is in the run detail under `sweep`.
-//!
-//! The run detail also breaks the load down **by registry** under
-//! `by_registry`: for each of the five RIRs the source IP records, the
-//! IPv4/IPv6 network rows pushed, the ASN records pushed, and the lines
-//! that named that registry but failed to parse. All five handles are
-//! always present, zero-filled, so a registry that went quiet reads as `0`
-//! rather than a missing key — which is how a partial upstream merge or a
-//! single RIR's format break becomes visible without grepping the feed.
-//! Lines that name no known RIR are counted apart as `unknown_unparsed`.
-//!
-//! **A database is required.** Unlike `psl-extract`, this binary's real work
-//! *is* the database write, so a missing or unreachable `DATABASE_URL` fails
-//! the run — before spending the download — rather than degrading to a silent
-//! offline no-op.
-//!
-//! The pure logic (URL, filename stamp, payload guard) lives in the
-//! `task_bin::nro` library, the table loader in `task_bin::nro_store`, and the
-//! streaming download and first-line read are shared plumbing in
-//! `task_bin::cli`. This binary is a thin CLI over all three.
-//!
-//! **Every flag is also readable from the environment** (clap's `env` feature,
-//! after a local `.env` is loaded via `dotenvy`), so precedence is
-//! CLI flag → real env → `.env` file → built-in default. The source URL,
-//! request timeout and table-write batch size are producer-specific
-//! (`NRO_EXTENDED_STATS_URL`, `NRO_EXTENDED_STATS_TIMEOUT_SECS`,
-//! `NRO_EXTENDED_STATS_BATCH_SIZE`); the output directory, base name and
-//! run-retention are shared with `nro-enqueue` (`NRO_WORK_DIR`,
-//! `NRO_BASE_NAME`, `NRO_KEEP_DAYS`). A blank value for any flag is an
-//! explicit startup error rather than a silent fallback — unset the variable
-//! to use the default.
+//! Flags read from the environment too (clap `env`, after `.env` loads):
+//! CLI → real env → `.env` → default, and a blank value is a startup error,
+//! not a silent fallback. Producer vars are `NRO_EXTENDED_STATS_*`;
+//! `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS` are shared with
+//! `nro-enqueue`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -80,14 +49,8 @@ const DEFAULT_BATCH_SIZE: usize = 1000;
 /// The `task_runs` task name this binary records under.
 const TASK_NAME: &str = "nro-extended-stats";
 
-/// Download the NRO extended stats file into the work directory, stamping the
-/// file name with the download time, and load its records into the NRO
-/// delegation tables.
-///
-/// The output directory, base name and run-retention are shared with
-/// `nro-enqueue` via the environment (`NRO_WORK_DIR`, `NRO_BASE_NAME`,
-/// `NRO_KEEP_DAYS`), so one `.env` points the producer and the consumer at the
-/// same snapshot directory.
+/// Download the NRO extended stats file, stamp the file name with the download
+/// time, and load its records into the NRO delegation tables.
 #[derive(Debug, Parser)]
 #[command(name = "nro-extended-stats", version, about)]
 struct Cli {
@@ -134,16 +97,11 @@ struct Cli {
     batch_size: usize,
 
     /// Largest share of a delegation table the staleness sweep may delete in
-    /// one pass, as a fraction in `0.0..=1.0`. A bigger deletion than this
-    /// reads as a truncated feed rather than a day of churn, so the sweep
-    /// stands down and reports `deletion_volume` instead.
-    ///
-    /// Raise it for a known bulk deallocation. At `0.0` no deletion is
-    /// tolerated at all — the sweep skips whenever *any* row is stale, which
-    /// is how to stop retiring without disabling the loader. At `1.0` the
-    /// guard cannot trip (a stale share never exceeds one), so the sweep may
-    /// delete every stored row the snapshot does not vouch for, leaving the
-    /// serial, completeness and direction guards as the only protection.
+    /// one pass (`0.0..=1.0`). A bigger deletion reads as a truncated feed
+    /// rather than a day of churn, so the sweep stands down and reports
+    /// `deletion_volume`. Raise it for a known bulk deallocation; `0.0` stops
+    /// retiring entirely (any stale row trips the guard) and `1.0` removes the
+    /// volume guard, leaving the serial, completeness and direction guards.
     /// Env: `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO`.
     #[arg(
         long,
@@ -185,12 +143,9 @@ fn parse_batch_size(raw: &str) -> Result<usize, String> {
 /// clap value parser for `--max-stale-deletion-ratio` /
 /// `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO` (0.0..=1.0).
 ///
-/// Written out rather than routed through [`parse_bounded`] for two reasons:
-/// that helper's failure text says "integer", and a ratio has values that
-/// parse as `f64` yet must be rejected outright — `NaN` and the infinities
-/// would make the guard's comparison meaningless (and `NaN` in particular
-/// compares false against everything, which is the wrong direction for a
-/// safety check).
+/// Hand-written rather than routed through [`parse_bounded`] because a ratio
+/// has values that parse as `f64` yet must be rejected: `NaN` compares false
+/// against everything, which would silently *disable* the guard.
 fn parse_max_stale_deletion_ratio(raw: &str) -> Result<f64, String> {
     if raw.trim().is_empty() {
         return Err("empty value (unset the variable or provide a fraction)".into());
@@ -282,11 +237,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Resolve the database this binary requires, or the startup error [`run`]
-/// reports.
-///
-/// Factored out of [`run`] (which calls it, rather than duplicating the
-/// logic) so the required-database contract has a single source of truth:
-/// the message the tests assert on is the message the binary prints.
+/// reports — factored out so the tested message is the printed message.
 fn require_db_config(cli: &Cli) -> Result<db::DbConfig, &'static str> {
     cli.db_args
         .to_db_config()
@@ -295,9 +246,8 @@ fn require_db_config(cli: &Cli) -> Result<db::DbConfig, &'static str> {
 
 /// The staleness sweep's outcome as a stable JSON fragment for the run detail.
 ///
-/// A withheld sweep reports its reason, so an operator reading `task_runs`
-/// can tell "nothing was stale" from "we refused to delete" — which look
-/// identical as a bare zero.
+/// A withheld sweep reports its reason: "nothing was stale" and "we refused
+/// to delete" must not look alike as a bare zero.
 fn sweep_detail(sweep: SweepOutcome) -> serde_json::Value {
     match sweep {
         SweepOutcome::Executed { networks, asns } => serde_json::json!({
@@ -327,13 +277,9 @@ fn sweep_summary(sweep: SweepOutcome) -> String {
     }
 }
 
-/// The per-registry counts as a stable JSON fragment for the run detail.
-///
-/// Always emits all five RIR handles, zero-filled, so a registry that
-/// contributed nothing reads as `0` rather than an absent key: the
-/// difference between "this RIR had no churn today" and "this build forgot
-/// the RIR". Keyed by the lowercase handle (`arin`, `ripencc`, …), the
-/// same spelling the feed and the queue use.
+/// The per-registry counts as a stable JSON fragment for the run detail,
+/// keyed by the lowercase RIR handle and always emitting all five,
+/// zero-filled — a quiet registry reads as `0`, not an absent key.
 fn registry_detail_json(stats: &StoreStats) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for registry in all_registries() {
@@ -357,11 +303,7 @@ fn registry_detail_json(stats: &StoreStats) -> serde_json::Value {
 }
 
 /// One-line rendering of the per-registry counts for stdout, in the stable
-/// registry order.
-///
-/// A registry's unparsed rejections are shown only when nonzero, so the
-/// common all-clean line stays short; the unknown bucket gets its own term
-/// under the same condition.
+/// registry order; unparsed terms appear only where they are nonzero.
 fn registry_summary(stats: &StoreStats) -> String {
     let parts: Vec<String> = all_registries()
         .iter()
@@ -402,25 +344,20 @@ struct Outcome {
 
 /// The download → guard → table-load → atomic-publish pipeline proper.
 ///
-/// The tables are loaded from the **staged** file before it is renamed into
-/// place, so the rename is the commit point: `nro-enqueue` never discovers a
-/// snapshot whose reference tables were not written.
+/// Tables load from the staged file before the rename, so the rename is the
+/// commit point.
 fn publish(cli: &Cli, rec: &RequiredRecorder) -> Result<Outcome, Box<dyn std::error::Error>> {
     let client = http_client(Duration::from_secs(cli.timeout))?;
 
-    // Stream into a per-process staging file so a failed or rejected download
-    // never leaves a corrupt file under the final timestamped name. The
-    // process id keeps concurrent runs from clobbering each other's staging,
-    // and `nro::latest_stats_file` ignores `.part` names, so a leftover can
-    // never be mistaken for a published snapshot.
+    // Per-process `.part` staging: a failed download never leaves a corrupt
+    // file under the published name, and `latest_stats_file` ignores `.part`.
     let staging = cli
         .out_dir
         .join(format!("{}.{}.part", cli.base_name, std::process::id()));
 
     // Everything before the commit point: download, format guard, table load.
-    // Any failure discards the staging file, so a persistent failure mode
-    // cannot pile up ~57 MB per run — the diagnosis lives in the `task_runs`
-    // error, not in a leftover artifact.
+    // Any failure discards the staging file, so a persistent failure cannot
+    // pile up ~57 MB per run.
     let staged = (|| -> Result<(u64, Option<String>, StoreStats), Box<dyn std::error::Error>> {
         let bytes = download_to_file(&client, &cli.url, &staging)?;
         if bytes == 0 {
@@ -470,8 +407,8 @@ fn publish(cli: &Cli, rec: &RequiredRecorder) -> Result<Outcome, Box<dyn std::er
 
 /// Stream `path` into the NRO delegation tables on the recorder's runtime.
 ///
-/// A failure here propagates: the run is reported failed and nothing is
-/// published, so the queue can never advance past the reference data.
+/// A failure propagates: nothing is published, so the queue never advances
+/// past the reference data.
 fn load_tables(
     path: &Path,
     snapshot_serial: Option<&str>,

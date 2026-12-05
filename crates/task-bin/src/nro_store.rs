@@ -1,68 +1,44 @@
 //! Producer-side loader for the NRO delegation tables
 //! (`nro_ip_networks` / `nro_asn_allocations`, see [`db::nro`]).
 //!
-//! This is the half of the old `nro-enqueue` pipeline that populates the
-//! reference tables, split out so the **producer** binary
-//! (`nro-extended-stats`) owns it: every snapshot it downloads is UPSERTed
-//! into the delegation tables as part of the same run, independently of
-//! whether any dequeue worker is idle. `nro-enqueue` keeps only the queue.
+//! The half of the old `nro-enqueue` pipeline that populates the reference
+//! tables, split out so the **producer** binary (`nro-extended-stats`) owns
+//! it: every snapshot is UPSERTed in the same run, whether or not a dequeue
+//! worker is idle. `nro-enqueue` keeps only the queue.
 //!
 //! Design notes:
-//! - **Latest-state UPSERT.** Rows key on `network` / `(registry, asn_start)`,
-//!   so re-loading a snapshot refreshes rows in place and a load is idempotent:
-//!   a failed run can simply be re-run against the same artifact.
-//!   `snapshot_serial` records which snapshot last wrote each row.
-//! - **Batched transactions, per-batch atomicity only.** Persistable records
-//!   are buffered and flushed every `batch_size` records (plus a final
-//!   flush), one transaction per flush. Short transactions keep the write
-//!   locks off the gateway's readers; the batch size is the tuning knob if
-//!   contention ever shows up. A full feed is therefore ~800 independent
-//!   commits: a reader during a load sees some rows at snapshot *N* and
-//!   others at *N-1* until the run finishes. Each row is individually
-//!   whole (never half-written) and the mixed `snapshot_serial` values make
-//!   the window diagnosable, which is acceptable for daily reference data —
-//!   but there is no whole-load atomicity. Retiring rows is a separate step
-//!   (the staleness sweep, below), so while that sweep is withheld a
-//!   delegation dropped from the feed keeps its last-known row.
-//! - **Unparsed lines are counted, never silent.** A line that is neither a
-//!   skipped record nor a parseable delegation is tallied in
-//!   [`StoreStats::unparsed`], so an upstream format change surfaces in the
-//!   run detail instead of quietly loading nothing.
-//! - **Per-registry breakdown.** Every write and every rejection is also
-//!   kept per RIR ([`StoreStats::by_registry`]): source records, network
-//!   rows by family, ASN records, and the lines that named the registry but
-//!   failed to parse. A registry whose records stop parsing is therefore
-//!   visible as its own `unparsed` count rather than diluted into the global
-//!   one, and a registry the feed dropped shows up as an absent key (the
-//!   producer's run detail renders all five, zero-filled). A line that
-//!   names no known RIR at all is kept apart in
-//!   [`StoreStats::unknown_unparsed`].
+//! - **Latest-state UPSERT.** Rows key on `network` / `(registry,
+//!   asn_start)`, so a load is idempotent and a failed run can be re-run
+//!   against the same artifact. `snapshot_serial` records which snapshot last
+//!   wrote each row.
+//! - **Per-batch atomicity only.** Records are buffered and flushed every
+//!   `batch_size` in one transaction — short transactions keep write locks
+//!   off the gateway's readers — so a full feed is ~800 independent commits
+//!   and a mid-load reader sees a mix of snapshot *N* and *N-1*. Each row is
+//!   whole; there is no whole-load atomicity, and retiring is a separate step
+//!   (below).
+//! - **Nothing is silently dropped.** Unparseable lines are counted in
+//!   [`StoreStats::unparsed`], and every write and rejection is also kept per
+//!   RIR in [`StoreStats::by_registry`], so one registry's format break
+//!   shows as its own count rather than diluting the global one.
 //! - **No idle gate.** The reference tables are cheap latest-state data, not
 //!   the rate-limited resource, so they always advance to the newest
-//!   snapshot — including when every `nro-dequeue` worker is still draining
-//!   (where the old combined enqueue would have refused and stalled them).
-//! - **Staleness sweep, with guards.** The NRO file is a *complete* snapshot,
-//!   so any row this load did not touch has left the delegation set. After the
-//!   final flush [`sweep`] deletes those rows — which is what keeps a
-//!   de-allocated network, or an ASN that moved between RIRs, from lingering
-//!   forever under its old holder. Because it is the pipeline's only
-//!   destructive step, it withholds itself rather than delete on any doubt: no
-//!   serial, a feed missing a RIR, a serial older than what is stored, or a
-//!   deletion larger than the configured tolerance (default
-//!   [`MAX_STALE_DELETION_RATIO`], settable via the producer's
-//!   `--max-stale-deletion-ratio`). The outcome is
-//!   reported in [`StoreStats::sweep`] either way.
+//!   snapshot.
+//! - **Staleness sweep, with guards.** The file is a *complete* snapshot, so
+//!   rows this load did not touch have left the delegation set and [`sweep`]
+//!   retires them — what stops a de-allocated network, or an ASN that moved
+//!   between RIRs, lingering under its old holder. Being the only destructive
+//!   step, it withholds on any doubt: no serial, a RIR missing from the feed,
+//!   a serial older than what is stored, or a deletion over tolerance
+//!   ([`MAX_STALE_DELETION_RATIO`], settable via the producer's
+//!   `--max-stale-deletion-ratio`). The outcome is reported either way in
+//!   [`StoreStats::sweep`].
 //! - **A wrong sweep is survivable.** The tables are a pure projection of the
-//!   feed, so even a sweep that deleted something it should not have is
-//!   corrected by the next successful load. That is the safety net under the
-//!   residual cases the guards cannot see: a file truncated *after* its serial
-//!   record, which keeps the serial and so cannot be told from a legitimate
-//!   day, and a cut that still touches all five registries and stays under the
-//!   volume tolerance. Both delete a bounded set and heal within a day.
+//!   feed, so an over-eager sweep is corrected by the next successful load —
+//!   the net under residual cases the guards cannot see, such as a file
+//!   truncated *after* its serial record.
 //! - **One producer at a time.** The sweep takes a transaction-scoped
-//!   advisory lock so concurrent producers cannot race each other's guards,
-//!   but the load as a whole assumes exclusive write access; overlapping runs
-//!   are serialized only for the destructive step.
+//!   advisory lock; the load as a whole assumes exclusive write access.
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -79,18 +55,14 @@ use crate::nro::{
 };
 
 /// Default share of a delegation table one [`sweep`] may delete before the
-/// load is treated as suspect.
+/// load is treated as suspect. A complete daily snapshot only drops rows
+/// that genuinely left the delegation set — a few tenths of a percent a
+/// day — so a larger share means a truncated or partial feed, and the sweep
+/// stands down instead.
 ///
-/// A complete daily snapshot only ever drops the rows that genuinely left the
-/// delegation set — a few tenths of a percent in a day's churn — so a
-/// larger share means a truncated or partial feed, not a bad day. Deleting
-/// on that assumption would be unrecoverable until the next good load, so the
-/// sweep stands down instead and says so in the run detail.
-///
-/// This is only the *default*: `nro-extended-stats` exposes it as
-/// `--max-stale-deletion-ratio` / `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO`
-/// so a known bulk deallocation can be loaded without waiting for the
-/// tolerance to be recompiled.
+/// Only the default: `nro-extended-stats` exposes it as
+/// `--max-stale-deletion-ratio` so a known bulk deallocation can load
+/// without recompiling the tolerance.
 pub const MAX_STALE_DELETION_RATIO: f64 = 0.05;
 
 /// Counts produced by one [`store_stats`] pass over a stats stream.
@@ -111,44 +83,30 @@ pub struct StoreStats {
     pub unparsed: usize,
     /// What the post-load staleness sweep ([`sweep`]) decided to do.
     pub sweep: SweepOutcome,
-    /// The same write/reject counts broken down by RIR, so an operator can
-    /// see which registry contributed rows — and which one's records stopped
-    /// parsing — without grepping the feed.
+    /// Per-RIR breakdown of what this pass wrote and rejected, so a registry
+    /// that contributed nothing — or whose records stopped parsing — is
+    /// visible without grepping the feed. A registry appears as soon as any
+    /// line names it; the run-detail JSON renders all five, zero-filled.
     ///
-    /// A registry appears here as soon as the pass sees *any* line naming it,
-    /// including lines that failed to parse (counted in
-    /// [`RegistryStats::unparsed`]). Registries the feed never mentioned are
-    /// absent from the map; the run-detail JSON renders them zero-filled
-    /// rather than leaving the key out.
-    ///
-    /// The row counts are rows **pushed** by this pass, not rows the tables
-    /// ended up holding. They can exceed the flat
-    /// [`Self::networks_upserted`] / [`Self::asns_upserted`] when one batch
-    /// carries duplicate conflict keys, because the DB collapses those
-    /// before the `UNNEST`: on `network` for networks
-    /// (`db::nro::upsert_ip_networks_tx`) and on `(registry, asn_start)`
-    /// for ASNs (`db::nro::upsert_asn_allocations_tx`). The network key is
-    /// global rather than per-registry, so a cross-registry collision — a
-    /// malformed feed, since two RIRs cannot both delegate one block — would
-    /// leave a registry's count claiming a row that now belongs to another
-    /// RIR. The flat counters stay the authoritative write count, and a
-    /// well-formed feed has no such duplicates, so the two agree.
+    /// Row counts are rows **pushed**, not rows held: they can exceed the
+    /// flat [`Self::networks_upserted`] / [`Self::asns_upserted`] when a
+    /// batch carries duplicate conflict keys, which the DB collapses before
+    /// the `UNNEST` — on `network` for networks, on `(registry, asn_start)`
+    /// for ASNs. The network key is global, so a cross-registry collision
+    /// (impossible in a well-formed feed) would also leave a registry's count
+    /// claiming a row that now belongs to another RIR. The flat counters stay
+    /// authoritative.
     pub by_registry: HashMap<Registry, RegistryStats>,
-    /// Unparsed lines whose first field names no known RIR — a truncated
-    /// line, a stray record from a feed-format change. Kept separate from
-    /// [`Self::unparsed`]'s per-registry split so "we could not attribute
-    /// this" never hides inside a registry's numbers.
+    /// Unparsed lines whose first field names no known RIR, kept apart from
+    /// the per-registry split so "we could not attribute this" never hides
+    /// inside a registry's numbers.
     pub unknown_unparsed: usize,
 }
 
-/// One RIR's share of a [`store_stats`] pass.
-///
-/// Records and rows are counted separately on purpose: a non-CIDR IPv4
-/// record decomposes into several canonical blocks, so one source record
-/// can push many network rows. `ip_records` is what the feed said,
-/// `ipv4_rows` / `ipv6_rows` is what this pass pushed toward the tables —
-/// see [`StoreStats::by_registry`] for why that is not necessarily what the
-/// tables ended up holding.
+/// One RIR's share of a [`store_stats`] pass. Records and rows are counted
+/// separately: a non-CIDR IPv4 record decomposes into several canonical
+/// blocks, so one source record can push many network rows. See
+/// [`StoreStats::by_registry`] for why pushed is not what the tables hold.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RegistryStats {
     /// Successfully parsed IP delegation records pushed for this registry.
@@ -275,14 +233,10 @@ fn classify(line: &str) -> LineKind {
     }
 }
 
-/// The RIR a stream line names in its first field, if any.
-///
-/// Used to attribute *unparsed* lines to the registry they came from, so a
-/// registry whose records suddenly stop parsing shows up per registry rather
-/// than only in the global [`StoreStats::unparsed`] count. A line whose
-/// first field is not a known RIR handle — a truncated line, a stray
-/// record from a feed-format change — names none, and the caller keeps it in
-/// the unknown bucket.
+/// The RIR a stream line names in its first field, if any — used to attribute
+/// *unparsed* lines to the registry they came from. A line whose first field
+/// is not a known RIR handle names none, and the caller keeps it in the
+/// unknown bucket.
 fn registry_of(line: &str) -> Option<Registry> {
     line.split('|').next().and_then(|f| f.parse().ok())
 }
@@ -290,22 +244,17 @@ fn registry_of(line: &str) -> Option<Registry> {
 /// Read `reader` line by line and UPSERT every delegation record into the NRO
 /// delegation tables.
 ///
-/// Skipped lines (serial / summary / IANA) are counted and ignored; unparseable
-/// lines are counted as [`StoreStats::unparsed`]. Everything else is buffered
-/// and flushed every `batch_size` records (plus a final flush for the
-/// remainder), each flush being one transaction that writes both tables.
+/// Skipped lines (serial / summary / IANA) are counted and ignored;
+/// unparseable lines are counted as [`StoreStats::unparsed`]. The rest are
+/// buffered and flushed every `batch_size` records (plus a final flush), each
+/// flush one transaction writing both tables.
 ///
-/// `snapshot_serial` is recorded as provenance on every row written; pass the
-/// NRO serial from the file's opening record (see
-/// [`crate::nro::serial_of`](crate::nro::serial_of)). It is also what the
-/// post-load staleness sweep ([`sweep`]) compares against, so a `None` here
-/// means nothing is ever retired.
-///
-/// `max_stale_deletion_ratio` bounds how much of either table the sweep may
-/// delete in one pass — see [`sweep`] and
-/// [`MAX_STALE_DELETION_RATIO`](self::MAX_STALE_DELETION_RATIO). Expected in
-/// `0.0..=1.0`; anything outside that range (or `NaN`) makes the guard fail
-/// safe by refusing to delete, never by disabling itself.
+/// `snapshot_serial` is provenance on every row written — pass the NRO serial
+/// from the file's opening record ([`crate::nro::serial_of`]). The staleness
+/// sweep compares against it, so `None` means nothing is ever retired.
+/// `max_stale_deletion_ratio` (expected `0.0..=1.0`) bounds what the sweep
+/// may delete per pass; out of range, or `NaN`, it fails safe by refusing to
+/// delete rather than by disabling itself.
 ///
 /// # Errors
 ///
@@ -450,45 +399,35 @@ pub async fn store_stats<R: BufRead>(
     Ok(stats)
 }
 
-/// Delete the rows this snapshot did not write, unless any guard says the
-/// feed is too unreliable to trust that inference.
+/// Delete the rows this snapshot did not write, unless a guard says the feed
+/// is too unreliable to trust that inference.
 ///
 /// The premise is that the NRO file is a complete snapshot: a row whose
 /// `snapshot_serial` is not `serial` was not described by this feed, so the
-/// delegation is gone. Each guard exists because that premise fails in a
-/// specific way that would delete good data — see [`SkipReason`].
-///
-/// The guards run cheapest-first: the two in-memory ones, then the direction
-/// check, then the three count probes. Direction comes before volume because
-/// a backwards replay would *also* trip the volume guard (nearly everything
-/// reads as stale), and reporting the cause beats reporting the symptom.
+/// delegation is gone. Each guard exists because that premise fails in a way
+/// that would delete good data — see [`SkipReason`]. They run cheapest-first,
+/// and direction comes before volume because a backwards replay would trip
+/// the volume guard too; reporting the cause beats reporting the symptom.
 ///
 /// * `serial` — the snapshot being loaded, from the file's opening record.
 /// * `touched` — the registries this load wrote rows for.
 /// * `stored_max` — the newest numeric serial on disk **before this load
-///   began**. It cannot be read after: the UPSERTs have already rewritten
-///   `snapshot_serial` on every row they touched.
+///   began**; it cannot be read afterwards, since the UPSERTs have already
+///   rewritten `snapshot_serial` on every row they touched.
 /// * `max_stale_deletion_ratio` — the largest share of either table the
-///   sweep may delete, in `0.0..=1.0`. `0.0` tolerates no deletion at all:
-///   any nonzero stale count trips the guard. `1.0` makes the guard
-///   untrippable, so the sweep may retire every stored row the snapshot
-///   does not vouch for.
+///   sweep may delete (`0.0..=1.0`): `0.0` trips on any stale row, `1.0`
+///   makes the guard untrippable.
 ///
 /// # Concurrency
 ///
-/// The pre-transaction guards are advisory: they run without a lock, so a
-/// second producer may commit between any probe and the delete. The
-/// direction check is therefore repeated *inside* the delete transaction,
-/// after [`nro::lock_sweep_tx`] has excluded every other sweep — that
-/// re-check is what makes the guard set actually hold, since the delete
-/// re-evaluates `IS DISTINCT FROM $1` at execution time and so has the
-/// other producer's rows in scope.
-///
-/// The volume guard deliberately stays outside the lock. Its job is telling
-/// a truncated feed from a day of churn, not cross-producer arbitration; the
-/// cross-producer case is already caught by the direction re-check, and a
-/// same-or-older concurrent load either cannot delete our rows (same serial)
-/// or is older data that should go anyway.
+/// The pre-transaction guards are advisory — a second producer may commit
+/// between a probe and the delete — so the direction check is repeated
+/// *inside* the delete transaction, after [`nro::lock_sweep_tx`] has
+/// excluded every other sweep. That re-check is what makes the guard set
+/// actually hold: the delete re-evaluates `IS DISTINCT FROM $1` at execution
+/// time, with the other producer's rows in scope. The volume guard
+/// deliberately stays outside the lock — its job is telling a truncated feed
+/// from a day of churn, not arbitrating between producers.
 ///
 /// # Errors
 ///
@@ -601,12 +540,11 @@ async fn sweep(
 }
 
 /// Whether loading `serial` would move the tables *backwards* relative to
-/// `stored_max`, the newest numeric serial already on disk.
-///
-/// A non-numeric `serial` with numeric data stored is `true`: the direction
-/// cannot be established, and the only safe reading of an unknowable
-/// direction over a destructive delete is to refuse. With nothing numeric
-/// stored there is nothing to be older than, so `false` either way.
+/// `stored_max`, the newest numeric serial already on disk. A non-numeric
+/// `serial` with numeric data stored is `true`: the direction cannot be
+/// established, and the only safe reading of an unknowable direction over a
+/// destructive delete is to refuse. Nothing numeric stored means nothing to
+/// be older than, so `false`.
 fn is_backwards(serial: &str, stored_max: Option<i64>) -> bool {
     match (serial.parse::<i64>(), stored_max) {
         (Ok(current), Some(max)) => current < max,
@@ -617,16 +555,14 @@ fn is_backwards(serial: &str, stored_max: Option<i64>) -> bool {
     }
 }
 
-/// Whether `stale` is more than `max_ratio` of `total`. An empty table is
+/// Whether `stale` is more than `max_ratio` of `total`; an empty table is
 /// never over tolerance (there is nothing to delete).
 ///
-/// Only a sane fraction may widen the guard. `NaN`, a negative, and anything
-/// above `1.0` (including `+inf`) all fail **safe** by tripping it:
-/// `x > NaN` is always false, and a stale share above `1.0` is unreachable
-/// (`count_stale` and the total scan the same table with no divergent
-/// predicate, so `stale <= total`), so either would otherwise leave the
-/// final comparison permanently false — the guard *disabled*, which is the
-/// opposite of what a tolerance is for.
+/// Only a sane fraction may widen the guard: `NaN`, a negative, and anything
+/// above `1.0` trip it instead. `x > NaN` is always false, and a share above
+/// `1.0` is unreachable (`stale <= total`), so either would leave the final
+/// comparison permanently false — the guard *disabled*, the opposite of what
+/// a tolerance is for.
 fn over_tolerance(stale: i64, total: i64, max_ratio: f64) -> bool {
     if total <= 0 {
         return false;
