@@ -66,9 +66,11 @@ fn codes(summaries: &[geofeed::CountrySummary]) -> Vec<String> {
 }
 
 async fn seed_result_with_registry(ctx: &TestDb, addr: IpAddr, registry: Registry) {
-    results::upsert_rdap_result(&ctx.db, addr, registry, None, None, "{}", None, None, None)
-        .await
-        .expect("seed result");
+    results::upsert_rdap_result(
+        &ctx.db, addr, registry, None, None, "{}", None, None, None, None,
+    )
+    .await
+    .expect("seed result");
 }
 
 async fn seed_result(ctx: &TestDb, addr: IpAddr) {
@@ -285,6 +287,7 @@ async fn combined_tx_stores_result_and_entries_atomically() {
         "{}",
         Some("https://example.com/geo.csv"),
         Some(b"192.0.2.0/24,US,,"),
+        None,
         None,
     )
     .await

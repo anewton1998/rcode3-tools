@@ -219,11 +219,18 @@ embedded migrations on connect. Modules:
 
 - `queue` — a generic, topic-partitioned durable job queue (at-least-once,
   `FOR UPDATE SKIP LOCKED`, leases + retry)
-- `results` — the RDAP result store (latest-per-address `inet` upsert)
+- `results` — the RDAP result store (latest-per-address `inet` upsert), including
+  the feed's RFC 9632 RPKI signature and `geofeed_sig_query_claim`: how the
+  signed range relates to the RDAP query's own network. That is the
+  per-*signature* overclaim axis — a signature spanning more than the resource
+  that was queried reads `overclaimed`/`partially_overclaimed` here even when
+  every per-line claim says `contained`
 - `geofeed` — per-line geofeed store (each valid RFC 8805 line mapped back to its
   `rdap_results` row, queryable by `inet` containment, by registry, and by
   country — `alpha2code` is stored canonical-uppercase so `us` and `US` are one
-  country, and `list_countries` summarises the set)
+  country, and `list_countries` summarises the set). Each line carries two
+  per-line claims (`claim` vs. the query network, `sig_claim` vs. the signature
+  range); the third, per-signature axis lives on `results`
 - `psl` — Public Suffix List store (rows keyed by reversed labels; `psl::resolve`
   answers whether a domain is within a public suffix's scope, and its eTLD / eTLD+1)
 - `nro` — NRO extended delegated-stats store (IP networks and ASN ranges by

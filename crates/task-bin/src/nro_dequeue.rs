@@ -21,6 +21,14 @@
 //!   `contained`, `partially_overclaimed`, `overclaimed`, or `not_applicable`
 //!   when there is no comparable network. This surfaces feeds that geolocate
 //!   networks the queried resource does not own.
+//! - **Signatures are classified against the query network too.** The same
+//!   four-way claim is computed once per *signed* feed, with the RFC 9632
+//!   signature's declared range as the subject instead of a line's prefix, and
+//!   stored on the result row as `geofeed_sig_query_claim`. That is the axis
+//!   the per-line claims cannot reach: a signature broader than the queried
+//!   resource leaves every line `contained` while the authenticator itself
+//!   overclaims. Tallied as the `sig_query_*` counters, which sum to
+//!   `geofeeds_signed`.
 //! - **Per-registry queue + rate limiting.** Each worker drains one
 //!   registry-scoped topic (`nro-delegations/<registry>`) with
 //!   [`queue::claim_many`], and its in-memory [`HostRateLimiter`] applies a
@@ -113,6 +121,19 @@ pub struct DequeueStats {
     pub sig_overclaimed: usize,
     /// Persisted lines from an unsigned feed (no signature range to compare).
     pub sig_not_applicable: usize,
+    /// Signed feeds whose signature range lies wholly inside the query network.
+    ///
+    /// Counted once per signed feed, not per line, so the four `sig_query_*`
+    /// counters sum to [`Self::geofeeds_signed`].
+    pub sig_query_contained: usize,
+    /// Signed feeds whose signature range overlaps the query network but spills
+    /// outside it.
+    pub sig_query_partially_overclaimed: usize,
+    /// Signed feeds whose signature range lies wholly outside the query network.
+    pub sig_query_overclaimed: usize,
+    /// Signed feeds whose RDAP response carried no comparable ip-network range,
+    /// so the signature could not be placed against the query.
+    pub sig_query_not_applicable: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
     pub discarded_asn: usize,
     /// Serial / summary / iana records skipped.
@@ -140,6 +161,10 @@ impl std::ops::AddAssign for DequeueStats {
         self.sig_partially_overclaimed += o.sig_partially_overclaimed;
         self.sig_overclaimed += o.sig_overclaimed;
         self.sig_not_applicable += o.sig_not_applicable;
+        self.sig_query_contained += o.sig_query_contained;
+        self.sig_query_partially_overclaimed += o.sig_query_partially_overclaimed;
+        self.sig_query_overclaimed += o.sig_query_overclaimed;
+        self.sig_query_not_applicable += o.sig_query_not_applicable;
         self.discarded_asn += o.discarded_asn;
         self.skipped += o.skipped;
         self.failed += o.failed;
@@ -689,7 +714,7 @@ async fn process_item(
                     let sig = report.signature.take();
                     let sig_range = sig.as_ref().map(|s| (s.start, s.end));
                     if let Some(s) = sig {
-                        stats.geofeeds_signed += 1;
+                        tally_signed_feed(stats, sig_range, qnet);
                         signature = Some(results::NewGeofeedSignature {
                             start: s.start,
                             end: s.end,
@@ -746,6 +771,7 @@ async fn process_item(
         href.as_deref(),
         csv.as_deref(),
         signature.as_ref(),
+        qnet,
     )
     .await?;
     let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
@@ -775,6 +801,45 @@ fn tally_claim(stats: &mut DequeueStats, claim: geofeed::GeofeedClaim, sig: bool
         (PartiallyOverclaimed, true) => stats.sig_partially_overclaimed += 1,
         (Overclaimed, true) => stats.sig_overclaimed += 1,
         (NotApplicable, true) => stats.sig_not_applicable += 1,
+    }
+}
+
+/// Record one signed feed: bump the signed total and tally its per-signature
+/// claim (signature range vs. query network) in the same step.
+///
+/// **This is the single place the sum invariant lives** — exactly one
+/// `geofeeds_signed` increment paired with exactly one `sig_query_*` tally, so
+/// the four `sig_query_*` counters always sum to
+/// [`DequeueStats::geofeeds_signed`]. Keeping the two writes together is what
+/// makes the invariant testable without network access: the test drives this
+/// function rather than a hand-simulated copy of it.
+///
+/// `db` re-derives the same claim on the way into `rdap_results`; these
+/// counters are its observability twin. Note they record feeds that were
+/// *classified*, not feeds that were *committed* — see [`tally_claim`] for the
+/// same convention on the per-line axes.
+fn tally_signed_feed(
+    stats: &mut DequeueStats,
+    sig_range: Option<(IpAddr, IpAddr)>,
+    query_network: Option<(IpAddr, IpAddr)>,
+) {
+    stats.geofeeds_signed += 1;
+    tally_sig_query_claim(stats, geofeed::classify_range(sig_range, query_network));
+}
+
+/// Tally a signed feed's per-signature [`GeofeedClaim`] (signature range vs.
+/// query network) into the matching [`DequeueStats`] counter.
+///
+/// The third axis, complementing [`tally_claim`]'s two per-line ones. Called
+/// once per signed feed, so the four counters sum to
+/// [`DequeueStats::geofeeds_signed`].
+fn tally_sig_query_claim(stats: &mut DequeueStats, claim: geofeed::GeofeedClaim) {
+    use geofeed::GeofeedClaim::*;
+    match claim {
+        Contained => stats.sig_query_contained += 1,
+        PartiallyOverclaimed => stats.sig_query_partially_overclaimed += 1,
+        Overclaimed => stats.sig_query_overclaimed += 1,
+        NotApplicable => stats.sig_query_not_applicable += 1,
     }
 }
 
@@ -928,6 +993,18 @@ mod tests {
     fn rdap(json: &str) -> RdapResponse {
         serde_json::from_str(json).expect("parse rdap")
     }
+
+    /// A same-family ordered `(start, end)` pair from two address literals.
+    fn pair(a: &str, b: &str) -> (IpAddr, IpAddr) {
+        (
+            a.parse().expect("addr parses"),
+            b.parse().expect("addr parses"),
+        )
+    }
+
+    /// A `(signature range, query network)` pair — the two inputs the
+    /// per-signature axis is derived from, both optional.
+    type SigAndQuery = (Option<(IpAddr, IpAddr)>, Option<(IpAddr, IpAddr)>);
 
     #[test]
     fn query_network_returns_the_aligned_range() {
@@ -1084,6 +1161,124 @@ mod tests {
             geofeed::classify_prefix("192.0.2.0/24".parse().unwrap(), None),
             geofeed::GeofeedClaim::NotApplicable
         );
+    }
+
+    #[test]
+    fn signature_range_classifies_against_the_query_network() {
+        // GIVEN a query network of 192.0.2.0..255 and three signature ranges:
+        // wholly inside, spilling above, wholly disjoint (the per-signature axis
+        // — subject is the signature, not a line)
+        let rdap = rdap(
+            r#"{"objectClassName":"ip network","startAddress":"192.0.2.0","endAddress":"192.0.2.255","ipVersion":"v4"}"#,
+        );
+        let qnet = query_network(&rdap);
+        // WHEN each signature range is classified against it
+        // THEN the three real classes come out as expected
+        assert_eq!(
+            geofeed::classify_range(Some(pair("192.0.2.64", "192.0.2.128")), qnet),
+            geofeed::GeofeedClaim::Contained
+        );
+        assert_eq!(
+            geofeed::classify_range(Some(pair("192.0.2.128", "192.0.3.64")), qnet),
+            geofeed::GeofeedClaim::PartiallyOverclaimed
+        );
+        assert_eq!(
+            geofeed::classify_range(Some(pair("198.51.100.0", "198.51.100.255")), qnet),
+            geofeed::GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn signed_feed_without_a_query_network_is_not_applicable() {
+        // GIVEN a well-formed signature but a non-network RDAP response
+        let rdap = rdap(r#"{"objectClassName":"domain","ldhName":"example.com"}"#);
+        let qnet = query_network(&rdap);
+        let sig_range = Some(pair("192.0.2.0", "192.0.2.255"));
+        // WHEN the signature is classified against the absent network
+        // THEN nothing can be said — and note this is a *signed* feed, so it is
+        // counted in geofeeds_signed while contributing to not_applicable
+        assert_eq!(
+            geofeed::classify_range(sig_range, qnet),
+            geofeed::GeofeedClaim::NotApplicable
+        );
+    }
+
+    #[test]
+    fn tally_sig_query_claim_routes_each_class_to_its_counter() {
+        // GIVEN an empty stats set
+        let mut stats = DequeueStats::default();
+        // WHEN each claim class is tallied once
+        tally_sig_query_claim(&mut stats, geofeed::GeofeedClaim::Contained);
+        tally_sig_query_claim(&mut stats, geofeed::GeofeedClaim::PartiallyOverclaimed);
+        tally_sig_query_claim(&mut stats, geofeed::GeofeedClaim::Overclaimed);
+        tally_sig_query_claim(&mut stats, geofeed::GeofeedClaim::NotApplicable);
+        // THEN each landed in exactly its own counter, none cross-wired
+        assert_eq!(stats.sig_query_contained, 1);
+        assert_eq!(stats.sig_query_partially_overclaimed, 1);
+        assert_eq!(stats.sig_query_overclaimed, 1);
+        assert_eq!(stats.sig_query_not_applicable, 1);
+    }
+
+    #[test]
+    fn sig_query_tallies_sum_to_geofeeds_signed() {
+        // GIVEN a mixed batch: contained, spilling, disjoint, signed-but-no-query-
+        // network, and two unsigned feeds (which must not be counted at all)
+        let q = Some(pair("192.0.2.0", "192.0.2.255"));
+        let batch: [SigAndQuery; 6] = [
+            (Some(pair("192.0.2.64", "192.0.2.128")), q),
+            (Some(pair("192.0.2.128", "192.0.3.64")), q),
+            (Some(pair("198.51.100.0", "198.51.100.255")), q),
+            (Some(pair("192.0.2.0", "192.0.2.255")), None),
+            (None, q),
+            (None, None),
+        ];
+        let mut stats = DequeueStats::default();
+        // WHEN driven through `tally_signed_feed` — the same function
+        // `process_item` calls, so the invariant is exercised against the code
+        // that actually owns it rather than a copy of its shape. The unsigned
+        // feeds are skipped exactly as the caller skips them.
+        for (sig_range, qnet) in batch {
+            if sig_range.is_some() {
+                tally_signed_feed(&mut stats, sig_range, qnet);
+            }
+        }
+        // THEN the four counters sum to the signed-feed total, and the unsigned
+        // feeds left no trace
+        let sum = stats.sig_query_contained
+            + stats.sig_query_partially_overclaimed
+            + stats.sig_query_overclaimed
+            + stats.sig_query_not_applicable;
+        assert_eq!(stats.geofeeds_signed, 4, "four of the six feeds are signed");
+        assert_eq!(
+            sum, stats.geofeeds_signed,
+            "sig_query_* must sum to geofeeds_signed"
+        );
+        assert_eq!(stats.sig_query_contained, 1);
+        assert_eq!(stats.sig_query_partially_overclaimed, 1);
+        assert_eq!(stats.sig_query_overclaimed, 1);
+        assert_eq!(stats.sig_query_not_applicable, 1);
+    }
+
+    #[test]
+    fn sig_query_counters_fold_across_worker_stats() {
+        // GIVEN two workers' stats each holding one of every class
+        let mut a = DequeueStats::default();
+        let mut b = DequeueStats::default();
+        for s in [&mut a, &mut b] {
+            let q = pair("192.0.2.0", "192.0.2.255");
+            tally_signed_feed(s, Some(pair("192.0.2.64", "192.0.2.128")), Some(q));
+            tally_signed_feed(s, Some(pair("192.0.2.128", "192.0.3.64")), Some(q));
+            tally_signed_feed(s, Some(pair("198.51.100.0", "198.51.100.255")), Some(q));
+            tally_signed_feed(s, Some(q), None);
+        }
+        // WHEN the per-registry stats are aggregated
+        a += b;
+        // THEN every counter is carried (guards against a missed AddAssign arm)
+        assert_eq!(a.geofeeds_signed, 8);
+        assert_eq!(a.sig_query_contained, 2);
+        assert_eq!(a.sig_query_partially_overclaimed, 2);
+        assert_eq!(a.sig_query_overclaimed, 2);
+        assert_eq!(a.sig_query_not_applicable, 2);
     }
 
     /// Build a fake-clock keyed limiter with the same shape as `HostRateLimiter`

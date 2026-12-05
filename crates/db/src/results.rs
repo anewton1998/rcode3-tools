@@ -8,6 +8,15 @@
 //! The RDAP body is stored as `jsonb` (bound as text with a `::jsonb` cast, read
 //! back as text via `response::text`) so this crate needs no `serde_json` in its
 //! API.
+//!
+//! Alongside the per-line claim axes on [`crate::geofeed`] there is a third,
+//! per-signature axis stored here:
+//! [`RdapResult::geofeed_sig_query_claim`] records how the feed's RPKI
+//! signature range relates to the RDAP query's own network. `claim` and
+//! `sig_claim` both take a *line* as their subject; this one takes the
+//! signature, which is what surfaces a feed whose RPKI coverage is broader than
+//! the resource that was queried. It is derived inside the upsert from the
+//! signature range and the caller's `query_network`, never supplied directly.
 
 use std::net::IpAddr;
 
@@ -17,6 +26,7 @@ use sqlx::{Executor, FromRow, Postgres, Transaction, Type};
 use strum::{AsRefStr, Display, EnumIter, EnumString, IntoEnumIterator};
 
 use crate::error::Result;
+use crate::geofeed::{GeofeedClaim, classify_range};
 use crate::pool::Db;
 
 /// A Regional Internet Registry that serves RDAP (the `rdap_results.registry`
@@ -94,6 +104,18 @@ pub struct RdapResult {
     pub geofeed_sig_end: Option<IpAddr>,
     /// The feed's Base64 RPKI signature blob, if present.
     pub geofeed_sig_base64: Option<String>,
+    /// How the feed's signature range relates to the RDAP query's own network.
+    ///
+    /// The per-signature counterpart to the per-line `claim`/`sig_claim` on
+    /// [`crate::geofeed::GeofeedEntryRow`]: it says whether the RPKI coverage
+    /// stays inside the resource that was actually queried.
+    ///
+    /// Derived at write time by the upsert path (see [`upsert_rdap_result`])
+    /// from the signature range and the caller's `query_network`, so it always
+    /// agrees with `geofeed_sig_start`/`_end`. `NotApplicable` is doubly
+    /// sourced — the feed was unsigned, or it was signed but the response had no
+    /// comparable network; `geofeed_sig_start.is_none()` tells those apart.
+    pub geofeed_sig_query_claim: GeofeedClaim,
     /// When this row was last written.
     pub queried_at: DateTime<Utc>,
 }
@@ -112,6 +134,7 @@ struct RdapRow {
     geofeed_sig_start: Option<IpNet>,
     geofeed_sig_end: Option<IpNet>,
     geofeed_sig_base64: Option<String>,
+    geofeed_sig_query_claim: GeofeedClaim,
     queried_at: DateTime<Utc>,
 }
 
@@ -128,6 +151,7 @@ impl RdapRow {
             geofeed_sig_start: self.geofeed_sig_start.map(|n| n.network()),
             geofeed_sig_end: self.geofeed_sig_end.map(|n| n.network()),
             geofeed_sig_base64: self.geofeed_sig_base64,
+            geofeed_sig_query_claim: self.geofeed_sig_query_claim,
             queried_at: self.queried_at,
         }
     }
@@ -146,6 +170,7 @@ async fn upsert_exec<'e, Ex>(
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
     signature: Option<&NewGeofeedSignature>,
+    query_network: Option<(IpAddr, IpAddr)>,
 ) -> Result<()>
 where
     Ex: Executor<'e, Database = Postgres>,
@@ -156,11 +181,17 @@ where
     let sig_start = signature.map(|s| IpNet::from(s.start));
     let sig_end = signature.map(|s| IpNet::from(s.end));
     let sig_b64 = signature.map(|s| s.base64.as_str());
+    // The per-signature overclaim axis is derived here rather than taken from the
+    // caller, so a stored claim can never contradict the `geofeed_sig_*` columns
+    // beside it — the same discipline `geofeed::replace_entries` applies to the
+    // `alpha2code` case fold. `None` on either side (unsigned feed, or no
+    // comparable query network) yields `NotApplicable`.
+    let sig_query_claim = classify_range(signature.map(|s| (s.start, s.end)), query_network);
     sqlx::query(
         "INSERT INTO rdap_results
              (address, registry, job_id, request_url, response, geofeed_href, geofeed_csv,
-              geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64)
-         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10)
+              geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64, geofeed_sig_query_claim)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6, $7, $8, $9, $10, $11)
          ON CONFLICT (address) DO UPDATE SET
              registry     = EXCLUDED.registry,
              job_id       = EXCLUDED.job_id,
@@ -171,6 +202,7 @@ where
              geofeed_sig_start  = EXCLUDED.geofeed_sig_start,
              geofeed_sig_end    = EXCLUDED.geofeed_sig_end,
              geofeed_sig_base64 = EXCLUDED.geofeed_sig_base64,
+             geofeed_sig_query_claim = EXCLUDED.geofeed_sig_query_claim,
              queried_at   = now()",
     )
     .bind(addr)
@@ -183,12 +215,26 @@ where
     .bind(sig_start)
     .bind(sig_end)
     .bind(sig_b64)
+    .bind(sig_query_claim)
     .execute(exec)
     .await?;
     Ok(())
 }
 
 /// Insert or update the result for `address` (latest wins).
+///
+/// `query_network` is the referencing RDAP query's own network as a start/end
+/// pair (the dequeue's `query_network`). Combined with `signature` it drives
+/// [`RdapResult::geofeed_sig_query_claim`], computed here rather than supplied.
+/// Pass `None` when the response carried no comparable ip-network range.
+///
+/// Both ranges are assumed **ordered and same-family** (`start <= end`, v4 with
+/// v4). Through the task pipeline that is guaranteed upstream — the RFC 9632
+/// validator rejects an inverted or mixed-family signature, and
+/// `query_network` rejects the same for the query — but this is a public API:
+/// a caller that supplies an inverted or cross-family `signature` gets a
+/// silently misleading claim rather than `NotApplicable`, because
+/// [`crate::geofeed::classify_range`] does not re-check ordering.
 ///
 /// # Errors
 ///
@@ -205,6 +251,7 @@ pub async fn upsert_rdap_result(
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
     signature: Option<&NewGeofeedSignature>,
+    query_network: Option<(IpAddr, IpAddr)>,
 ) -> Result<()> {
     upsert_exec(
         db.pool(),
@@ -216,6 +263,7 @@ pub async fn upsert_rdap_result(
         geofeed_href,
         geofeed_csv,
         signature,
+        query_network,
     )
     .await
 }
@@ -238,6 +286,7 @@ pub async fn upsert_rdap_result_tx(
     geofeed_href: Option<&str>,
     geofeed_csv: Option<&[u8]>,
     signature: Option<&NewGeofeedSignature>,
+    query_network: Option<(IpAddr, IpAddr)>,
 ) -> Result<()> {
     upsert_exec(
         &mut **tx,
@@ -249,6 +298,7 @@ pub async fn upsert_rdap_result_tx(
         geofeed_href,
         geofeed_csv,
         signature,
+        query_network,
     )
     .await
 }
@@ -278,7 +328,8 @@ pub async fn get_rdap_result(db: &Db, address: IpAddr) -> Result<Option<RdapResu
     let row = sqlx::query_as::<_, RdapRow>(
         "SELECT address, registry, job_id, request_url, response::text AS response,
                 geofeed_href, geofeed_csv,
-                geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64, queried_at
+                geofeed_sig_start, geofeed_sig_end, geofeed_sig_base64,
+                geofeed_sig_query_claim, queried_at
          FROM rdap_results WHERE address = $1",
     )
     .bind(addr)

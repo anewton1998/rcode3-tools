@@ -50,13 +50,8 @@
 -- pipeline, whose validator rejects non-ASCII first, but a caller of the public
 -- `replace_entries` should validate before calling.
 
--- How a geofeed line's prefix relates to the referencing RDAP query network.
-CREATE TYPE geofeed_claim AS ENUM (
-    'contained',
-    'partially_overclaimed',
-    'overclaimed',
-    'not_applicable'
-);
+-- The `geofeed_claim` enum this table uses is created in the preceding migration
+-- (20261116), which is the first one to need it.
 
 CREATE TABLE geofeed_entries (
     id                  bigserial   PRIMARY KEY,

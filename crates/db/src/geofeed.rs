@@ -18,6 +18,16 @@
 //! range plays the role of the query range — and is `NotApplicable` when the feed
 //! is unsigned or its signature block is malformed.
 //!
+//! Both of those take a *line* as their subject. The third axis takes the
+//! signature itself: how the signed range relates to the RDAP query's network.
+//! No per-line column can express it — a feed signed over `192.0.2.0–192.0.3.255`
+//! behind a `192.0.2.0/24` query leaves every line `contained` on both axes
+//! while the signature claims twice the queried resource. That one lives on
+//! [`crate::results::RdapResult::geofeed_sig_query_claim`], since the signature
+//! lives on the result row, and is computed by
+//! [`classify_range`] rather than [`classify_prefix`] because neither side is
+//! necessarily CIDR-aligned.
+//!
 //! Writes go through [`replace_entries`], which deletes an address's existing
 //! entries and inserts the new set inside the caller's transaction — so the
 //! dequeue can make the result upsert and the entry refresh atomic. The same
@@ -110,12 +120,9 @@ pub enum GeofeedClaim {
 /// pair. `None` means the query is not an ip-network query (or its range is
 /// absent/undeterminable), yielding [`GeofeedClaim::NotApplicable`].
 ///
-/// The comparison is pure address-range arithmetic on the prefix's network and
-/// broadcast addresses versus `[qs, qe]`, so it works for query ranges that are
-/// not CIDR-aligned (which the `inet` containment operators cannot express).
-/// Cross-family pairs (a v4 prefix against a v6 range, or vice versa) are
-/// disjoint and classify as [`GeofeedClaim::Overclaimed`] via `IpAddr`'s
-/// ordering (all v4 precede all v6).
+/// Thin wrapper over [`classify_range`]: the prefix contributes its network and
+/// broadcast addresses as the subject range, so the two reads share one
+/// implementation of the arithmetic.
 ///
 /// Assumes `query` is ordered (`qs <= qe`); callers must enforce this (see the
 /// dequeue's `query_network`, which rejects inverted and mixed-family ranges).
@@ -123,14 +130,41 @@ pub enum GeofeedClaim {
 /// partially-overclaimed rather than [`GeofeedClaim::NotApplicable`].
 #[must_use]
 pub fn classify_prefix(prefix: IpNet, query: Option<(IpAddr, IpAddr)>) -> GeofeedClaim {
-    let Some((qs, qe)) = query else {
+    classify_range(Some((prefix.network(), prefix.broadcast())), query)
+}
+
+/// Classify a subject address range against a reference address range.
+///
+/// Generalises [`classify_prefix`] to *two* arbitrary ranges, which is what the
+/// signature-vs-query axis needs: an `IpNet` cannot express either side. The
+/// RDAP query network is deliberately a non-CIDR pair (see `query_network`),
+/// and an RFC 9632 signature's `# RPKI Signature: <start> - <end>` markers are
+/// bare addresses that need not align to a prefix boundary either.
+///
+/// `None` on either side means that side is absent or undeterminable, yielding
+/// [`GeofeedClaim::NotApplicable`] — there is nothing to compare.
+///
+/// Pure address-range arithmetic, identical to [`classify_prefix`]'s:
+///
+/// - `subject` wholly inside `reference` → [`GeofeedClaim::Contained`]
+/// - overlapping but spilling outside → [`GeofeedClaim::PartiallyOverclaimed`]
+/// - disjoint → [`GeofeedClaim::Overclaimed`]
+///
+/// Cross-family pairs are disjoint and classify as
+/// [`GeofeedClaim::Overclaimed`] via `IpAddr`'s ordering (all v4 precede all
+/// v6). As with [`classify_prefix`], both pairs are assumed ordered and
+/// same-family; callers enforce that upstream.
+#[must_use]
+pub fn classify_range(
+    subject: Option<(IpAddr, IpAddr)>,
+    reference: Option<(IpAddr, IpAddr)>,
+) -> GeofeedClaim {
+    let (Some((ss, se)), Some((rs, re))) = (subject, reference) else {
         return GeofeedClaim::NotApplicable;
     };
-    let ps = prefix.network();
-    let pe = prefix.broadcast();
-    if ps >= qs && pe <= qe {
+    if ss >= rs && se <= re {
         GeofeedClaim::Contained
-    } else if pe < qs || ps > qe {
+    } else if se < rs || ss > re {
         GeofeedClaim::Overclaimed
     } else {
         GeofeedClaim::PartiallyOverclaimed
@@ -835,5 +869,227 @@ mod tests {
             classify_prefix(net("192.0.2.0/24"), None),
             GeofeedClaim::NotApplicable
         );
+    }
+
+    // --- classify_range (the per-signature axis's primitive) -----------------
+
+    /// A raw start/end pair from two address literals — deliberately not derived
+    /// from a CIDR, since the ranges this fn exists for are not prefix-aligned.
+    fn pair(a: &str, b: &str) -> (IpAddr, IpAddr) {
+        (
+            a.parse().expect("addr parses"),
+            b.parse().expect("addr parses"),
+        )
+    }
+
+    #[test]
+    fn range_inside_reference_is_contained() {
+        // GIVEN a subject range wholly inside the reference
+        // WHEN classified
+        // THEN it is contained
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.64", "192.0.2.128")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::Contained
+        );
+    }
+
+    #[test]
+    fn range_equal_to_reference_is_contained() {
+        // GIVEN identical subject and reference ranges
+        // WHEN classified
+        // THEN equality counts as containment, not an overclaim
+        let r = pair("192.0.2.0", "192.0.2.255");
+        assert_eq!(classify_range(Some(r), Some(r)), GeofeedClaim::Contained);
+    }
+
+    #[test]
+    fn range_spilling_above_is_partially_overclaimed() {
+        // GIVEN a subject that starts inside the reference but ends beyond it
+        // WHEN classified
+        // THEN it partially overclaims
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.128", "192.0.3.64")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn range_spilling_below_is_partially_overclaimed() {
+        // GIVEN a subject that ends inside the reference but starts before it
+        // WHEN classified
+        // THEN it partially overclaims (the mirror of the case above)
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.1.128", "192.0.2.64")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn range_enclosing_reference_is_partially_overclaimed() {
+        // GIVEN a subject that strictly contains the reference — the motivating
+        // signature case: signed over more than was queried
+        // WHEN classified
+        // THEN it partially overclaims
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.0", "192.0.3.255")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn disjoint_range_is_overclaimed() {
+        // GIVEN subjects entirely below and entirely above the reference
+        // WHEN classified
+        // THEN both are overclaimed
+        let q = Some(pair("192.0.2.0", "192.0.2.255"));
+        assert_eq!(
+            classify_range(Some(pair("192.0.1.0", "192.0.1.255")), q),
+            GeofeedClaim::Overclaimed
+        );
+        assert_eq!(
+            classify_range(Some(pair("192.0.3.0", "192.0.3.255")), q),
+            GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn ranges_touching_at_the_boundary_are_not_disjoint() {
+        // GIVEN a subject ending exactly on the reference's start address
+        // WHEN classified
+        // THEN they share one address, so this is overlap, not disjointness
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.1.0", "192.0.2.0")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn cross_family_ranges_are_overclaimed() {
+        // GIVEN a v4 subject against a v6 reference and the reverse
+        // WHEN classified
+        // THEN both are overclaimed, matching classify_prefix's convention
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.0", "192.0.2.255")),
+                Some(pair("2001:db8::", "2001:db8::ffff")),
+            ),
+            GeofeedClaim::Overclaimed
+        );
+        assert_eq!(
+            classify_range(
+                Some(pair("2001:db8::", "2001:db8::ffff")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::Overclaimed
+        );
+    }
+
+    #[test]
+    fn missing_either_side_is_not_applicable() {
+        // GIVEN each of the three ways a comparison can be impossible
+        let r = Some(pair("192.0.2.0", "192.0.2.255"));
+        // WHEN classified
+        // THEN all three are not applicable — there is nothing to compare
+        assert_eq!(classify_range(None, r), GeofeedClaim::NotApplicable);
+        assert_eq!(classify_range(r, None), GeofeedClaim::NotApplicable);
+        assert_eq!(classify_range(None, None), GeofeedClaim::NotApplicable);
+    }
+
+    #[test]
+    fn single_address_ranges_behave_as_host_routes() {
+        // GIVEN one-address ranges on both sides
+        // WHEN classified
+        // THEN a matching single address is contained and a non-matching one is
+        // disjoint (the degenerate case a /32 signature over a /32 query gives)
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.7", "192.0.2.7")),
+                Some(pair("192.0.2.7", "192.0.2.7")),
+            ),
+            GeofeedClaim::Contained
+        );
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.7", "192.0.2.7")),
+                Some(pair("192.0.2.8", "192.0.2.8")),
+            ),
+            GeofeedClaim::Overclaimed
+        );
+        // AND a single address inside a wider range is contained
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.200", "192.0.2.200")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::Contained
+        );
+    }
+
+    #[test]
+    fn non_aligned_ranges_classify_where_ipnet_cannot() {
+        // GIVEN both ranges are non-CIDR-aligned (192.0.2.1..200 inside
+        // 192.0.2.0..255) — a shape no IpNet can express on both sides
+        // WHEN classified
+        // THEN containment still holds, which is why this fn exists alongside
+        // the inet operators
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.1", "192.0.2.200")),
+                Some(pair("192.0.2.0", "192.0.2.255")),
+            ),
+            GeofeedClaim::Contained
+        );
+        // AND a non-aligned subject spilling past a non-aligned reference
+        assert_eq!(
+            classify_range(
+                Some(pair("192.0.2.150", "192.0.2.201")),
+                Some(pair("192.0.2.100", "192.0.2.200")),
+            ),
+            GeofeedClaim::PartiallyOverclaimed
+        );
+    }
+
+    #[test]
+    fn classify_prefix_agrees_with_classify_range() {
+        // GIVEN the same subject expressed as a prefix and as its raw pair
+        // WHEN both are classified against the same reference
+        // THEN the wrapper is exactly equivalent — the refactor changed no
+        // behaviour, it only shares the arithmetic
+        for cidr in [
+            "192.0.2.0/24",
+            "192.0.2.128/25",
+            "192.0.3.0/24",
+            "192.0.0.0/22",
+            "2001:db8::/32",
+        ] {
+            let n = net(cidr);
+            let as_range = Some((n.network(), n.broadcast()));
+            for q in [
+                Some(range("192.0.2.0/24")),
+                Some(range("2001:db8::/32")),
+                None,
+            ] {
+                assert_eq!(
+                    classify_prefix(n, q),
+                    classify_range(as_range, q),
+                    "prefix {cidr} against {q:?} must agree between the two fns"
+                );
+            }
+        }
     }
 }
