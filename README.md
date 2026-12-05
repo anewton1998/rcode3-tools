@@ -376,24 +376,16 @@ effective `--claim-batch` to `requests_per_min × lease_minutes`, so a claimed
 batch always drains within one lease at the configured rate and its tail never
 sits `running` past its lease where a peer could re-claim it.
 
-**Enqueue gating.** `nro-enqueue` reads each RIR worker's idle state and only
-enqueues to registries whose worker is idle (a still-draining RIR's records are
-skipped so its queue never doubles); it refuses (exits non-zero) only when no
-registry is idle. `--force` enqueues to every registry regardless. The
-delegation tables are **not** this binary's concern — the producer keeps them
-current, so a refused enqueue never stalls the reference data.
+**Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
+worker is idle, skipping still-draining ones; it refuses (exits non-zero) only
+when none is idle. `--force` enqueues to every registry regardless.
 
-**Enqueue configuration.** Every `nro-enqueue` flag is also readable from the
-environment (clap's `env` feature, with a local `.env` loaded first via
-`dotenvy`), so precedence is CLI flag → real env → `.env` file → built-in
-default. The work directory, base name and run-retention are shared with the
-producer `nro-extended-stats` (`NRO_WORK_DIR`, `NRO_BASE_NAME`, `NRO_KEEP_DAYS`);
-the rest are enqueue-specific: `NRO_ENQUEUE_STATS_FILE`, `NRO_ENQUEUE_REFRESH`,
-`NRO_ENQUEUE_BATCH_SIZE` (1..=1000000), `NRO_ENQUEUE_FORCE`, and
-`NRO_ENQUEUE_DEQUEUE_IDLE_MAX_SECS` (1..=86400, the heartbeat staleness ceiling
-— keep it larger than the dequeue `--idle-poll-secs`). Boolean flags take
-`true`/`false`; a blank value for any flag is an explicit startup error rather
-than a silent fallback — unset the variable to use the default.
+**Enqueue configuration.** Every flag is env-readable (CLI → env → `.env` →
+default); a blank value is a startup error. Enqueue-specific vars:
+`NRO_ENQUEUE_STATS_FILE`, `NRO_ENQUEUE_REFRESH`, `NRO_ENQUEUE_BATCH_SIZE`
+(1..=1000000), `NRO_ENQUEUE_FORCE`, and `NRO_ENQUEUE_DEQUEUE_IDLE_MAX_SECS`
+(1..=86400, keep larger than the dequeue `--idle-poll-secs`); plus the shared
+`NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`.
 
 **Producer configuration.** `nro-extended-stats` is configured the same way
 (clap `env` + `dotenvy`, same precedence). Its producer-specific vars are

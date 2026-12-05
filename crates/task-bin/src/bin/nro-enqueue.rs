@@ -1,58 +1,21 @@
-//! `nro-enqueue` — read the latest NRO extended-stats file from the work
-//! directory and enqueue each delegation entry into the durable Postgres queue.
+//! `nro-enqueue` — read the latest NRO extended-stats snapshot (or an explicit
+//! `--stats-file`) and enqueue each per-RIR delegation record into the durable
+//! queue (`nro-delegations/<registry>`); serial, summary and IANA-reserved lines
+//! are skipped. Queue only: the producer `nro-extended-stats` populates the
+//! reference tables.
 //!
-//! The companion `nro-extended-stats` binary downloads timestamped snapshots
-//! (`work/nro-delegated-stats-<stamp>`). This binary picks the most recent of
-//! those (or an explicit `--stats-file`), streams it, and pushes every
-//! per-RIR delegation record into the `db` crate's job queue under the
-//! `nro-delegations` topic. The NRO serial record, the aggregate-summary
-//! records and the IANA reserved records are skipped.
+//! Dedup is content-addressed (unchanged records never re-queue); `--refresh`
+//! salts the key with the file's NRO serial to re-queue the whole snapshot,
+//! idempotent per serial.
 //!
-//! **This binary only queues.** Populating the NRO delegation tables
-//! (`nro_ip_networks` / `nro_asn_allocations`) is the producer's job:
-//! `nro-extended-stats` UPSERTs each snapshot as it downloads it (see
-//! `task_bin::nro_store`), so the reference data keeps advancing even when
-//! this run is refused because no dequeue worker is idle.
+//! Idle gate: enqueue only to registries whose `nro-dequeue` worker reports
+//! `idle` (heartbeat within `--dequeue-idle-max-secs`); skip busy ones, refuse
+//! (non-zero) only if none is idle. `--force` enqueues everywhere.
 //!
-//! Enqueue is content-addressed by default: each row's dedup key is the
-//! record line itself, so a delegation unchanged across snapshots is never
-//! re-queued and only new or changed records insert. `--refresh` salts the
-//! key with the file's NRO serial instead, re-queuing every line of the
-//! snapshot for a full refresh (still idempotent per serial).
-//!
-//! **Per-registry idle gate.** Before inserting, the binary reads every RIR
-//! dequeue worker's live `task_runs` row (`nro-dequeue/<registry>`). A record
-//! is enqueued only if its registry's worker reports `idle` with a heartbeat no
-//! older than `--dequeue-idle-max-secs`; records for a still-draining (or
-//! crashed, or never-run) registry are skipped (counted `skipped_busy`) so that
-//! RIR's queue never accumulates two snapshots' worth of backlog. The run
-//! refuses (exits non-zero) only when **nothing** could be enqueued — i.e. no
-//! registry is idle. `--force` enqueues to every registry regardless (for
-//! bootstrap and `--once`-style setups). The observed per-registry states are
-//! recorded in this run's `detail` either way.
-//!
-//! The gate is a check-then-insert and does **not** serialize concurrent
-//! enqueuers: two overlapping `nro-enqueue` runs could both pass the gate and
-//! both insert. It assumes a single enqueuer (the shipped supercronic crontab
-//! never overlaps the same entry). `--dequeue-idle-max-secs` must stay larger
-//! than the dequeue workers' `--idle-poll-secs`, or a healthy idle worker
-//! reads as crashed.
-//!
-//! **Every flag is also readable from the environment** (clap's `env` feature,
-//! after a local `.env` is loaded via `dotenvy`), so precedence is
-//! CLI flag → real env → `.env` file → built-in default. The work directory,
-//! base name and run-retention are shared with the producer and the other task
-//! binaries (`NRO_WORK_DIR`, `NRO_BASE_NAME`, `NRO_KEEP_DAYS`); the rest are
-//! enqueue-specific (`NRO_ENQUEUE_*`). A blank value for a numeric flag is an
-//! explicit startup error rather than a silent fallback — unset the variable to
-//! use the default. The boolean flags (`--refresh`, `--force`) take `true` /
-//! `false` from the environment; a blank value there is rejected too.
-//!
-//! The record classification lives in `task_bin::nro` and the whole DB-backed
-//! pipeline — file resolution, the idle gate and the enqueue — in
-//! `task_bin::nro_queue`; this binary is a thin clap CLI that loads `.env`,
-//! parses the flags into an [`EnqueueConfig`], opens the `task_runs` row and
-//! reports the resulting [`EnqueueReport`].
+//! Every flag is env-readable (CLI → env → `.env` → default); a blank value is a
+//! startup error. `--dequeue-idle-max-secs` must exceed the dequeue
+//! `--idle-poll-secs`. The gate is check-then-insert (single enqueuer).
+//! Pipeline: `task_bin::nro_queue`; classifiers: `task_bin::nro`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -64,39 +27,32 @@ use task_bin::nro::NRO_BASE_NAME;
 use task_bin::nro_queue::{self, EnqueueConfig};
 use task_bin::taskrun::{self, WorkerState};
 
-/// Default number of entries buffered per insert batch (one flush per batch).
+/// Default entries buffered per insert batch (one flush per batch).
 const DEFAULT_BATCH_SIZE: usize = 1000;
-/// Default staleness ceiling for a dequeue worker's heartbeat. Comfortably
-/// larger than the dequeue's default 30 s idle poll so a healthy idle worker
-/// always passes, while a crashed one goes stale.
+/// Default heartbeat staleness ceiling for a dequeue worker to still count as idle.
 const DEFAULT_DEQUEUE_IDLE_MAX_SECS: u64 = 120;
 
 /// Enqueue the latest NRO extended-stats file into the Postgres job queue.
 #[derive(Debug, Parser)]
 #[command(name = "nro-enqueue", version, about)]
 struct Cli {
-    /// Work directory that holds the timestamped stats files.
-    /// Shared with `nro-extended-stats` via `NRO_WORK_DIR`.
+    /// Work directory holding the timestamped stats files (shared via `NRO_WORK_DIR`).
     #[arg(long, env = "NRO_WORK_DIR", default_value = "work")]
     work_dir: PathBuf,
 
-    /// Base name used to discover the latest stats file in the work directory.
-    /// Shared with `nro-extended-stats` via `NRO_BASE_NAME`.
+    /// Base name to discover the latest stats file by (shared via `NRO_BASE_NAME`).
     #[arg(long, env = "NRO_BASE_NAME", default_value = NRO_BASE_NAME)]
     base_name: String,
 
-    /// Explicit stats file to read instead of auto-discovering the latest.
+    /// Explicit stats file instead of auto-discovering the latest.
     #[arg(long, env = "NRO_ENQUEUE_STATS_FILE")]
     stats_file: Option<PathBuf>,
 
-    /// Force a full refresh: salt the per-row dedup key with the file's NRO
-    /// serial so every line of this snapshot re-enqueues, even records already
-    /// queued from earlier files. Without it, dedup is content-addressed and
-    /// only new or changed records insert.
+    /// Full refresh: salt the dedup key with the NRO serial so every line re-enqueues.
     #[arg(long, env = "NRO_ENQUEUE_REFRESH")]
     refresh: bool,
 
-    /// Number of entries buffered per insert batch.
+    /// Entries buffered per insert batch.
     #[arg(
         long,
         env = "NRO_ENQUEUE_BATCH_SIZE",
@@ -105,16 +61,11 @@ struct Cli {
     )]
     batch_size: usize,
 
-    /// Skip the per-registry idle gate and enqueue to every registry even if its
-    /// `nro-dequeue` worker has not drained. Without it, records for a registry
-    /// whose worker is not idle are skipped, and the run refuses (exits
-    /// non-zero) only if no registry's worker is idle.
+    /// Skip the idle gate and enqueue to every registry regardless of worker state.
     #[arg(long, env = "NRO_ENQUEUE_FORCE")]
     force: bool,
 
-    /// How stale (seconds) the dequeue worker's heartbeat may be and still
-    /// count as idle. A heartbeat older than this means the worker died rather
-    /// than went idle.
+    /// Max heartbeat staleness (seconds) for a dequeue worker to still count as idle.
     #[arg(
         long,
         env = "NRO_ENQUEUE_DEQUEUE_IDLE_MAX_SECS",
@@ -123,9 +74,7 @@ struct Cli {
     )]
     dequeue_idle_max_secs: u64,
 
-    /// Days of this task's own completed/failed run history to keep; older
-    /// terminal runs are pruned at startup. Live runs are never touched.
-    /// Shared across the task binaries via `NRO_KEEP_DAYS`.
+    /// Days of this task's terminal run history to keep (shared via `NRO_KEEP_DAYS`).
     #[arg(
         long,
         env = "NRO_KEEP_DAYS",
@@ -134,9 +83,7 @@ struct Cli {
     )]
     keep_days: u64,
 
-    /// Database connection settings (shared across the task binaries).
-    /// This binary requires a database, so `--database-url` / `DATABASE_URL`
-    /// must be set.
+    /// Database connection settings (shared across the task binaries; required).
     #[command(flatten)]
     db_args: DbArgs,
 }

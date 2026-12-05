@@ -1,52 +1,27 @@
-//! Enqueue pipeline for the `nro-enqueue` support binary.
-//!
-//! Reads the pipe-delimited NRO extended-stats stream and pushes every per-RIR
-//! delegation entry into the durable Postgres job queue (the `db` crate's
-//! generic [`queue`]), per-registry topic by per-registry topic.
-//!
-//! The serial, aggregate-summary and IANA-reserved records are skipped via the
-//! pure classifiers in [`crate::nro`].
-//!
-//! **This pipeline only queues.** Populating the NRO delegation tables
-//! (`nro_ip_networks` / `nro_asn_allocations`) is the *producer's* job:
-//! `nro-extended-stats` UPSERTs each snapshot it downloads, through
-//! [`crate::nro_store`]. Splitting the two means the reference tables keep
-//! advancing even when every dequeue worker is busy and this enqueue refuses.
+//! Enqueue pipeline for the `nro-enqueue` binary: reads the pipe-delimited NRO
+//! extended-stats stream and pushes every per-RIR delegation entry into the
+//! durable Postgres queue (the `db` crate's [`queue`]), one registry-scoped
+//! topic at a time. Serial, aggregate-summary and IANA-reserved records are
+//! skipped via the pure classifiers in [`crate::nro`]. This pipeline only
+//! queues — the producer `nro-extended-stats` populates the reference tables.
 //!
 //! Design notes:
-//! - **DB-backed, async.** Each batch is one transaction: a single
-//!   `INSERT .. ON CONFLICT DO NOTHING` per topic touched, so a mid-batch
-//!   failure leaves no half-inserted batch.
-//! - **Content-addressed dedup.** By default (`dedup_salt = None`) every row's
-//!   `dedup_key` is the record line itself. The extended-stats line carries a
-//!   per-record integrity hash, so a delegation that is byte-identical across
-//!   snapshots is enqueued once ever; a changed record (new hash, status or
-//!   country) is a new key and re-enqueues.
-//! - **Dedup memory lives in the rows.** That "once ever" property depends on
-//!   `queue_jobs` rows never being deleted: pruning `done` rows erases the
-//!   dedup memory and the next run re-enqueues the whole snapshot. When a
-//!   record changes, its old and new versions coexist in the queue; the
-//!   consumer resolves them by address UPSERT (last-write-wins).
-//! - **Refresh mode.** `dedup_salt = Some(salt)` (typically the file's NRO
-//!   serial) prefixes the key, so a full-refresh run re-queues every line of
-//!   the snapshot even if its records were already seen. The same salt twice is
-//!   still a no-op, so refresh runs stay idempotent per snapshot.
-//! - **Separate queue per registry.** Each record is enqueued under a
-//!   registry-scoped topic (`nro-delegations/<registry>`, see [`topic_for`]), so
-//!   every RIR has its own durable queue that a dedicated worker drains and
-//!   rate-limits independently. The `partition_key` mirrors the registry handle
-//!   for observability.
-//! - **Per-registry idle gate.** The caller passes an `allowed` set of registries
-//!   (the ones whose dequeue worker is idle); records for a registry outside that
-//!   set are **not** enqueued (counted as `skipped_busy`) so a still-draining
-//!   RIR never gets a second snapshot piled on.
-//! - Lines are read with [`BufRead::lines`], which strips the line terminator
-//!   (LF or CRLF), so the field-based classifiers never see a stray `\r`.
-//! - **Orchestration lives here too.** [`run`] resolves the input file, runs the
-//!   per-registry idle gate and drives [`enqueue_stats`], so the `nro-enqueue`
-//!   binary stays a thin clap wrapper that only builds an [`EnqueueConfig`] from
-//!   its parsed flags (each also readable from the environment) and reports the
-//!   resulting [`EnqueueReport`].
+//! - **Transactional batches.** Each flush is one `INSERT .. ON CONFLICT DO
+//!   NOTHING` transaction per topic, so a mid-batch failure leaves nothing half
+//!   inserted.
+//! - **Content-addressed dedup.** By default a row's `dedup_key` is the record
+//!   line itself (which carries a per-record hash), so a byte-identical
+//!   delegation is enqueued once ever; a changed record re-enqueues.
+//! - **Refresh mode.** `dedup_salt = Some(salt)` (the NRO serial) prefixes the
+//!   key, re-queueing every line of the snapshot; the same salt twice is a no-op.
+//! - **Queue per registry.** Records go to `nro-delegations/<registry>` (see
+//!   [`topic_for`]), each drained and rate-limited by its own worker.
+//! - **Idle gate.** The caller passes an `allowed` set of idle registries;
+//!   records outside it are skipped (`skipped_busy`) so a draining RIR never
+//!   gets a second snapshot piled on.
+//! - [`run`] orchestrates it all — file resolution, the gate, and
+//!   [`enqueue_stats`] — so the binary stays a thin clap wrapper over
+//!   [`EnqueueConfig`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -291,12 +266,9 @@ async fn flush(
     Ok(())
 }
 
-/// All CLI-resolved knobs for one `nro-enqueue` run.
-///
-/// The binary parses these (via clap, with its `env` feature) and hands the whole
-/// set here so the pipeline owns file resolution, the idle gate and the enqueue.
-/// `keep_days` is carried for the caller's `task_runs` retention; the pipeline
-/// itself does not open the run row.
+/// All CLI-resolved knobs for one `nro-enqueue` run, handed to the pipeline
+/// (which owns file resolution, the idle gate and the enqueue). `keep_days` is
+/// carried for the caller's `task_runs` retention only.
 #[derive(Debug, Clone)]
 pub struct EnqueueConfig {
     /// Work directory that holds the timestamped stats files.
