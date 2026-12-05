@@ -37,6 +37,14 @@
 //!   run continues so a long drain is not aborted by one bad record. A failure
 //!   raised before any request was issued (a bootstrap error) has no URL to
 //!   name and logs `url=unknown` beside the address.
+//! - **Failures are attributed to a stage.** Each failure records which stage
+//!   raised it — `rdap` (the request itself), `rdap_status` (an answer that is
+//!   not a storable status), `geofeed` (an advertised feed that could not be
+//!   downloaded) or `store` (serializing or persisting the result) — tallied in
+//!   its own counter and emitted as a `stage` field on the log line. `failed`
+//!   remains the total of the four, so "did anything fail" still reads from one
+//!   field while "what is failing" needs no log scraping. The stage is a log and
+//!   stats field only; `last_error` keeps its URL-leading format.
 //! - **Non-2xx RDAP responses are not successes.** `icann-rdap-client` hands
 //!   back any status as an ordinary `Ok` response, so the status is classified
 //!   here: a 404 means the object is permanently absent, finishing the job with
@@ -145,8 +153,87 @@ pub struct DequeueStats {
     /// RDAP queries answered 404: the object is permanently absent, so the job
     /// is finished with nothing stored and no retry consumed.
     pub not_found: usize,
-    /// Items that failed at the query/store stage.
+    /// Items that failed at any stage. This is the total of the four
+    /// stage-specific counters below, so a consumer that only cares "did
+    /// anything fail" can keep reading this one field.
     pub failed: usize,
+    /// Items whose RDAP request itself failed — a bootstrap error, a transport
+    /// failure, an unparseable body, or a body that is not a valid RDAP
+    /// document. A nonzero count here means the RDAP side could not be reached
+    /// or trusted at all.
+    pub rdap_failed: usize,
+    /// Items whose RDAP request completed but answered a status that is not a
+    /// storable answer (a non-2xx other than 404). The server was reachable and
+    /// simply refused — a rate limit or an outage on their side.
+    pub rdap_status_failed: usize,
+    /// Items whose advertised geofeed could not be downloaded (transport,
+    /// non-2xx, or a truncated body). The RDAP query itself succeeded, but the
+    /// whole item is retried, so its result is not stored either.
+    pub geofeed_failed: usize,
+    /// Items whose response could not be serialized or persisted (the result
+    /// row or its geofeed entries). The network work succeeded; the database
+    /// step did not.
+    pub store_failed: usize,
+}
+
+/// Which stage of the pipeline a per-item failure came from, so the summary can
+/// tell "the RIR's RDAP is down" from "one geofeed host refuses connections"
+/// instead of lumping both into [`DequeueStats::failed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailureStage {
+    /// The RDAP request itself: bootstrap, transport, an unparseable body, or
+    /// a body that is not a valid RDAP document.
+    Rdap,
+    /// RDAP answered, but with a status that is not a storable answer (a
+    /// non-2xx other than 404, which is [`ItemOutcome::NotFound`]).
+    RdapStatus,
+    /// Downloading an advertised geofeed: transport, non-2xx, or a truncated
+    /// body.
+    Geofeed,
+    /// Serializing the response and/or persisting the result row and its
+    /// geofeed entries.
+    Store,
+}
+
+impl std::fmt::Display for FailureStage {
+    /// The stable counter-suffix name (`rdap`, `rdap_status`, `geofeed`,
+    /// `store`), also emitted as the `stage` field on failure log lines.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::Rdap => "rdap",
+            Self::RdapStatus => "rdap_status",
+            Self::Geofeed => "geofeed",
+            Self::Store => "store",
+        };
+        f.write_str(name)
+    }
+}
+
+impl DequeueStats {
+    /// The four stage counters summed — by construction equal to
+    /// [`Self::failed`].
+    fn stage_total(&self) -> usize {
+        self.rdap_failed + self.rdap_status_failed + self.geofeed_failed + self.store_failed
+    }
+
+    /// Tally a per-item failure under the stage that produced it.
+    ///
+    /// [`Self::failed`] stays the total, so existing consumers of it are
+    /// unaffected by the split.
+    fn count_failure(&mut self, stage: FailureStage) {
+        self.failed += 1;
+        match stage {
+            FailureStage::Rdap => self.rdap_failed += 1,
+            FailureStage::RdapStatus => self.rdap_status_failed += 1,
+            FailureStage::Geofeed => self.geofeed_failed += 1,
+            FailureStage::Store => self.store_failed += 1,
+        }
+        debug_assert_eq!(
+            self.failed,
+            self.stage_total(),
+            "the stage counters must always sum to `failed`"
+        );
+    }
 }
 
 impl std::ops::AddAssign for DequeueStats {
@@ -176,6 +263,10 @@ impl std::ops::AddAssign for DequeueStats {
         self.skipped += o.skipped;
         self.not_found += o.not_found;
         self.failed += o.failed;
+        self.rdap_failed += o.rdap_failed;
+        self.rdap_status_failed += o.rdap_status_failed;
+        self.geofeed_failed += o.geofeed_failed;
+        self.store_failed += o.store_failed;
     }
 }
 
@@ -443,7 +534,8 @@ pub struct DequeueConfig {
 /// Returns [`DequeueError::Db`] if a queue read/claim/mark fails, or
 /// [`DequeueError::RateLimit`] if the limiter tunables are zero. Per-item
 /// RDAP or store failures do **not** abort the run; they are logged with the
-/// RDAP query URL, counted in [`DequeueStats::failed`], persisted to
+/// RDAP query URL and the failing [`FailureStage`], counted in
+/// [`DequeueStats::failed`] and its stage counter, persisted to
 /// `queue_jobs.last_error` (URL included) and retried with backoff. A 404 is
 /// not a failure: it ends the job immediately, counted in
 /// [`DequeueStats::not_found`].
@@ -579,7 +671,9 @@ pub async fn dequeue_all(
                                 queue::mark_done(db, job.id).await?;
                             }
                             Err(err) => {
-                                stats.failed += 1;
+                                // Attribute the failure to the stage that
+                                // raised it; `failed` stays the total.
+                                stats.count_failure(err.stage);
                                 // `ItemFailure`'s Display leads with the URL, so
                                 // `last_error` names the request too.
                                 let outcome = queue::mark_failed(
@@ -595,6 +689,7 @@ pub async fn dequeue_all(
                                         tracing::warn!(
                                             %registry,
                                             %addr,
+                                            stage = %err.stage,
                                             url = %err.url_field(),
                                             error = %err.source,
                                             "item failed, will retry"
@@ -604,6 +699,7 @@ pub async fn dequeue_all(
                                         tracing::error!(
                                             %registry,
                                             %addr,
+                                            stage = %err.stage,
                                             url = %err.url_field(),
                                             error = %err.source,
                                             "item failed permanently"
@@ -732,6 +828,9 @@ fn url_from_client_error(err: &RdapClientError) -> Option<String> {
 /// exact request that failed and can be replayed by hand.
 #[derive(Debug)]
 struct ItemFailure {
+    /// Which pipeline stage raised this, so the stats can attribute the failure
+    /// and the log line can say where the pipeline stopped.
+    stage: FailureStage,
     /// The RDAP query URL, if the failure has one.
     url: Option<String>,
     /// What went wrong.
@@ -759,20 +858,22 @@ impl std::error::Error for DetailedFailure {
 }
 
 impl ItemFailure {
-    /// Wrap an error raised after the query URL was known (a non-2xx status, a
-    /// geofeed download, a result-store write).
-    fn with_url<E>(url: impl Into<String>, err: E) -> Self
+    /// Wrap an error raised at `stage`, with the query URL already known (a
+    /// non-2xx status, a geofeed download, a result-store write).
+    fn at<E>(stage: FailureStage, url: impl Into<String>, err: E) -> Self
     where
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
     {
         Self {
+            stage,
             url: Some(url.into()),
             source: err.into(),
         }
     }
 
     /// Wrap an RDAP client error, recovering the request URL from whichever
-    /// variant (if any) carries it.
+    /// variant (if any) carries it. Always a [`FailureStage::Rdap`] failure:
+    /// this is the only constructor used at the query call itself.
     fn from_client_error(err: RdapClientError) -> Self {
         // `ParsingError`'s `Display` is the fixed string "Error parsing
         // response" and it does not expose the boxed info as a source, so the
@@ -793,7 +894,11 @@ impl ItemFailure {
             }),
             None => Box::new(err),
         };
-        Self { url, source }
+        Self {
+            stage: FailureStage::Rdap,
+            url,
+            source,
+        }
     }
 
     /// The URL as a structured log field value, naming the absence explicitly
@@ -879,15 +984,16 @@ async fn process_item(
             return Ok(ItemOutcome::NotFound { url });
         }
         StatusOutcome::Retryable => {
-            return Err(ItemFailure::with_url(
+            return Err(ItemFailure::at(
+                FailureStage::RdapStatus,
                 url,
                 format!("rdap http status {}", response.http_data.status_code),
             ));
         }
     }
 
-    let json =
-        serde_json::to_string(&response.rdap).map_err(|err| ItemFailure::with_url(&url, err))?;
+    let json = serde_json::to_string(&response.rdap)
+        .map_err(|err| ItemFailure::at(FailureStage::Store, &url, err))?;
 
     let href = geofeed_href(&response.rdap);
     // The IP network of this RDAP query (its start–end range), used to classify
@@ -903,13 +1009,14 @@ async fn process_item(
             .get(href)
             .send()
             .await
-            .map_err(|err| ItemFailure::with_url(&url, err))?;
+            .map_err(|err| ItemFailure::at(FailureStage::Geofeed, &url, err))?;
         // A non-success status means we could not fetch the feed at all (a 404,
         // a 5xx outage, a redirect loop, …). That is a transient fetch failure,
         // not a format verdict, so surface it as an error and let the job retry
         // rather than mis-classifying a broken host as a permanently-bad feed.
         if !resp.status().is_success() {
-            return Err(ItemFailure::with_url(
+            return Err(ItemFailure::at(
+                FailureStage::Geofeed,
                 url,
                 format!("geofeed {href}: HTTP {}", resp.status()),
             ));
@@ -917,7 +1024,7 @@ async fn process_item(
         let bytes = resp
             .bytes()
             .await
-            .map_err(|err| ItemFailure::with_url(&url, err))?;
+            .map_err(|err| ItemFailure::at(FailureStage::Geofeed, &url, err))?;
         // Validate the download against RFC 8805 before storing it. Field-level
         // failures are logged regardless of the file-level outcome; a file with
         // no valid entries (or non-UTF-8 bytes) is rejected and its CSV is
@@ -1005,7 +1112,7 @@ async fn process_item(
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(inserted)
     }
     .await
-    .map_err(|err| ItemFailure::with_url(&url, err))?;
+    .map_err(|err| ItemFailure::at(FailureStage::Store, &url, err))?;
     stats.saved += 1;
     stats.geofeed_rows += usize::try_from(inserted).unwrap_or(usize::MAX);
     tracing::info!(%url, %addr, "rdap result stored");
@@ -1536,8 +1643,11 @@ mod tests {
     #[test]
     fn failure_display_leads_with_the_url_so_last_error_is_replayable() {
         // GIVEN a failure that knows the RDAP query URL
-        let failure =
-            ItemFailure::with_url("https://rdap.apnic.net/ip/1.0.0.0", "rdap http status 503");
+        let failure = ItemFailure::at(
+            FailureStage::RdapStatus,
+            "https://rdap.apnic.net/ip/1.0.0.0",
+            "rdap http status 503",
+        );
         // WHEN rendered (this string is what `mark_failed` persists)
         let text = failure.to_string();
         // THEN the URL leads, so a dead queue row names a request to re-run
@@ -1685,6 +1795,111 @@ mod tests {
         // THEN both new counters are carried (guards a missed AddAssign arm)
         assert_eq!(a.not_found, 7);
         assert_eq!(a.failed, 3);
+    }
+
+    /// The four stage counters as one tuple, so a routing test can compare all
+    /// of them at once.
+    fn stage_counts(s: &DequeueStats) -> (usize, usize, usize, usize) {
+        (
+            s.rdap_failed,
+            s.rdap_status_failed,
+            s.geofeed_failed,
+            s.store_failed,
+        )
+    }
+
+    #[test]
+    fn count_failure_routes_each_stage_to_its_own_counter() {
+        // GIVEN a fresh set of stats and one failure tallied under a stage
+        let tally = |stage: FailureStage| {
+            let mut s = DequeueStats::default();
+            s.count_failure(stage);
+            s
+        };
+        // WHEN each stage is tallied in turn
+        // THEN only that stage's counter moves — a geofeed outage must not
+        // look like an RDAP outage
+        assert_eq!(stage_counts(&tally(FailureStage::Rdap)), (1, 0, 0, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::RdapStatus)), (0, 1, 0, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::Geofeed)), (0, 0, 1, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::Store)), (0, 0, 0, 1));
+        // AND the total tracks every one of them
+        for stage in [
+            FailureStage::Rdap,
+            FailureStage::RdapStatus,
+            FailureStage::Geofeed,
+            FailureStage::Store,
+        ] {
+            assert_eq!(tally(stage).failed, 1, "{stage} must still count as failed");
+        }
+    }
+
+    #[test]
+    fn stage_counters_always_sum_to_the_failed_total() {
+        // GIVEN a run that failed at every stage, several times over
+        let mut s = DequeueStats::default();
+        for stage in [
+            FailureStage::Rdap,
+            FailureStage::Rdap,
+            FailureStage::RdapStatus,
+            FailureStage::Geofeed,
+            FailureStage::Geofeed,
+            FailureStage::Geofeed,
+            FailureStage::Store,
+        ] {
+            s.count_failure(stage);
+        }
+        // THEN the split is as expected and `failed` is exactly their sum, so a
+        // consumer reading only `failed` sees nothing missed by the split
+        assert_eq!(stage_counts(&s), (2, 1, 3, 1));
+        assert_eq!(s.failed, s.stage_total());
+        assert_eq!(s.failed, 7);
+    }
+
+    #[test]
+    fn stage_counters_fold_across_worker_stats() {
+        // GIVEN two workers that failed at different stages
+        let mut a = DequeueStats::default();
+        a.count_failure(FailureStage::Rdap);
+        a.count_failure(FailureStage::Rdap);
+        a.count_failure(FailureStage::Geofeed);
+        let mut b = DequeueStats::default();
+        b.count_failure(FailureStage::RdapStatus);
+        b.count_failure(FailureStage::Store);
+        b.count_failure(FailureStage::Store);
+        b.count_failure(FailureStage::Store);
+        // WHEN the workers are aggregated
+        a += b;
+        // THEN every stage counter is carried (guards a missed AddAssign arm)
+        // and the total still equals their sum
+        assert_eq!(stage_counts(&a), (2, 1, 1, 3));
+        assert_eq!(a.failed, 7);
+    }
+
+    #[test]
+    fn a_client_error_is_always_attributed_to_the_rdap_stage() {
+        // GIVEN a failure raised at the RDAP query call, whatever its variant
+        let bootstrap = ItemFailure::from_client_error(RdapClientError::BootstrapUnavailable);
+        // THEN it belongs to the query stage, not to a downstream one
+        assert_eq!(bootstrap.stage, FailureStage::Rdap);
+        // AND a failure built with an explicit stage keeps exactly that stage
+        assert_eq!(
+            ItemFailure::at(FailureStage::Geofeed, "http://example/geo", "boom").stage,
+            FailureStage::Geofeed
+        );
+    }
+
+    #[test]
+    fn failure_stage_display_is_the_stable_counter_suffix() {
+        // GIVEN each stage
+        // WHEN it is rendered
+        // THEN the names are pinned: they are the counter suffixes in the
+        // summary JSON and the `stage` field on every failure log line, so
+        // renaming one is a change an operator would notice
+        assert_eq!(FailureStage::Rdap.to_string(), "rdap");
+        assert_eq!(FailureStage::RdapStatus.to_string(), "rdap_status");
+        assert_eq!(FailureStage::Geofeed.to_string(), "geofeed");
+        assert_eq!(FailureStage::Store.to_string(), "store");
     }
 
     /// Build a fake-clock keyed limiter with the same shape as `HostRateLimiter`

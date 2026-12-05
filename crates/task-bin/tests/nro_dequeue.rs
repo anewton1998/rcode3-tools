@@ -19,7 +19,7 @@ use icann_rdap_client::iana::BootstrapStore;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, create_client};
 use icann_rdap_common::httpdata::HttpData;
 use icann_rdap_common::iana::{IanaRegistry, IanaRegistryType, RdapBootstrapRegistry};
-use task_bin::nro_dequeue::{DequeueConfig, dequeue_all};
+use task_bin::nro_dequeue::{DequeueConfig, DequeueStats, dequeue_all};
 use task_bin::nro_queue::topic_for;
 use task_bin::shutdown::Shutdown;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -73,6 +73,17 @@ fn live_config() -> DequeueConfig {
     }
 }
 
+/// The four stage counters as one tuple, so a test can compare all of them in
+/// a single assert.
+fn stage_counts(s: &DequeueStats) -> (usize, usize, usize, usize) {
+    (
+        s.rdap_failed,
+        s.rdap_status_failed,
+        s.geofeed_failed,
+        s.store_failed,
+    )
+}
+
 /// A throwaway HTTP/1.1 server that answers every request with the same canned
 /// status and body, so the dequeue pipeline can be driven against a
 /// controllable "RDAP server" without touching the internet. Returns the port
@@ -87,6 +98,58 @@ async fn spawn_mock_rdap(status: u16, body: String) -> u16 {
             // Read (and discard) the request so the client finishes sending.
             let mut buf = [0u8; 2048];
             let _ = sock.read(&mut buf).await;
+            let response = format!(
+                "HTTP/1.1 {status} Mock\r\ncontent-type: application/rdap+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(response.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    port
+}
+
+/// A mock that routes by request path instead of answering with one canned
+/// status: an `/ip/…` request gets an RDAP `ip network` answer that advertises
+/// a geofeed on this same host, and anything else — the geofeed download —
+/// gets `geofeed_status`. One listener stands in for both an RDAP host and a
+/// geofeed host whose feed is missing, with no port-timing assumptions.
+async fn spawn_mock_rdap_with_broken_geofeed(geofeed_status: u16) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock rdap+geofeed bind");
+    let port = listener
+        .local_addr()
+        .expect("mock rdap+geofeed addr")
+        .port();
+    let rdap_body = format!(
+        r#"{{"objectClassName":"ip network","handle":"TEST-NET","startAddress":"1.0.0.0","endAddress":"1.0.0.255","ipVersion":"v4","links":[{{"rel":"self","href":"http://127.0.0.1:{port}/ip/1.0.0.0","type":"application/rdap+json"}},{{"rel":"geofeed","href":"http://127.0.0.1:{port}/geo.csv","type":"application/geofeed+csv"}}]}}"#
+    );
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            // Read until the request line's terminator: a single read can
+            // return a partial line, and a truncated path would misroute the
+            // RDAP query into the geofeed branch.
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(2).any(|w| w == b"\r\n") {
+                let read = sock.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            // The request line's second token is the path we route on.
+            let text = String::from_utf8_lossy(&head);
+            let path = text.split_whitespace().nth(1).unwrap_or("");
+            let (status, body) = if path.starts_with("/ip/") {
+                (200u16, rdap_body.clone())
+            } else {
+                (
+                    geofeed_status,
+                    format!(r#"{{"errorCode":{geofeed_status},"title":"No such feed"}}"#),
+                )
+            };
             let response = format!(
                 "HTTP/1.1 {status} Mock\r\ncontent-type: application/rdap+json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                 body.len()
@@ -266,6 +329,10 @@ async fn dry_run_counts_and_restores_the_queue() {
     assert_eq!(stats.discarded_asn, 1);
     assert_eq!(stats.queried, 0);
     assert_eq!(stats.saved, 0);
+    // AND a dry-run never counts a failure of any stage (it makes no requests
+    // to fail)
+    assert_eq!(stats.failed, 0);
+    assert_eq!(stage_counts(&stats), (0, 0, 0, 0));
     // AND the queue is fully restored to pending (nothing consumed)
     let counts = db::queue::count_by_status(&ctx.db, &apnic)
         .await
@@ -574,6 +641,12 @@ async fn a_404_finishes_the_job_without_storing() {
         logged.contains(&expected_url),
         "the 404 warning should carry {expected_url}, got: {logged}"
     );
+    // AND a 404 is an answer, not a failure, so no stage counter moves
+    assert_eq!(
+        stage_counts(&stats),
+        (0, 0, 0, 0),
+        "a 404 must not be attributed to any failure stage"
+    );
 }
 
 #[tokio::test]
@@ -636,5 +709,133 @@ async fn a_server_error_retries_and_records_the_query_url() {
     assert!(
         logged.contains(&logged_url),
         "the retry warning should carry {logged_url}, got: {logged}"
+    );
+    // AND the failure is attributed to the status stage, not the query stage:
+    // the request completed, the answer was simply not storable
+    assert_eq!(stage_counts(&stats), (0, 1, 0, 0));
+    assert!(
+        logged.contains("stage=rdap_status"),
+        "the retry warning should name the stage, got: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn a_broken_geofeed_is_attributed_to_the_geofeed_stage() {
+    // GIVEN a mock RDAP host whose answer advertises a geofeed that 404s
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap_with_broken_geofeed(404).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the RDAP query itself succeeded, so none of the RDAP-side counters
+    // moved — a dead geofeed host must not look like a broken RIR — and the
+    // whole failure belongs to the geofeed stage
+    assert_eq!(stats.queried, 1);
+    assert_eq!(stage_counts(&stats), (0, 0, 1, 0));
+    assert_eq!(stats.failed, 1);
+    // AND nothing was stored: the RDAP result and its geofeed are one atomic
+    // unit, so a feed outage holds the good RDAP data back too
+    assert_eq!(stats.saved, 0);
+    let addr: IpAddr = "1.0.0.0".parse().unwrap();
+    assert!(
+        db::results::get_rdap_result(&ctx.db, addr)
+            .await
+            .expect("get result")
+            .is_none(),
+        "a geofeed failure must not store the result row"
+    );
+    // AND the row is requeued for its retry
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&1));
+    // AND the persisted failure names the geofeed that could not be fetched
+    let last_error = only_job_last_error(&ctx.db, &apnic)
+        .await
+        .expect("a failed job must record a last_error");
+    let feed_url = format!("http://127.0.0.1:{port}/geo.csv");
+    assert!(
+        last_error.contains(&feed_url),
+        "last_error {last_error:?} should name the geofeed {feed_url}"
+    );
+    // AND the log names the stage so the two failure kinds are separable
+    let logged = logs.text();
+    assert!(
+        logged.contains("stage=geofeed"),
+        "the retry warning should name the geofeed stage, got: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_rdap_host_is_attributed_to_the_rdap_stage() {
+    // GIVEN a bootstrap store aimed at a port that was just released, so every
+    // RDAP query is refused before any answer exists
+    let ctx = db::testutil::fresh_db().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a free port");
+    let port = listener.local_addr().expect("listener addr").port();
+    drop(listener);
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the query never completed, so it is not counted as queried at all,
+    // and the failure is the query stage rather than a status failure: nothing
+    // came back to have a status
+    assert_eq!(stats.queried, 0);
+    assert_eq!(stage_counts(&stats), (1, 0, 0, 0));
+    assert_eq!(stats.failed, 1);
+    assert_eq!(stats.saved, 0);
+    // AND the persisted failure names the RDAP URL that could not be reached
+    let last_error = only_job_last_error(&ctx.db, &apnic)
+        .await
+        .expect("a failed job must record a last_error");
+    let expected_url = format!("http://127.0.0.1:{port}/ip/1.0.0.0");
+    assert!(
+        last_error.contains(&expected_url),
+        "last_error {last_error:?} should name {expected_url}"
+    );
+    // AND the log names the stage — with the trailing space so it is not
+    // merely matching the `rdap_status` prefix
+    let logged = logs.text();
+    assert!(
+        logged.contains("stage=rdap "),
+        "the retry warning should name the rdap stage, got: {logged}"
     );
 }

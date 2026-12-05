@@ -464,6 +464,10 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         skipped = total.skipped,
         not_found = total.not_found,
         failed = total.failed,
+        rdap_failed = total.rdap_failed,
+        rdap_status_failed = total.rdap_status_failed,
+        geofeed_failed = total.geofeed_failed,
+        store_failed = total.store_failed,
         "dequeue complete (all workers)"
     );
 
@@ -606,6 +610,13 @@ fn stats_detail(
         "skipped": stats.skipped,
         "not_found": stats.not_found,
         "failed": stats.failed,
+        // These four keys mirror `FailureStage::Display` + `_failed` (see the
+        // module docs); a rename on one side must be applied to the other and
+        // to the README table.
+        "rdap_failed": stats.rdap_failed,
+        "rdap_status_failed": stats.rdap_status_failed,
+        "geofeed_failed": stats.geofeed_failed,
+        "store_failed": stats.store_failed,
         "dry_run": dry_run,
     })
     .to_string()
@@ -885,5 +896,35 @@ mod tests {
                 burst: None
             }
         );
+    }
+
+    #[test]
+    fn stats_detail_reports_each_failure_stage_under_its_own_key() {
+        // GIVEN stats whose four stage counters hold distinct values
+        let stats = DequeueStats {
+            rdap_failed: 1,
+            rdap_status_failed: 2,
+            geofeed_failed: 3,
+            store_failed: 4,
+            failed: 10,
+            ..Default::default()
+        };
+        let rate = RateLimitSpec {
+            requests_per_min: 6,
+            burst: 1,
+        };
+        // WHEN the run-detail JSON is built
+        let detail: serde_json::Value =
+            serde_json::from_str(&stats_detail(Registry::Apnic, rate, false, &stats))
+                .expect("detail is json");
+        // THEN each stage counter is reported under its own key. The key names
+        // mirror `FailureStage::Display` + `_failed`, and that side is pinned
+        // by its own test — this pins the summary side, so a rename that
+        // updates one and not the other fails somewhere.
+        assert_eq!(detail["rdap_failed"], 1);
+        assert_eq!(detail["rdap_status_failed"], 2);
+        assert_eq!(detail["geofeed_failed"], 3);
+        assert_eq!(detail["store_failed"], 4);
+        assert_eq!(detail["failed"], 10);
     }
 }

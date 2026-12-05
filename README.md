@@ -382,6 +382,23 @@ retried, not marked absent — because such a body cannot be trusted as an
 "object does not exist" answer. A `404` deletes nothing: a result row an
 earlier successful query left for the same address is left in place.
 
+Each failure is also attributed to the pipeline stage that raised it, logged as
+a `stage` field and counted separately, so "the RIR is down" and "one geofeed
+host is down" are distinguishable without scraping logs:
+
+| `stage` | Counter | Covers |
+| --- | --- | --- |
+| `rdap` | `rdap_failed` | the RDAP request itself — bootstrap, transport, unparseable body, or a body that is not a valid RDAP document |
+| `rdap_status` | `rdap_status_failed` | the request completed but answered a non-storable status (non-2xx other than `404`) |
+| `geofeed` | `geofeed_failed` | an advertised geofeed that could not be downloaded (transport, non-2xx, truncated body) |
+| `store` | `store_failed` | serializing the response or persisting the result row and its geofeed entries |
+
+`failed` remains the total of the four, so a consumer that only asks "did
+anything fail" still reads one field. The stage is a log and stats field only —
+`last_error` keeps its URL-leading format. Note that a `geofeed` failure holds
+back the whole item: the RDAP response and its geofeed are stored as one
+atomic unit, so a geofeed outage delays storing RDAP data that arrived fine.
+
 **Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
 worker is idle, skipping still-draining ones; it refuses (exits non-zero) only
 when none is idle. `--force` enqueues to every registry regardless.
