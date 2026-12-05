@@ -1,30 +1,9 @@
-//! `psl-extract` — download the Public Suffix List and the IANA RDAP bootstrap,
-//! then emit three committed artifacts:
-//!
-//! 1. the compact, RDAP-gated, `>= --min-labels` suffix list (the original
-//!    `psl_2plus.txt`),
-//! 2. the **full** ICANN public suffix list (all labels, wildcards and
-//!    exceptions; not RDAP-gated) — the authoritative source for eTLD+1, and
-//! 3. the **RDAP-covered TLD set** — the positive signal for whether a TLD has
-//!    RDAP service (a TLD absent here, e.g. `de`, has none).
-//!
-//! The full ICANN list is also persisted to the `psl_entries` table with a
-//! `has_rdap` flag marking whether each entry's TLD is covered by the IANA RDAP
-//! bootstrap, so non-RDAP TLDs are retained and explicitly marked rather than
-//! dropped.
-//!
-//! The heavy lifting lives in the `task_bin` library; this binary is a thin CLI
-//! that downloads the payloads, runs the extract/filter/render pipeline, and
-//! writes the results to disk for `include_str!` by a consuming crate.
-//!
-//! **Every flag is also readable from the environment** (clap's `env` feature,
-//! after a local `.env` is loaded via `dotenvy`), so precedence is
-//! CLI flag → real env → `.env` file → built-in default. The whole namespace is
-//! binary-specific (`PSL_EXTRACT_*`): the two source URLs, the request timeout,
-//! the minimum label count, the three output paths and the run-retention
-//! (`PSL_EXTRACT_KEEP_DAYS`). A blank value for a URL, timeout, min-labels or
-//! keep-days flag is an explicit startup error rather than a silent fallback —
-//! unset the variable to use the default.
+//! `psl-extract` — download the Public Suffix List and the IANA RDAP bootstrap
+//! and emit three committed artifacts (for `include_str!` by a consuming crate):
+//! the RDAP-gated `>= --min-labels` suffix list (`psl_2plus.txt`), the full
+//! ICANN public suffix list (`icann_psl.txt`, authoritative for eTLD+1), and
+//! the RDAP-covered TLD set (`rdap_tlds.txt`). The extract/filter/render logic
+//! lives in `task_bin::psl`; this binary is a thin CLI over it.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -85,7 +64,7 @@ struct Cli {
     min_labels: usize,
 
     /// Source URL of the Public Suffix List `.dat` payload.
-    /// Env: `PSL_EXTRACT_URL` (a blank value is rejected).
+    /// Env: `PSL_EXTRACT_URL`.
     #[arg(
         long,
         env = "PSL_EXTRACT_URL",
@@ -95,7 +74,7 @@ struct Cli {
     url: String,
 
     /// Source URL of the IANA RDAP bootstrap file used to gate TLDs.
-    /// Env: `PSL_EXTRACT_RDAP_URL` (a blank value is rejected).
+    /// Env: `PSL_EXTRACT_RDAP_URL`.
     #[arg(
         long,
         env = "PSL_EXTRACT_RDAP_URL",
@@ -114,9 +93,7 @@ struct Cli {
     )]
     timeout: u64,
 
-    /// Days of this task's own completed/failed run history to keep; older
-    /// terminal runs are pruned at startup. Recording is best-effort: with no
-    /// `DATABASE_URL` configured the binary runs exactly as before.
+    /// Days of this task's terminal run history to keep (older pruned at startup).
     /// Env: `PSL_EXTRACT_KEEP_DAYS` (>= 1).
     #[arg(
         long,
@@ -126,9 +103,8 @@ struct Cli {
     )]
     keep_days: u64,
 
-    /// Database connection settings (shared across the task binaries).
-    /// Optional here: with no `--database-url` / `DATABASE_URL` the binary runs
-    /// offline and records nothing.
+    /// Database connection settings (shared across the task binaries). Optional
+    /// here: with no `DATABASE_URL` the binary runs offline and records nothing.
     #[command(flatten)]
     db_args: DbArgs,
 }
@@ -149,9 +125,8 @@ fn parse_keep_days(raw: &str) -> Result<u64, String> {
 }
 
 fn main() -> ExitCode {
-    // Load `.env` before clap reads the environment so the `PSL_EXTRACT_*`
-    // vars reach the `env` feature. Best-effort: a missing `.env` is normal
-    // in production, where real env vars are injected instead.
+    // Load `.env` before clap reads the env so `PSL_EXTRACT_*` vars reach the
+    // `env` feature. A missing `.env` is normal (prod injects real env vars).
     let _ = dotenvy::dotenv();
     let cli = Cli::parse();
     run_or_exit("psl-extract", || run(&cli))
@@ -191,8 +166,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
-/// The counts and provenance of a successful extract, for the run detail and
-/// the console report.
+/// Counts and provenance of a successful extract, for the run detail and console.
 struct Summary {
     gated: usize,
     full: usize,
@@ -206,11 +180,8 @@ struct Summary {
     publication: String,
 }
 
-/// The download → extract → filter → render → write pipeline proper.
-///
-/// `rec` supplies the recorder's database connection (when one is configured) so
-/// the full ICANN list can also be persisted to `psl_entries` best-effort,
-/// alongside the committed file artifacts.
+/// The download → extract → filter → render → write pipeline proper. `rec`
+/// supplies the database connection so the full list can also be persisted.
 fn extract(cli: &Cli, rec: &taskrun::SyncRecorder) -> Result<Summary, Box<dyn std::error::Error>> {
     let client = http_client(Duration::from_secs(cli.timeout))?;
 
@@ -240,26 +211,17 @@ fn extract(cli: &Cli, rec: &taskrun::SyncRecorder) -> Result<Summary, Box<dyn st
     let gated_text = render(&extracted, cli.min_labels, &entries);
     write_artifact(&cli.out, &gated_text)?;
 
-    // 2. The full ICANN PSL (all labels, wildcards, exceptions) — the
-    //    authoritative source for eTLD+1, independent of RDAP coverage.
+    // 2. The full ICANN PSL (all labels/wildcards/exceptions) — authoritative for eTLD+1.
     let full = filter_entries(&extracted.entries, 1);
     let psl_text = render_icann_psl(&extracted, &full);
     write_artifact(&cli.psl_out, &psl_text)?;
 
-    // 3. The RDAP-covered TLD set — the positive signal for "is this TLD in
-    //    RDAP" (a TLD absent here, e.g. `de`, has no RDAP service).
+    // 3. The RDAP-covered TLD set — positive signal for "is this TLD in RDAP".
     let publication = rdap_publication(&rdap_json).map_err(|e| format!("{}: {e}", cli.rdap_url))?;
     let tlds_text = render_rdap_tlds(&tlds, &publication);
     write_artifact(&cli.rdap_out, &tlds_text)?;
 
-    // 4. Best-effort persistence of the full ICANN list into `psl_entries`, so
-    //    the database can answer "is this domain within the scope of a public
-    //    suffix". Each row is marked `has_rdap` by whether its (db-normalised)
-    //    TLD is in the bootstrap set, so non-RDAP TLDs are retained and flagged
-    //    rather than dropped. The covered count is read off the same marked
-    //    entries that are written, so the report and the flag never diverge.
-    //    Reuses the recorder's connection/runtime; a no-op when no database is
-    //    configured, and a failure here never fails the run.
+    // 4. Best-effort persist the full list to `psl_entries` (see `persist_psl`).
     let marked = mark_rdap(&full, &tlds);
     let rdap_covered = marked.iter().filter(|e| e.has_rdap).count();
     let non_rdap = marked.len() - rdap_covered;
@@ -333,16 +295,9 @@ impl Persisted {
 /// hang the binary after the file artifacts are already written.
 const PSL_WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Mark each full-list line as RDAP-covered or not by parsing it into a
-/// [`NewPslEntry`] and setting `has_rdap` from whether its (db-normalised) TLD
-/// is in the bootstrap set.
-///
-/// The bootstrap contains only ASCII A-labels, and `NewPslEntry::from_entry`
-/// normalises the entry's TLD to a canonical A-label via `idna`, so the two
-/// sides of the membership test are guaranteed to be in the same canonical form
-/// — a Unicode TLD like `рф` matches the bootstrap's `xn--p1ai` spelling.
-/// Lines that fail to parse are dropped (with a warning), mirroring the previous
-/// behaviour inside `persist_psl`.
+/// Mark each full-list line's `has_rdap` by whether its TLD is in the bootstrap
+/// set. Both sides are normalised to A-labels via `idna`, so `рф` matches
+/// `xn--p1ai`. Unparseable lines are dropped with a warning.
 fn mark_rdap(full: &[String], tlds: &HashSet<String>) -> Vec<NewPslEntry> {
     let entries: Vec<NewPslEntry> = full
         .iter()
@@ -362,13 +317,9 @@ fn mark_rdap(full: &[String], tlds: &HashSet<String>) -> Vec<NewPslEntry> {
     entries
 }
 
-/// Persist the marked ICANN entries into `psl_entries` via the recorder's
-/// connection.
-///
-/// Best-effort: [`Persisted::Skipped`] when no database is configured,
-/// [`Persisted::Failed`] (with a logged reason) when the write errors or times
-/// out — the file artifacts are the committed source of truth and the run must
-/// not fail because the optional database write did.
+/// Persist the marked entries into `psl_entries` via the recorder's connection.
+/// Best-effort: [`Persisted::Skipped`] with no database, [`Persisted::Failed`]
+/// on error/timeout — the file artifacts are the source of truth.
 fn persist_psl(
     rec: &taskrun::SyncRecorder,
     entries: &[NewPslEntry],
@@ -378,12 +329,8 @@ fn persist_psl(
     let Some(db) = rec.db() else {
         return Persisted::Skipped;
     };
-    // The `tokio::time::timeout` future must be constructed *inside* the
-    // recorder's runtime: `timeout()` registers with the timer driver at
-    // construction (`Sleep::new_timeout` → `Handle::current()`), which panics
-    // with "there is no reactor running" if built in this synchronous context.
-    // Wrapping in `async {}` defers construction until `block_on` enters the
-    // runtime — the same pattern `SyncRecorder::begin` uses.
+    // `timeout()` registers with the timer driver at construction, so it must be
+    // built inside the runtime: the `async {}` defers it until `block_on` enters.
     match rec.block_on(async {
         tokio::time::timeout(
             PSL_WRITE_TIMEOUT,

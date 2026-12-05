@@ -457,22 +457,15 @@ investigate the feed before trusting the tables' answers. `serial_backwards`
 on a scheduled run means the source URL is pointing at an old artifact.
 
 **PSL extract configuration.** `psl-extract` is configured the same way
-(clap `env` + `dotenvy`, same precedence), but under its own self-contained
-`PSL_EXTRACT_*` namespace: `PSL_EXTRACT_URL` and `PSL_EXTRACT_RDAP_URL` (the
-two source payloads), `PSL_EXTRACT_TIMEOUT_SECS` (the download timeout, `>= 1`),
-`PSL_EXTRACT_MIN_LABELS` (the `>= n` label gate, `>= 1`), the three output paths
-`PSL_EXTRACT_OUT` / `PSL_EXTRACT_PSL_OUT` / `PSL_EXTRACT_RDAP_OUT`, and
-`PSL_EXTRACT_KEEP_DAYS` (run-retention, `>= 1`). A blank value for a URL,
-timeout, min-labels or keep-days flag is rejected rather than silently
-defaulted — unset the variable to use the built-in default.
-
-The full ICANN list is persisted to the `psl_entries` table with a `has_rdap`
-boolean column marking whether each entry's TLD is covered by the IANA RDAP
-bootstrap at extraction time. Non-RDAP TLDs (e.g. `de`) are **retained** and
-flagged `false` rather than dropped, so the table is a complete public-suffix
-store with an explicit coverage signal. The three committed file artifacts are
-unchanged: `psl_2plus.txt` stays RDAP-gated, `icann_psl.txt` stays the full
-list, and `rdap_tlds.txt` stays the covered-TLD set.
+(clap `env` + `dotenvy`, same precedence) under its own `PSL_EXTRACT_*`
+namespace: `PSL_EXTRACT_URL` / `PSL_EXTRACT_RDAP_URL` (the two source payloads),
+`PSL_EXTRACT_TIMEOUT_SECS` (`>= 1`), `PSL_EXTRACT_MIN_LABELS` (`>= 1`), the
+three output paths `PSL_EXTRACT_OUT` / `PSL_EXTRACT_PSL_OUT` /
+`PSL_EXTRACT_RDAP_OUT`, and `PSL_EXTRACT_KEEP_DAYS` (`>= 1`). A blank value is
+rejected rather than silently defaulted — unset the variable to use the default.
+The full ICANN list is also persisted to `psl_entries` with a `has_rdap` column
+flagging RDAP-covered TLDs, so non-RDAP TLDs (e.g. `de`) are retained, not
+dropped.
 
 **Database configuration.** The `db` library no longer reads the environment:
 each task binary builds a `db::DbConfig` from a shared set of clap flags

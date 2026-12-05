@@ -3,24 +3,13 @@
 //! The Public Suffix List (PSL) is a flat text file of *public suffixes* — the
 //! registry-controlled tail of a domain name (e.g. `com`, `co.uk`). This module
 //! reads the raw `.dat` payload, isolates the **ICANN** section (private domains
-//! are excluded by construction), and reduces it to a small, sorted, de-duplicated
-//! list of suffixes that carry at least `min_labels` labels.
+//! excluded by construction), and reduces it to a sorted, de-duplicated list of
+//! suffixes with at least `min_labels` labels.
 //!
-//! Design notes:
-//! - The ICANN section is delimited by the literal marker comments
-//!   `// ===BEGIN ICANN DOMAINS===` / `// ===END ICANN DOMAINS===`; everything
-//!   outside that window (including the private-domains section) is ignored.
-//! - Wildcard (`*.ck`) and exception (`!www.ck`) entries are kept **verbatim** so
-//!   the full suffix semantics survive; the consumer is responsible for
-//!   interpreting the `*` / `!` markers.
-//! - Entries are stored as UTF-8 exactly as they appear in the source (no punycode
-//!   conversion), so IDN suffixes round-trip unchanged.
-//! - Label counting is a plain `split('.')` on the literal string, so `*.ck` and
-//!   `!www.ck` both count as two labels and are retained at `min_labels = 2`.
-//! - The RDAP gate (`rdap_tlds` + `filter_by_rdap`) drops entries whose
-//!   top-level label has no RDAP service in the IANA bootstrap file. TLDs are
-//!   compared as punycode A-labels, so a Unicode entry like `a.рф` matches the
-//!   bootstrap's `xn--p1ai` spelling.
+//! The ICANN section is delimited by the literal markers
+//! `// ===BEGIN ICANN DOMAINS===` / `// ===END ICANN DOMAINS===`; entries are
+//! stored as UTF-8 exactly as in the source (no punycode conversion), so IDN
+//! suffixes round-trip unchanged.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -84,11 +73,9 @@ pub fn label_count(entry: &str) -> usize {
 
 /// Slice the ICANN section out of a raw PSL payload and capture its provenance.
 ///
-/// Fails with [`PslError::MissingMarker`] if a marker is absent or the `END`
-/// marker is never reached after `BEGIN` (a truncated payload would otherwise
-/// silently swallow the private-domains section), [`PslError::Empty`] if the
-/// section holds no entries, or [`PslError::MissingProvenance`] if the header
-/// lacks `VERSION` / `COMMIT`.
+/// Fails with [`PslError::MissingMarker`] if a marker is absent or `END` never
+/// closes `BEGIN`, [`PslError::Empty`] if the section has no entries, or
+/// [`PslError::MissingProvenance`] if `VERSION` / `COMMIT` are missing.
 pub fn extract_icann(dat: &str) -> Result<Extracted, PslError> {
     if !dat.contains(ICANN_BEGIN) {
         return Err(PslError::MissingMarker(ICANN_BEGIN));
@@ -168,12 +155,9 @@ pub fn filter_entries(entries: &[String], min_labels: usize) -> Vec<String> {
     kept
 }
 
-/// Normalize a TLD to its punycode A-label for matching.
-///
-/// Every label goes through `domain_to_ascii`, which lowercases ASCII and
-/// converts Unicode to its A-label. A label that fails IDNA validation falls
-/// back to a lowercased raw copy — it simply never matches a valid bootstrap
-/// entry, which is the safe outcome.
+/// Normalize a TLD to its punycode A-label for matching. A label that fails
+/// IDNA validation falls back to a lowercased raw copy — it never matches a
+/// valid bootstrap entry, which is the safe outcome.
 fn normalize_tld(tld: &str) -> String {
     idna::domain_to_ascii(tld).unwrap_or_else(|_| tld.to_ascii_lowercase())
 }
@@ -219,11 +203,8 @@ pub fn rdap_tlds(json: &str) -> Result<HashSet<String>, RdapError> {
     Ok(tlds)
 }
 
-/// Keep only entries whose TLD is covered by the RDAP bootstrap set.
-///
-/// An entry survives when its top-level label (wildcard/exception markers
-/// stripped, punycode-normalized) is present in `tlds`; entries under TLDs
-/// with no RDAP service are dropped. Input order is preserved.
+/// Keep only entries whose TLD (markers stripped, punycode-normalized) is in the
+/// RDAP bootstrap `tlds` set. Input order is preserved.
 pub fn filter_by_rdap(entries: &[String], tlds: &HashSet<String>) -> Vec<String> {
     entries
         .iter()
@@ -258,14 +239,9 @@ pub fn render(extracted: &Extracted, min_labels: usize, entries: &[String]) -> S
     out
 }
 
-/// Render the **full** ICANN public suffix list artifact: a `#` provenance header
-/// followed by every ICANN entry (all label counts, wildcards and exceptions
-/// preserved) on its own line.
-///
-/// Unlike [`render`], this artifact is **not** RDAP-gated and **not** min-label
-/// filtered, so it is the authoritative source for registrable-domain (eTLD+1)
-/// computation: single-label TLDs (`com`), wildcards (`*.ck`) and exceptions
-/// (`!www.ck`) are all present, and the result is independent of RDAP coverage.
+/// Render the **full** ICANN PSL artifact: a `#` provenance header then every
+/// ICANN entry on its own line. Unlike [`render`], it is neither RDAP-gated nor
+/// min-label filtered, so it is authoritative for eTLD+1 computation.
 pub fn render_icann_psl(extracted: &Extracted, entries: &[String]) -> String {
     let generated = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     // Writing to a `String` is infallible, so the `writeln!` results are ignored.
@@ -303,11 +279,9 @@ pub fn rdap_publication(json: &str) -> Result<String, RdapError> {
         .ok_or(RdapError::UnexpectedShape("missing `publication` field"))
 }
 
-/// Render the RDAP-covered TLD set artifact: a `#` provenance header followed by
-/// one punycode A-label per line, sorted.
-///
-/// This is the positive signal for "is this TLD served by RDAP": a TLD absent
-/// from this list (e.g. `de`) has no RDAP service in the IANA bootstrap.
+/// Render the RDAP-covered TLD set artifact: a `#` provenance header then one
+/// sorted punycode A-label per line. A TLD absent here (e.g. `de`) has no RDAP
+/// service in the IANA bootstrap.
 pub fn render_rdap_tlds(tlds: &HashSet<String>, publication: &str) -> String {
     let generated = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut sorted: Vec<&String> = tlds.iter().collect();
