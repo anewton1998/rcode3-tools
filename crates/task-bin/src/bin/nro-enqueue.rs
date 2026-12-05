@@ -1,12 +1,16 @@
 //! `nro-enqueue` — read the latest NRO extended-stats snapshot (or an explicit
-//! `--stats-file`) and enqueue each per-RIR delegation record into the durable
-//! queue (`nro-delegations/<registry>`); serial, summary and IANA-reserved lines
-//! are skipped. Queue only: the producer `nro-extended-stats` populates the
-//! reference tables.
+//! `--stats-file`) and enqueue each per-RIR IP delegation record into the
+//! durable queue (`nro-delegations/<registry>`); serial, summary, IANA-reserved
+//! and AS-number lines are skipped. Queue only: the producer
+//! `nro-extended-stats` populates the reference tables.
+//!
+//! AS-number (`asn`/`autnum`) records are never queued: they are not IP
+//! resources, so the dequeue worker has no RDAP query to make for them. They
+//! are still persisted — by the producer, into `nro_asn_allocations`.
 //!
 //! Dedup is content-addressed (unchanged records never re-queue); `--refresh`
-//! salts the key with the file's NRO serial to re-queue the whole snapshot,
-//! idempotent per serial.
+//! salts the key with the file's NRO serial to re-queue every IP delegation of
+//! the snapshot, idempotent per serial.
 //!
 //! Idle gate: enqueue only to registries whose `nro-dequeue` worker reports
 //! `idle` (heartbeat within `--dequeue-idle-max-secs`); skip busy ones, refuse
@@ -48,7 +52,8 @@ struct Cli {
     #[arg(long, env = "NRO_ENQUEUE_STATS_FILE")]
     stats_file: Option<PathBuf>,
 
-    /// Full refresh: salt the dedup key with the NRO serial so every line re-enqueues.
+    /// Full refresh: salt the dedup key with the NRO serial so every IP
+    /// delegation re-enqueues (skipped record kinds never do).
     #[arg(long, env = "NRO_ENQUEUE_REFRESH")]
     refresh: bool,
 
@@ -206,6 +211,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_serial": report.stats.skipped_serial,
         "skipped_summary": report.stats.skipped_summary,
         "skipped_iana": report.stats.skipped_iana,
+        "skipped_asn": report.stats.skipped_asn,
         "skipped_busy": report.stats.skipped_busy,
         "snapshot_serial": report.snapshot_serial,
         "mode": report.mode,
@@ -225,7 +231,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!(
-        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} busy; {} registries idle)",
+        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} asn + {} busy; {} registries idle)",
         report.stats.enqueued,
         report.source.display(),
         report.mode,
@@ -233,6 +239,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         report.stats.skipped_serial,
         report.stats.skipped_summary,
         report.stats.skipped_iana,
+        report.stats.skipped_asn,
         report.stats.skipped_busy,
         report.allowed.len(),
     );

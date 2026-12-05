@@ -26,8 +26,8 @@
 //!   "refuse a malformed payload" philosophy at O(1) cost.
 //! - The record classifiers key off the pipe-delimited fields: the serial
 //!   record starts with `2|nro|`, aggregate summary records end with the
-//!   `summary` marker, and IANA reserved records lead with the `iana`
-//!   registry.
+//!   `summary` marker, IANA reserved records lead with the `iana` registry,
+//!   and AS-number records carry `asn`/`autnum` in the type field.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -126,9 +126,36 @@ pub fn is_iana_line(line: &str) -> bool {
     line.split('|').next() == Some("iana")
 }
 
-/// Whether a line must be excluded from the queue: the serial record, the
+/// The type-field tokens that denote an AS-number record: `asn` in the shared
+/// format, `autnum` in RIPE's spelling.
+///
+/// Shared by [`is_asn_line`] and [`parse_delegation_line`] so the queue's skip
+/// and the store's parser can never disagree about what an AS number is.
+fn type_is_asn(type_field: &str) -> bool {
+    matches!(type_field, "asn" | "autnum")
+}
+
+/// Whether `line` is an AS-number delegation record (type field `asn` or the
+/// RIPE `autnum` spelling).
+///
+/// AS numbers are not IP resources, so the RDAP dequeue pipeline has nothing to
+/// query for them: [`crate::nro_queue`] uses this to keep them out of the queue
+/// entirely. The records themselves are not lost — `nro-extended-stats` stores
+/// every one of them in `nro_asn_allocations` via [`parse_delegation_line`].
+///
+/// A line with fewer than three fields is not an ASN record.
+pub fn is_asn_line(line: &str) -> bool {
+    line.split('|').nth(2).is_some_and(type_is_asn)
+}
+
+/// Whether a line is not a per-RIR delegation entry: the serial record, the
 /// aggregate summary records, or the IANA reserved records. Everything else
-/// is a per-RIR delegation entry worth enqueuing.
+/// is a delegation record.
+///
+/// **ASN records are deliberately *not* skipped here.** This predicate is shared
+/// with [`parse_delegation_line`], which `nro_store` uses to populate
+/// `nro_asn_allocations` — adding ASN to it would silently empty that table.
+/// Queue callers that must exclude AS numbers use [`is_asn_line`] on top of this.
 pub fn should_skip_line(line: &str) -> bool {
     is_serial_line(line) || is_summary_line(line) || is_iana_line(line)
 }
@@ -262,7 +289,7 @@ pub fn parse_delegation_line(line: &str) -> Option<DelegationRecord> {
                 record_count: None,
             })
         }
-        "asn" | "autnum" => {
+        t if type_is_asn(t) => {
             let start: i64 = f[3].parse().ok()?;
             let count: i64 = f[4].parse().ok()?;
             // AS numbers are non-negative; reject a negative start rather than
@@ -452,6 +479,58 @@ mod tests {
         assert!(!should_skip_line(
             "ripencc|EU|asn|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats"
         ));
+    }
+
+    #[test]
+    fn is_asn_line_recognises_both_asn_spellings() {
+        // GIVEN an ASN delegation under each spelling, and IP delegations
+        // WHEN classified as AS-number records
+        // THEN both ASN spellings match and neither IP type does
+        assert!(is_asn_line(
+            "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats"
+        ));
+        assert!(is_asn_line(
+            "ripencc|EU|autnum|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats"
+        ));
+        assert!(!is_asn_line(
+            "apnic|AU|ipv4|1.0.0.0|256|20110811|assigned|A91872ED|e-stats"
+        ));
+        assert!(!is_asn_line(
+            "ripencc|DE|ipv6|2001:db8::|32|20100101|assigned|abc|e-stats"
+        ));
+    }
+
+    #[test]
+    fn is_asn_line_is_type_field_only() {
+        // GIVEN lines too short to carry a type field, and lines whose `asn`
+        // text sits somewhere other than the type field
+        // WHEN classified
+        // THEN only a type field of `asn`/`autnum` counts
+        assert!(!is_asn_line("arin|US"));
+        assert!(!is_asn_line("arin"));
+        assert!(!is_asn_line(""));
+        // The minimal true case: exactly three fields, the third being the type.
+        assert!(is_asn_line("arin|US|asn"));
+        assert!(is_asn_line("ripencc|EU|autnum"));
+        // `asn` as the registry or the country is not an AS-number record.
+        assert!(!is_asn_line(
+            "asn|US|ipv4|1.0.0.0|256|20110811|assigned|x|e-stats"
+        ));
+        assert!(!is_asn_line(
+            "arin|asn|ipv4|1.0.0.0|256|20110811|assigned|x|e-stats"
+        ));
+    }
+
+    #[test]
+    fn asn_records_are_not_skipped_by_should_skip_line() {
+        // GIVEN a per-RIR ASN delegation record
+        let asn = "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats";
+        // WHEN checked against the shared skip predicate
+        // THEN it is NOT skipped — `nro_store` still has to parse it into
+        // `nro_asn_allocations`, so the queue's ASN exclusion lives in
+        // `is_asn_line`, not here.
+        assert!(!should_skip_line(asn));
+        assert!(is_asn_line(asn));
     }
 
     #[test]

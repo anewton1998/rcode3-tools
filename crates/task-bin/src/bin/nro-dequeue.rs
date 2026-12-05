@@ -4,7 +4,7 @@
 //! query through `icann-rdap-client` (resolved via the IANA bootstrap), UPSERTs
 //! the JSON response into the `rdap_results` table, and downloads any RFC 9877
 //! geofeed file the response advertises. AS-number (`asn`/`autnum`) records are
-//! discarded.
+//! discarded — a backstop only, since `nro-enqueue` no longer queues them.
 //!
 //! **One process, one worker per RIR** (all five by default, or the
 //! `--registry` subset). Each worker drains its own registry-scoped topic

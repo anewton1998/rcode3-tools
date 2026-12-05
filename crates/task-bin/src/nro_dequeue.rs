@@ -11,9 +11,12 @@
 //!   [`queue::claim_one_per_partition`], which takes a lease and uses
 //!   `FOR UPDATE SKIP LOCKED`. A crashed worker's in-flight rows become
 //!   reclaimable once their lease lapses, and multiple consumers can run safely.
-//! - **AS-number records are discarded.** A record whose type field is
-//!   `asn`/`autnum` is not an IP resource, so it is dropped (counted as
-//!   `discarded_asn`). Only `ipv4`/`ipv6` records are queried.
+//! - **AS-number records are a defensive backstop, not a normal path.**
+//!   `nro-enqueue` filters `asn`/`autnum` records out at the source, so a
+//!   queued AS number should not exist. This pipeline still drops any it meets
+//!   (counted as `discarded_asn`) rather than stalling on it: rows queued by an
+//!   older binary, or replayed by hand, still land here. Only `ipv4`/`ipv6`
+//!   records are queried.
 //! - **Geofeed claims are classified against the query network.** Each stored
 //!   line records a [`db::geofeed::GeofeedClaim`] for its prefix vs. the IP
 //!   network of the RDAP query that referenced the feed (via [`query_network`]),
@@ -147,6 +150,10 @@ pub struct DequeueStats {
     /// so the signature could not be placed against the query.
     pub sig_query_not_applicable: usize,
     /// AS-number (`asn`/`autnum`) records discarded.
+    ///
+    /// Expected to stay `0`: `nro-enqueue` no longer queues AS numbers. A
+    /// nonzero count means rows were queued by an older binary or replayed by
+    /// hand.
     pub discarded_asn: usize,
     /// Serial / summary / iana records skipped.
     pub skipped: usize,
@@ -276,6 +283,9 @@ pub enum ItemKind {
     /// Not a queryable IP record (serial / summary / iana / malformed).
     Skip,
     /// An AS-number record — discarded, never queried.
+    ///
+    /// `nro-enqueue` filters these out before queueing, so reaching this arm
+    /// means the row came from an older binary or a manual replay.
     Asn,
     /// An IPv4 or IPv6 delegation record.
     Ip {

@@ -12,14 +12,17 @@ use db::results::{Registry, all_registries};
 use task_bin::nro::NRO_BASE_NAME;
 use task_bin::nro_queue::{self, EnqueueConfig, EnqueueStats, topic_for};
 
-/// A fixture with one of each skipped record kind plus two RIR entries.
+/// A fixture with one of each skipped record kind, two enqueuable RIR IP
+/// entries, and two per-RIR AS-number records that must never reach the queue.
 const FIXTURE: &str = "2|nro|20261108|775178|19821213|20261108|+0000\n\
 nro|*|asn|*|117676|summary\n\
 nro|*|ipv4|*|271419|summary\n\
 nro|*|ipv6|*|386083|summary\n\
 iana|ZZ|asn|0|1|20140311|reserved|ietf|iana\n\
+arin|US|ipv4|198.51.100.0|256|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n\
+ripencc|EU|ipv6|2001:db8::|32|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats\n\
 arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n\
-ripencc|EU|asn|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats\n";
+ripencc|EU|autnum|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats\n";
 
 /// The full allowed set (every RIR idle) — the common case for these tests.
 fn all_allowed() -> HashSet<Registry> {
@@ -49,7 +52,8 @@ async fn enqueue_counts_skips_and_inserts() {
     let stats = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 1, &all_allowed())
         .await
         .expect("enqueue");
-    // THEN the skips and the insert count are as expected (the two RIR lines)
+    // THEN the skips and the insert count are as expected (the two RIR IP
+    // records; the two per-RIR AS-number records never reach the queue)
     assert_eq!(
         stats,
         EnqueueStats {
@@ -58,6 +62,7 @@ async fn enqueue_counts_skips_and_inserts() {
             skipped_serial: 1,
             skipped_summary: 3,
             skipped_iana: 1,
+            skipped_asn: 2,
             skipped_busy: 0,
         }
     );
@@ -90,8 +95,8 @@ async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
         .expect("enqueue first snapshot");
     // WHEN a newer snapshot arrives with one record changed (status + hash)
     let new_snapshot = FIXTURE.replace(
-        "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c",
-        "arin|US|asn|1|1|20010920|available|9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "arin|US|ipv4|198.51.100.0|256|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c",
+        "arin|US|ipv4|198.51.100.0|256|20010920|available|9f8e7d6c5b4a39281706f5e4d3c2b1a0",
     );
     let second =
         nro_queue::enqueue_stats(&ctx.db, new_snapshot.as_bytes(), None, 4, &all_allowed())
@@ -120,9 +125,12 @@ async fn refresh_salt_requeues_seen_lines() {
     )
     .await
     .expect("refresh enqueue");
-    // THEN every line re-enqueues — the salted keys never collided
+    // THEN every line re-enqueues — the salted keys never collided — and the
+    // AS-number records stay skipped (the skip happens before the salt is
+    // ever consulted, so refresh never queues them either)
     assert_eq!(second.enqueued, 2);
     assert_eq!(second.deduped, 0);
+    assert_eq!(second.skipped_asn, 2);
     assert_eq!(pending_across_registries(&ctx.db).await, 4);
 }
 
@@ -171,21 +179,23 @@ async fn same_salt_is_idempotent() {
     )
     .await
     .expect("second refresh");
-    // THEN the refresh run is idempotent per snapshot
+    // THEN the refresh run is idempotent per snapshot, and the AS-number
+    // records were skipped rather than re-queued under the salt
     assert_eq!(second.enqueued, 0);
     assert_eq!(second.deduped, 2);
+    assert_eq!(second.skipped_asn, 2);
 }
 
 #[tokio::test]
 async fn changed_line_inserts_under_content_dedup() {
     // GIVEN one record already enqueued content-addressed
     let ctx = db::testutil::fresh_db().await;
-    let line = "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n";
+    let line = "arin|US|ipv4|198.51.100.0|256|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n";
     nro_queue::enqueue_stats(&ctx.db, line.as_bytes(), None, 4, &all_allowed())
         .await
         .expect("first enqueue");
     // WHEN the same record arrives with a changed integrity hash
-    let changed = "arin|US|asn|1|1|20010920|assigned|ffffffffffffffffffffffffffffffff|e-stats\n";
+    let changed = "arin|US|ipv4|198.51.100.0|256|20010920|assigned|ffffffffffffffffffffffffffffffff|e-stats\n";
     let second = nro_queue::enqueue_stats(&ctx.db, changed.as_bytes(), None, 4, &all_allowed())
         .await
         .expect("second enqueue");
@@ -202,20 +212,25 @@ async fn changed_line_inserts_under_content_dedup() {
 
 #[tokio::test]
 async fn enqueue_of_only_skipped_lines_yields_no_rows() {
-    // GIVEN a stream with nothing but skipped records
+    // GIVEN a stream with nothing but skipped records, including both
+    // AS-number spellings
     let ctx = db::testutil::fresh_db().await;
     let skipped = "2|nro|20261108|775178|19821213|20261108|+0000\n\
 nro|*|asn|*|117676|summary\n\
-iana|ZZ|asn|0|1|20140311|reserved|ietf|iana\n";
+iana|ZZ|asn|0|1|20140311|reserved|ietf|iana\n\
+arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n\
+ripencc|EU|autnum|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats\n";
     // WHEN enqueued
     let stats = nro_queue::enqueue_stats(&ctx.db, skipped.as_bytes(), None, 4, &all_allowed())
         .await
         .expect("enqueue");
-    // THEN nothing is inserted
+    // THEN nothing is inserted, and the AS-number lines are counted under their
+    // own skip rather than the summary/iana buckets
     assert_eq!(stats.enqueued, 0);
     assert_eq!(stats.skipped_serial, 1);
     assert_eq!(stats.skipped_summary, 1);
     assert_eq!(stats.skipped_iana, 1);
+    assert_eq!(stats.skipped_asn, 2);
     assert_eq!(pending_across_registries(&ctx.db).await, 0);
 }
 
@@ -224,13 +239,16 @@ async fn busy_registry_is_skipped() {
     // GIVEN only ARIN is idle (ripe is "busy" → excluded from the allowed set)
     let ctx = db::testutil::fresh_db().await;
     let allowed: HashSet<Registry> = [Registry::Arin].into_iter().collect();
-    // WHEN the fixture (one arin + one ripencc ASN record) is enqueued
+    // WHEN the fixture (one arin + one ripencc IP record, plus one of each) is
+    // enqueued
     let stats = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4, &allowed)
         .await
         .expect("enqueue");
-    // THEN only the arin record enqueues; the ripencc record is skipped-busy
+    // THEN only the arin IP record enqueues; the ripencc IP record is
+    // skipped-busy, and both AS-number records are skipped before the gate
     assert_eq!(stats.enqueued, 1);
     assert_eq!(stats.skipped_busy, 1);
+    assert_eq!(stats.skipped_asn, 2);
     // AND the queue holds exactly the arin row, nothing in the ripe topic
     assert_eq!(
         db::queue::count_by_status(&ctx.db, &topic_for(&Registry::Arin))
@@ -257,10 +275,53 @@ async fn empty_allowed_set_skips_every_record() {
     let stats = nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4, &allowed)
         .await
         .expect("enqueue");
-    // THEN nothing enqueues
+    // THEN nothing enqueues: the two IP records are skipped-busy and the two
+    // AS-number records are skipped ahead of the gate
     assert_eq!(stats.enqueued, 0);
     assert_eq!(stats.skipped_busy, 2);
+    assert_eq!(stats.skipped_asn, 2);
     assert_eq!(pending_across_registries(&ctx.db).await, 0);
+}
+
+#[tokio::test]
+async fn asn_records_are_never_enqueued() {
+    // GIVEN a stream of only per-RIR AS-number records, both spellings, with
+    // every registry idle
+    let ctx = db::testutil::fresh_db().await;
+    let asn_only = "arin|US|asn|1|1|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c|e-stats\n\
+apnic|JP|asn|7597|1|19930521|assigned|JP-7597|e-stats\n\
+ripencc|EU|autnum|7|1|19930901|assigned|8c44e083-7a7a-4853-a906-c7ca5b1167d9|e-stats\n";
+    // WHEN enqueued
+    let stats = nro_queue::enqueue_stats(&ctx.db, asn_only.as_bytes(), None, 4, &all_allowed())
+        .await
+        .expect("enqueue");
+    // THEN nothing is queued and every line is counted as a skipped AS number
+    assert_eq!(stats.enqueued, 0);
+    assert_eq!(stats.deduped, 0);
+    assert_eq!(stats.skipped_asn, 3);
+    assert_eq!(pending_across_registries(&ctx.db).await, 0);
+}
+
+#[tokio::test]
+async fn asn_records_are_skipped_before_registry_routing() {
+    // GIVEN an AS-number record whose registry field is not a known RIR — the
+    // case the pipeline would otherwise route to an inert, worker-less topic
+    let ctx = db::testutil::fresh_db().await;
+    let line = "weird|US|asn|1|1|20010920|assigned|x|e-stats\n";
+    // WHEN enqueued with every registry idle
+    let stats = nro_queue::enqueue_stats(&ctx.db, line.as_bytes(), None, 4, &all_allowed())
+        .await
+        .expect("enqueue");
+    // THEN it is skipped as an AS number rather than queued under `weird`
+    assert_eq!(stats.enqueued, 0);
+    assert_eq!(stats.skipped_asn, 1);
+    assert_eq!(
+        db::queue::count_by_status(&ctx.db, "nro-delegations/weird")
+            .await
+            .expect("weird counts")
+            .get(&db::queue::JobStatus::Pending),
+        None
+    );
 }
 
 /// Create a uniquely-named temp directory for an orchestrator test.
@@ -303,7 +364,7 @@ async fn orchestrator_enqueues_explicit_file_when_forced() {
     // WHEN the orchestrator runs
     let report = nro_queue::run(&ctx.db, &cfg).await.expect("run");
     // THEN it read the explicit file, forced every registry and enqueued the
-    // two RIR records (skipping serial/summary/iana)
+    // two RIR IP records (skipping serial/summary/iana and the AS numbers)
     assert!(!report.refused);
     assert!(report.forced);
     assert_eq!(report.source, file);
@@ -312,6 +373,7 @@ async fn orchestrator_enqueues_explicit_file_when_forced() {
     assert_eq!(report.stats.skipped_serial, 1);
     assert_eq!(report.stats.skipped_summary, 3);
     assert_eq!(report.stats.skipped_iana, 1);
+    assert_eq!(report.stats.skipped_asn, 2);
     assert_eq!(report.allowed.len(), 5);
     let _ = std::fs::remove_dir_all(&dir);
 }

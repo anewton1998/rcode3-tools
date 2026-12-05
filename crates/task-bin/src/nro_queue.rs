@@ -1,9 +1,10 @@
 //! Enqueue pipeline for the `nro-enqueue` binary: reads the pipe-delimited NRO
-//! extended-stats stream and pushes every per-RIR delegation entry into the
-//! durable Postgres queue (the `db` crate's [`queue`]), one registry-scoped
+//! extended-stats stream and pushes every per-RIR **IP** delegation entry into
+//! the durable Postgres queue (the `db` crate's [`queue`]), one registry-scoped
 //! topic at a time. Serial, aggregate-summary and IANA-reserved records are
-//! skipped via the pure classifiers in [`crate::nro`]. This pipeline only
-//! queues — the producer `nro-extended-stats` populates the reference tables.
+//! skipped via the pure classifiers in [`crate::nro`], as are AS-number
+//! records. This pipeline only queues — the producer `nro-extended-stats`
+//! populates the reference tables.
 //!
 //! Design notes:
 //! - **Transactional batches.** Each flush is one `INSERT .. ON CONFLICT DO
@@ -13,7 +14,14 @@
 //!   line itself (which carries a per-record hash), so a byte-identical
 //!   delegation is enqueued once ever; a changed record re-enqueues.
 //! - **Refresh mode.** `dedup_salt = Some(salt)` (the NRO serial) prefixes the
-//!   key, re-queueing every line of the snapshot; the same salt twice is a no-op.
+//!   key, re-queueing every IP delegation line of the snapshot; the same salt
+//!   twice is a no-op. Skipped record kinds (serial / summary / iana / ASN)
+//!   never re-queue — they never queue at all.
+//! - **AS numbers are never queued.** An `asn`/`autnum` record is not an IP
+//!   resource, so the RDAP dequeue worker has nothing to query for it and
+//!   discards it on arrival — ~118k rows per snapshot of pure churn. Skipping
+//!   them here keeps them out of the queue at the source. Nothing is lost: the
+//!   producer already stores every ASN in `nro_asn_allocations`.
 //! - **Queue per registry.** Records go to `nro-delegations/<registry>` (see
 //!   [`topic_for`]), each drained and rate-limited by its own worker.
 //! - **Idle gate.** The caller passes an `allowed` set of idle registries;
@@ -38,8 +46,8 @@ use db::{
 
 use crate::cli::read_first_line;
 use crate::nro::{
-    NroError, is_iana_line, is_serial_line, is_summary_line, latest_stats_file, serial_of,
-    validate_first_line,
+    NroError, is_asn_line, is_iana_line, is_serial_line, is_summary_line, latest_stats_file,
+    serial_of, validate_first_line,
 };
 use crate::taskrun::{self, WorkerState};
 
@@ -76,18 +84,27 @@ pub struct EnqueueStats {
     pub skipped_summary: usize,
     /// IANA reserved records skipped.
     pub skipped_iana: usize,
+    /// AS-number (`asn`/`autnum`) records skipped — never queued, because the
+    /// RDAP dequeue worker has no IP to query for them.
+    pub skipped_asn: usize,
     /// Delegation records NOT enqueued because their registry's dequeue worker
     /// was not idle (the per-registry idle gate).
     pub skipped_busy: usize,
 }
 
-/// Read `reader` line by line and enqueue every delegation entry into its
+/// Read `reader` line by line and enqueue every IP delegation entry into its
 /// per-registry queue topic.
 ///
-/// Blank lines are ignored; the serial / summary / iana records are counted as
-/// skipped; all other lines are buffered and flushed every `batch_size` entries
-/// (plus a final flush for the remainder). Each flush is one transaction that
-/// inserts the queue batch, grouped by topic.
+/// Blank lines are ignored; the serial / summary / iana / AS-number records are
+/// counted as skipped; all other lines are buffered and flushed every
+/// `batch_size` entries (plus a final flush for the remainder). Each flush is
+/// one transaction that inserts the queue batch, grouped by topic.
+///
+/// The skips are tested in a fixed order — serial, summary, iana, then ASN — so
+/// the counters stay disjoint: `nro|*|asn|*|117676|summary` lands in
+/// [`EnqueueStats::skipped_summary`] and `iana|ZZ|asn|…` in
+/// [`EnqueueStats::skipped_iana`], leaving [`EnqueueStats::skipped_asn`] for
+/// genuine per-RIR AS-number delegations only.
 ///
 /// `allowed` is the per-registry idle gate: a record whose registry is in the set
 /// is enqueued under `topic_for(registry)`; a record whose registry is outside it
@@ -98,8 +115,8 @@ pub struct EnqueueStats {
 ///
 /// `dedup_salt` scopes the per-row dedup key: `None` content-addresses each
 /// row by its line (unchanged records never re-enqueue across snapshots),
-/// while `Some(salt)` prefixes the key so a full-refresh run re-queues the
-/// whole snapshot.
+/// while `Some(salt)` prefixes the key so a full-refresh run re-queues every
+/// IP delegation line of the snapshot.
 ///
 /// # Errors
 ///
@@ -147,6 +164,21 @@ pub async fn enqueue_stats<R: BufRead>(
         }
         if is_iana_line(&line) {
             stats.skipped_iana += 1;
+            continue;
+        }
+        // AS numbers are not IP resources, so the RDAP dequeue worker has
+        // nothing to query for them. Skipping them here keeps ~118k useless
+        // rows per snapshot out of the queue; the records themselves are not
+        // lost — `nro-extended-stats` stores them in `nro_asn_allocations`.
+        //
+        // This runs ahead of the registry routing below, so an AS-number line
+        // naming an unrecognised registry is absorbed here rather than warned
+        // about and parked on an inert topic. That is deliberate: such a row
+        // is unqueryable either way, so parking it buys nothing. The inert-
+        // topic warning below still fires for unrecognised *IP* records, which
+        // is where a feed-format change actually matters.
+        if is_asn_line(&line) {
+            stats.skipped_asn += 1;
             continue;
         }
 
@@ -278,7 +310,8 @@ pub struct EnqueueConfig {
     /// Explicit stats file to read instead of auto-discovering the latest.
     pub stats_file: Option<PathBuf>,
     /// Full-refresh: salt the per-row dedup key with the file's NRO serial so
-    /// every line of the snapshot re-enqueues.
+    /// every IP delegation line of the snapshot re-enqueues. The skipped
+    /// record kinds — serial / summary / iana / ASN — never do.
     pub refresh: bool,
     /// Entries buffered per insert batch.
     pub batch_size: usize,
@@ -450,7 +483,7 @@ fn derive_source_serial(first_line: &str, path: &Path) -> String {
     }
     // Fall back to the file name + mtime: a plain file-name fallback would keep
     // deduping unchanged lines when a file is replaced in place, silently
-    // breaking the refresh "re-queue every line" guarantee.
+    // breaking the refresh "re-queue every delegation" guarantee.
     let name = path
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())

@@ -287,7 +287,9 @@ async fn pending_across_registries(db: &db::Db) -> i64 {
 
 #[tokio::test]
 async fn dry_run_counts_and_restores_the_queue() {
-    // GIVEN one registry topic with an IP record and an AS record
+    // GIVEN one registry topic with an IP record and an AS record. The AS row
+    // is inserted straight into the queue, bypassing `nro_queue`'s ASN filter,
+    // so this also pins the dequeue's discard backstop.
     let ctx = db::testutil::fresh_db().await;
     let apnic = topic_for(&Registry::Apnic);
     db::queue::enqueue(
@@ -339,6 +341,55 @@ async fn dry_run_counts_and_restores_the_queue() {
         .expect("counts");
     assert_eq!(counts.get(&db::queue::JobStatus::Pending), Some(&2));
     assert_eq!(counts.get(&db::queue::JobStatus::Done), None);
+}
+
+#[tokio::test]
+async fn discarded_asn_row_is_finished_not_retried() {
+    // GIVEN a topic holding only AS-number rows, inserted straight into the
+    // queue to bypass `nro_queue`'s ASN filter (the backstop path), drained
+    // for real rather than dry-run. No RDAP query is issued for an AS
+    // number, so no mock server is needed — and none is wired up, so a query
+    // attempt would surface as a failure rather than silently passing.
+    let ctx = db::testutil::fresh_db().await;
+    let apnic = topic_for(&Registry::Apnic);
+    for payload in [
+        "apnic|AU|asn|1|1|20010920|assigned|e5|e-stats",
+        "apnic|AU|autnum|7|1|19930901|assigned|e6|e-stats",
+    ] {
+        db::queue::enqueue(&ctx.db, &apnic, payload, "apnic", None)
+            .await
+            .expect("enqueue asn");
+    }
+
+    let (client, store, geofeed) = build_clients();
+
+    // WHEN drained with a real (non-dry-run) config
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN both rows are discarded and nothing else happened
+    assert_eq!(stats.discarded_asn, 2);
+    assert_eq!(stats.processed, 0);
+    assert_eq!(stats.queried, 0);
+    assert_eq!(stats.saved, 0);
+    assert_eq!(stats.failed, 0);
+    assert_eq!(stage_counts(&stats), (0, 0, 0, 0));
+    // AND the rows are marked `done` — not left pending and not retried, which
+    // is what an operator replaying old ASN rows by hand depends on.
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Done), Some(&2));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), None);
 }
 
 #[tokio::test]

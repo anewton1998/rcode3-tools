@@ -246,7 +246,8 @@ the same way — CLI flag → real env → `.env` file → built-in default (cla
 `env` feature + `dotenvy`) — and a blank value is a startup error: unset the
 variable to use the default.
 
-- `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs (queue only)
+- `nro-enqueue` — enqueue NRO delegation-stats RDAP jobs (queue only; IP
+  delegations only — AS numbers are never queued)
 - `nro-dequeue` — persistent per-registry dequeue worker (see Docker)
 - `nro-extended-stats` — producer: download the NRO extended stats file and
   load it into the delegation tables (`nro_ip_networks` / `nro_asn_allocations`)
@@ -362,6 +363,10 @@ docker run -d --restart=unless-stopped --env-file .env \
 - Several dequeue containers can run concurrently: claims are leased, and each
   worker caps its `--claim-batch` to the rate × lease window so a batch always
   drains within one lease.
+- An AS-number row that reaches a worker is discarded (`discarded_asn`), but
+  only as a backstop — `nro-enqueue` filters them at the source, so that
+  counter is expected to stay `0` unless rows were queued by an older binary
+  or replayed by hand.
 
 Rate limiting: a global `--requests-per-min`/`--burst` (default 6/min, burst 1)
 applies to every RIR; override per registry with
@@ -398,6 +403,15 @@ anything fail" still reads one field. The stage is a log and stats field only �
 `last_error` keeps its URL-leading format. Note that a `geofeed` failure holds
 back the whole item: the RDAP response and its geofeed are stored as one
 atomic unit, so a geofeed outage delays storing RDAP data that arrived fine.
+
+**Enqueue filtering.** `nro-enqueue` queues only per-RIR **IP** delegations.
+The NRO serial, aggregate-summary and IANA-reserved lines are skipped, and so
+are AS-number (`asn`/`autnum`) records: they are not IP resources, so the
+dequeue worker has no RDAP query to make for them, and ~118k rows per
+snapshot were being claimed only to be thrown away. Nothing is lost — the
+producer already stores every AS number in `nro_asn_allocations`. The run
+detail reports the split as `skipped_serial` / `skipped_summary` /
+`skipped_iana` / `skipped_asn` / `skipped_busy`.
 
 **Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
 worker is idle, skipping still-draining ones; it refuses (exits non-zero) only
