@@ -252,6 +252,8 @@ variable to use the default.
 - `nro-extended-stats` — producer: download the NRO extended stats file and
   load it into the delegation tables (`nro_ip_networks` / `nro_asn_allocations`)
 - `psl-extract` — download and extract the PSL / IANA RDAP TLD sets
+- `queue-purge` — delete terminal (`done`/`failed`) queue jobs older than a
+  retention window (active `pending`/`running` jobs are never touched)
 - `db-migrate` — apply pending sqlx migrations and exit (the deploy's schema step)
 
 ## Building and running
@@ -328,9 +330,11 @@ docker run -d --env-file .env \
 ```
 
 The default crontab (`docker/crontab`, baked in at `/app/crontab`) runs the
-three jobs daily: the NRO producer at 01:00 UTC, the enqueue at 02:00 and the
-PSL extract at 03:00 — the producer runs first so the delegation tables and
-the queue both carry the newest snapshot by the time the enqueue reads it.
+four jobs daily: the NRO producer at 01:00 UTC, the enqueue at 02:00, the
+PSL extract at 03:00 and the queue purge at 04:00 — the producer runs first
+so the delegation tables and the queue both carry the newest snapshot by the
+time the enqueue reads it, and the purge runs last to reclaim the terminal
+rows the day's cycle just produced.
 Jobs inherit the container
 environment (`DATABASE_URL`, `RUST_LOG`, ...) and their output goes to the
 container's stdout. Override the schedule without rebuilding by bind-mounting
@@ -498,6 +502,17 @@ The full ICANN list is also persisted to `psl_entries` with a `has_rdap` column
 flagging RDAP-covered TLDs, so non-RDAP TLDs (e.g. `de`) are retained, not
 dropped.
 
+**Queue purge configuration.** `queue-purge`'s own `QUEUE_PURGE_*` namespace:
+`QUEUE_PURGE_KEEP_DAYS` (days a job must have been terminal before removal,
+1..=3650, default 7), `QUEUE_PURGE_BATCH_SIZE` (rows deleted per batch, the
+sweep loops until a pass removes none, 1..=100000, default 5000),
+`QUEUE_PURGE_TOPIC` (restrict to one topic, e.g. `nro-delegations/arin`;
+unset = every topic) and `QUEUE_PURGE_DRY_RUN` (`true`/`false`, default
+`false` — counts what would go without deleting). Only `done`/`failed` rows
+are eligible; `pending`/`running` rows are active work and never removed, so
+the purge is safe to run at any time. Each run records its counts in
+`task_runs` under the `queue-purge` task.
+
 **Database configuration.** The `db` library no longer reads the environment:
 each task binary builds a `db::DbConfig` from a shared set of clap flags
 (`#[command(flatten)] DbArgs`) and passes it to `Db::connect`. The connection
@@ -506,11 +521,12 @@ string is `--database-url` / `DATABASE_URL`; the pool knobs are
 `DB_MIN_CONNECTIONS` (0..=1000), `--acquire-timeout-secs` /
 `DB_ACQUIRE_TIMEOUT_SECS`, `--idle-timeout-secs` / `DB_IDLE_TIMEOUT_SECS` and
 `--max-lifetime-secs` / `DB_MAX_LIFETIME_SECS` (each 1..=86400).
-`nro-enqueue`, `nro-dequeue`, `nro-extended-stats` and `db-migrate` require a
-connection string and fail without one (the producer's real work is the
-delegation-table load, so it fails before downloading rather than writing
-nothing); only the sync binary `psl-extract` treats an unset `DATABASE_URL` as
-"run offline, record nothing" — to go offline, unset the variable.
+`nro-enqueue`, `nro-dequeue`, `nro-extended-stats`, `queue-purge` and
+`db-migrate` require a connection string and fail without one (the producer's
+real work is the delegation-table load, and the purge's is the delete, so each
+fails rather than silently doing nothing); only the sync binary `psl-extract`
+treats an unset `DATABASE_URL` as "run offline, record nothing" — to go
+offline, unset the variable.
 
 ## Vendored assets
 

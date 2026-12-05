@@ -24,6 +24,13 @@
 # Daily at 03:00 UTC: refresh the PSL/RDAP TLD extracts.
 0 3 * * * /app/bin/psl-extract
 
+# Daily at 04:00 UTC: purge terminal (done/failed) queue jobs that have been
+# terminal for longer than the retention window (default 7 days). Active
+# pending/running jobs are never touched. Runs last so it reclaims the rows
+# the day's enqueue/dequeue cycle just finished. Override retention with
+# QUEUE_PURGE_KEEP_DAYS / add --topic via a bind-mounted crontab.
+0 4 * * * /app/bin/queue-purge
+
 # NOTE: the dequeue worker is NOT a cron job. Run it as a separate persistent
 # container: `/app/bin/nro-dequeue` launches one worker per RIR (each with its
 # own queue + rate limit) and shuts them all down gracefully on SIGTERM. See the

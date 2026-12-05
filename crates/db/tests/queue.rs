@@ -3,7 +3,7 @@
 
 use std::time::Duration;
 
-use db::queue::{self, EnqueueSummary, JobOutcome};
+use db::queue::{self, EnqueueSummary, JobOutcome, JobStatus};
 use db::testutil::fresh_db;
 
 const TOPIC: &str = "test-topic";
@@ -273,4 +273,193 @@ async fn rotating_cursor_prevents_starvation_with_small_limit() {
     let expected: std::collections::HashSet<String> =
         ["a", "b", "c"].iter().map(|s| (*s).to_string()).collect();
     assert_eq!(served, expected);
+}
+
+// --- terminal purge (count_terminal / purge_terminal) --------------------
+
+/// Insert a row directly with a chosen status and an `updated_at` back-dated
+/// by `age_days`, bypassing the lifecycle functions so the test controls
+/// the terminal age precisely. Returns the new id.
+async fn insert_aged_job(db: &db::Db, topic: &str, status: JobStatus, age_days: i32) -> i64 {
+    sqlx::query_scalar(
+        "INSERT INTO queue_jobs (topic, payload, partition_key, status, updated_at)
+         VALUES ($1, $2, 'p', $3, now() - make_interval(days => $4))
+         RETURNING id",
+    )
+    .bind(topic)
+    .bind(format!("{status}-{age_days}d"))
+    .bind(status)
+    .bind(age_days)
+    .fetch_one(db.pool())
+    .await
+    .expect("insert aged job")
+}
+
+/// Total rows in `topic` regardless of status.
+async fn total_rows(db: &db::Db, topic: &str) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM queue_jobs WHERE topic = $1")
+        .bind(topic)
+        .fetch_one(db.pool())
+        .await
+        .expect("count rows")
+}
+
+/// Seven days, the retention window used across these purge tests.
+fn seven_days() -> Duration {
+    Duration::from_secs(7 * 86_400)
+}
+
+#[tokio::test]
+async fn count_terminal_counts_only_old_terminal_rows() {
+    // GIVEN old done + failed rows, a recent done row, and active rows
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 10).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Failed, 10).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 1).await; // too recent to count
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Pending, 10).await; // active
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Running, 10).await; // active
+    // WHEN counting terminal rows older than 7 days
+    let n = queue::count_terminal(&ctx.db, seven_days(), None)
+        .await
+        .expect("count_terminal");
+    // THEN only the two old terminal rows match
+    assert_eq!(n, 2);
+}
+
+#[tokio::test]
+async fn purge_terminal_removes_only_old_terminal_rows() {
+    // GIVEN the same mix of old-terminal, recent-terminal and active rows
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 10).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Failed, 10).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 1).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Pending, 10).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Running, 10).await;
+    // WHEN purging terminal rows older than 7 days
+    let removed = queue::purge_terminal(&ctx.db, seven_days(), 100, None)
+        .await
+        .expect("purge_terminal");
+    // THEN the two old terminal rows are gone
+    assert_eq!(removed, 2);
+    // AND the recent terminal + both active rows remain
+    assert_eq!(total_rows(&ctx.db, TOPIC).await, 3);
+    let counts = queue::count_by_status(&ctx.db, TOPIC)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&queue::JobStatus::Done), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Pending), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Running), Some(&1));
+    assert_eq!(counts.get(&queue::JobStatus::Failed), None);
+}
+
+#[tokio::test]
+async fn purge_terminal_respects_topic_filter() {
+    // GIVEN old terminal rows in two topics
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, "topic-a", JobStatus::Done, 10).await;
+    insert_aged_job(&ctx.db, "topic-a", JobStatus::Failed, 10).await;
+    insert_aged_job(&ctx.db, "topic-b", JobStatus::Done, 10).await;
+    // WHEN purging only topic-a
+    let removed = queue::purge_terminal(&ctx.db, seven_days(), 100, Some("topic-a"))
+        .await
+        .expect("purge topic-a");
+    // THEN only topic-a's two rows go; topic-b is untouched
+    assert_eq!(removed, 2);
+    assert_eq!(total_rows(&ctx.db, "topic-a").await, 0);
+    assert_eq!(total_rows(&ctx.db, "topic-b").await, 1);
+}
+
+#[tokio::test]
+async fn purge_terminal_batches_through_a_large_backlog() {
+    // GIVEN more old terminal rows than one batch
+    let ctx = fresh_db().await;
+    for _ in 0..10 {
+        insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 30).await;
+    }
+    // WHEN purging with a small batch size
+    let removed = queue::purge_terminal(&ctx.db, seven_days(), 3, None)
+        .await
+        .expect("purge batched");
+    // THEN the loop drains the whole backlog
+    assert_eq!(removed, 10);
+    assert_eq!(total_rows(&ctx.db, TOPIC).await, 0);
+}
+
+#[tokio::test]
+async fn count_terminal_matches_what_purge_removes() {
+    // GIVEN a fixed mix of terminal and active rows
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 20).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Failed, 20).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Pending, 20).await;
+    // WHEN we count (dry-run) then purge
+    let counted = queue::count_terminal(&ctx.db, seven_days(), None)
+        .await
+        .expect("count");
+    let removed = queue::purge_terminal(&ctx.db, seven_days(), 100, None)
+        .await
+        .expect("purge");
+    // THEN the dry-run count equals the deleted count
+    assert_eq!(counted, removed);
+    assert_eq!(counted, 2);
+}
+
+#[tokio::test]
+async fn purge_terminal_leaves_active_rows_even_when_ancient() {
+    // GIVEN only active rows, however old
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Pending, 365).await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Running, 365).await;
+    // WHEN purging with a tiny window
+    let removed = queue::purge_terminal(&ctx.db, Duration::from_secs(1), 100, None)
+        .await
+        .expect("purge");
+    // THEN nothing active is removed
+    assert_eq!(removed, 0);
+    assert_eq!(total_rows(&ctx.db, TOPIC).await, 2);
+}
+
+#[tokio::test]
+async fn count_terminal_respects_topic_filter() {
+    // GIVEN old terminal rows in two topics
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, "topic-a", JobStatus::Done, 10).await;
+    insert_aged_job(&ctx.db, "topic-b", JobStatus::Failed, 10).await;
+    // WHEN counting only topic-a
+    let n = queue::count_terminal(&ctx.db, seven_days(), Some("topic-a"))
+        .await
+        .expect("count topic-a");
+    // THEN only topic-a's terminal row is counted
+    assert_eq!(n, 1);
+    // AND counting all topics sees both
+    let all = queue::count_terminal(&ctx.db, seven_days(), None)
+        .await
+        .expect("count all");
+    assert_eq!(all, 2);
+}
+
+#[tokio::test]
+async fn count_terminal_is_zero_on_an_empty_table() {
+    // GIVEN no rows at all
+    let ctx = fresh_db().await;
+    // WHEN counting terminal rows
+    let n = queue::count_terminal(&ctx.db, seven_days(), None)
+        .await
+        .expect("count empty");
+    // THEN nothing is reported
+    assert_eq!(n, 0);
+}
+
+#[tokio::test]
+async fn purge_terminal_rejects_a_zero_batch_size() {
+    // GIVEN old terminal rows that would otherwise be purged
+    let ctx = fresh_db().await;
+    insert_aged_job(&ctx.db, TOPIC, JobStatus::Done, 10).await;
+    // WHEN purging with a zero batch size
+    let err = queue::purge_terminal(&ctx.db, seven_days(), 0, None)
+        .await
+        .expect_err("zero batch size must be rejected, not a silent no-op");
+    // THEN it is a config error and nothing was deleted
+    assert!(err.to_string().contains("batch_size must be >= 1"));
+    assert_eq!(total_rows(&ctx.db, TOPIC).await, 1);
 }

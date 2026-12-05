@@ -471,3 +471,100 @@ pub async fn count_by_status(db: &Db, topic: &str) -> Result<HashMap<JobStatus, 
             .await?;
     Ok(rows.into_iter().collect())
 }
+
+/// Count terminal (`done` / `failed`) jobs that reached their terminal state
+/// more than `older_than` ago, optionally restricted to one `topic`
+/// (`None` = every topic).
+///
+/// "Reached terminal" is measured by `updated_at`, which [`mark_done`] and
+/// [`mark_failed`] set at the terminal transition — so a job counts once it
+/// has *been* terminal for the whole window, not merely been enqueued that
+/// long ago. `pending` / `running` rows are active work and never counted.
+///
+/// This is the dry-run counterpart of [`purge_terminal`]: same predicate, no
+/// mutation.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_terminal(db: &Db, older_than: Duration, topic: Option<&str>) -> Result<u64> {
+    let secs = older_than.as_secs_f64();
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM queue_jobs
+         WHERE status IN ('done', 'failed')
+           AND updated_at < now() - make_interval(secs => $1::double precision)
+           AND ($2::text IS NULL OR topic = $2)",
+    )
+    .bind(secs)
+    .bind(topic)
+    .fetch_one(db.pool())
+    .await?;
+    Ok(count as u64)
+}
+
+/// Delete terminal (`done` / `failed`) jobs that reached their terminal state
+/// more than `older_than` ago, optionally restricted to one `topic`
+/// (`None` = every topic), and return the total rows removed.
+///
+/// Only terminal rows are touched. `pending` and `running` rows are active
+/// work — including a `running` row whose lease has lapsed, which is still
+/// reclaimable — so they are never removed. Because workers never modify a
+/// terminal row, the delete never contends with the claim path, and
+/// concurrent purges are idempotent: a row one pass deletes is gone for the
+/// next (a concurrent delete racing for the same row blocks briefly on the
+/// row lock, then re-evaluates and finds nothing).
+///
+/// The delete runs as a loop of `batch_size`-bounded statements rather than
+/// one unbounded `DELETE`, so a large backlog cannot pin a long-running
+/// transaction or hold locks across the whole sweep. The inner `SELECT`
+/// carries no `ORDER BY` so the partial index
+/// `queue_jobs_terminal_age_idx (updated_at) WHERE status IN ('done','failed')`
+/// can satisfy the age filter and stop as soon as a batch is full; the loop
+/// stops as soon as a pass removes nothing.
+///
+/// # Errors
+///
+/// Returns [`DbError::Config`](crate::error::DbError::Config) if `batch_size`
+/// is `0` or too large to bind as the `LIMIT` value, and
+/// [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn purge_terminal(
+    db: &Db,
+    older_than: Duration,
+    batch_size: u64,
+    topic: Option<&str>,
+) -> Result<u64> {
+    // Reject the degenerate batch up front: `LIMIT 0` would delete nothing yet
+    // return `Ok(0)`, which a caller would misread as "nothing to purge".
+    // `try_from` also rejects a value too large for the `LIMIT` binding rather
+    // than wrapping to a negative `LIMIT` that Postgres would error on.
+    let batch = i64::try_from(batch_size)
+        .map_err(|_| crate::DbError::config("batch_size must fit in i64"))?;
+    if batch < 1 {
+        return Err(crate::DbError::config("batch_size must be >= 1"));
+    }
+    let secs = older_than.as_secs_f64();
+    let mut total: u64 = 0;
+    loop {
+        let res = sqlx::query(
+            "DELETE FROM queue_jobs
+             WHERE id IN (
+                 SELECT id FROM queue_jobs
+                 WHERE status IN ('done', 'failed')
+                   AND updated_at < now() - make_interval(secs => $1::double precision)
+                   AND ($2::text IS NULL OR topic = $2)
+                 LIMIT $3
+             )",
+        )
+        .bind(secs)
+        .bind(topic)
+        .bind(batch)
+        .execute(db.pool())
+        .await?;
+        let removed = res.rows_affected();
+        total += removed;
+        if removed == 0 {
+            break;
+        }
+    }
+    Ok(total)
+}

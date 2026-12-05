@@ -48,3 +48,15 @@ CREATE INDEX queue_jobs_partition_idx
 CREATE UNIQUE INDEX queue_jobs_dedup_idx
     ON queue_jobs (topic, dedup_key)
     WHERE dedup_key IS NOT NULL;
+
+-- Backs the `queue-purge` terminal sweep: the purge predicate is
+-- `status IN ('done','failed') AND updated_at < cutoff` (optionally
+-- `AND topic = ...`). The claim/partition indexes above cover only
+-- pending/running rows, so without this every purge batch is a full
+-- sequential scan. Small (terminal rows only, one column), it turns the
+-- age-range filter into an index scan for `queue::count_terminal` and
+-- `queue::purge_terminal`; the purge's inner `SELECT ... LIMIT n` carries
+-- no `ORDER BY`, so the scan stops as soon as a batch is full.
+CREATE INDEX queue_jobs_terminal_age_idx
+    ON queue_jobs (updated_at)
+    WHERE status IN ('done', 'failed');
