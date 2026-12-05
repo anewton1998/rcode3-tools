@@ -99,6 +99,14 @@ pub fn run_or_exit(name: &str, f: impl FnOnce() -> Result<(), Box<dyn Error>>) -
 /// `max` is `None`), trimming surrounding whitespace and rejecting a blank
 /// value.
 ///
+/// **Integer-only — do not instantiate it for `f64`.** The bound checks are
+/// `<` and `>`, and `NaN` fails both, so `parse_bounded::<f64>(raw, 0.0,
+/// Some(1.0))` *accepts* `NaN` silently. A float flag whose value feeds a
+/// safety comparison needs an explicit finiteness check; see
+/// `nro-extended-stats`'s `parse_max_stale_deletion_ratio`, which is
+/// hand-written for exactly that reason and must not be "deduplicated" into
+/// this helper.
+///
 /// Surrounding whitespace is trimmed so padded env values (`" 500 "`) behave
 /// like CLI values — but an *empty* (or whitespace-only) value is an explicit
 /// error, never a silent fallback to a default: a blank `NRO_ENQUEUE_BATCH_SIZE=`

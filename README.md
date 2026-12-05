@@ -389,14 +389,16 @@ than a silent fallback — unset the variable to use the default.
 **Producer configuration.** `nro-extended-stats` is configured the same way
 (clap `env` + `dotenvy`, same precedence). Its producer-specific vars are
 `NRO_EXTENDED_STATS_URL` (the source file URL),
-`NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`) and
+`NRO_EXTENDED_STATS_TIMEOUT_SECS` (the download timeout, `>= 1`),
 `NRO_EXTENDED_STATS_BATCH_SIZE` (delegation records per delegation-table write
 transaction, 1..=1000000, default 1000 — smaller batches hold the write locks
-for less time); the output directory, base name and run-retention are the
-shared `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one `.env`
-points the producer and the consumer at the same snapshot directory. As with
-the enqueue binary, a blank value for any flag is rejected rather than silently
-defaulted.
+for less time) and `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO` (how much of
+a delegation table the staleness sweep may delete in one pass, `0.0..=1.0`,
+default 0.05 — see below); the output directory, base name and run-retention
+are the shared `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS`, so one
+`.env` points the producer and the consumer at the same snapshot directory. As
+with the enqueue binary, a blank value for any flag is rejected rather than
+silently defaulted.
 
 The producer **requires** a database: it downloads the file, validates it,
 UPSERTs the parsed records into `nro_ip_networks` / `nro_asn_allocations`, and
@@ -421,18 +423,32 @@ stands down rather than delete on any doubt:
 | `no_serial` | The feed carried no serial, so "written by this snapshot" is undefined. |
 | `incomplete_feed` | The load never touched all five RIRs; the missing registries' rows would go wholesale. |
 | `serial_backwards` | This snapshot is older than what is stored — a replayed or mis-pointed file. |
-| `deletion_volume` | More than 5% of a table would go at once: a truncated feed, not a day's churn. |
+| `deletion_volume` | More than the configured share of a table would go at once: a truncated feed, not a day's churn. |
 
 A withheld sweep still completes the run — the UPSERTs are committed and
 harmless, and *not* deleting is always the safe outcome. The reason lands in
 the `task_runs` detail JSON under `sweep.reason`, so a skipped sweep is
 visible rather than indistinguishable from a clean run that had nothing to
-retire. The volume tolerance is `nro_store::MAX_STALE_DELETION_RATIO`, a
-compile-time constant rather than an env var: it encodes what a plausible day
-of delegation churn looks like, not a per-deployment preference.
+retire.
+
+The share is `--max-stale-deletion-ratio` /
+`NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO`, a fraction in `0.0..=1.0`
+defaulting to `0.05` (`nro_store::MAX_STALE_DELETION_RATIO`). Raise it for a
+known bulk deallocation — a large address return or an ASN renumbering that
+legitimately retires more than 5% of a table — and the sweep will follow it
+instead of standing down. The endpoints are deliberate settings rather than
+degenerate values: at `0.0` no deletion is tolerated at all, so the sweep
+skips whenever any row is stale (how you stop retiring without disabling the
+loader), and at `1.0` the guard cannot trip, so the sweep may delete every
+stored row the snapshot does not vouch for — the serial, completeness and
+direction guards are then the only protection. Values outside the interval,
+and `NaN` or the infinities, are rejected at startup: a non-finite tolerance
+would make the guard's comparison always false, which is the wrong direction
+for a safety check, so the guard is written to fail safe by deleting nothing
+if such a value ever reaches it.
 
 **Runbook note:** real daily deletion churn across all five RIRs runs to tens
-or low hundreds of rows, one to two orders of magnitude below the 5%
+or low hundreds of rows, one to two orders of magnitude below the default 5%
 threshold, so normal operation will not wedge the sweep. If `deletion_volume`
 appears on *consecutive* runs, though, the sweep has stopped retiring
 anything and the tables are drifting stale while still reporting success —

@@ -61,7 +61,7 @@ use task_bin::cli::{
     run_or_exit,
 };
 use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
-use task_bin::nro_store::{self, StoreStats, SweepOutcome};
+use task_bin::nro_store::{self, MAX_STALE_DELETION_RATIO, StoreStats, SweepOutcome};
 use task_bin::taskrun::{self, RequiredRecorder};
 
 /// How long to wait for the ~57 MB download before giving up.
@@ -124,6 +124,26 @@ struct Cli {
     )]
     batch_size: usize,
 
+    /// Largest share of a delegation table the staleness sweep may delete in
+    /// one pass, as a fraction in `0.0..=1.0`. A bigger deletion than this
+    /// reads as a truncated feed rather than a day of churn, so the sweep
+    /// stands down and reports `deletion_volume` instead.
+    ///
+    /// Raise it for a known bulk deallocation. At `0.0` no deletion is
+    /// tolerated at all — the sweep skips whenever *any* row is stale, which
+    /// is how to stop retiring without disabling the loader. At `1.0` the
+    /// guard cannot trip (a stale share never exceeds one), so the sweep may
+    /// delete every stored row the snapshot does not vouch for, leaving the
+    /// serial, completeness and direction guards as the only protection.
+    /// Env: `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO`.
+    #[arg(
+        long,
+        env = "NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO",
+        default_value_t = MAX_STALE_DELETION_RATIO,
+        value_parser = parse_max_stale_deletion_ratio
+    )]
+    max_stale_deletion_ratio: f64,
+
     /// Days of this task's own completed/failed run history to keep; older
     /// terminal runs are pruned at startup.
     /// Shared across the task binaries via `NRO_KEEP_DAYS`.
@@ -151,6 +171,35 @@ fn parse_timeout_secs(raw: &str) -> Result<u64, String> {
 /// clap value parser for `--batch-size` / `NRO_EXTENDED_STATS_BATCH_SIZE`.
 fn parse_batch_size(raw: &str) -> Result<usize, String> {
     parse_bounded(raw, 1usize, Some(1_000_000))
+}
+
+/// clap value parser for `--max-stale-deletion-ratio` /
+/// `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO` (0.0..=1.0).
+///
+/// Written out rather than routed through [`parse_bounded`] for two reasons:
+/// that helper's failure text says "integer", and a ratio has values that
+/// parse as `f64` yet must be rejected outright — `NaN` and the infinities
+/// would make the guard's comparison meaningless (and `NaN` in particular
+/// compares false against everything, which is the wrong direction for a
+/// safety check).
+fn parse_max_stale_deletion_ratio(raw: &str) -> Result<f64, String> {
+    if raw.trim().is_empty() {
+        return Err("empty value (unset the variable or provide a fraction)".into());
+    }
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a valid fraction: {raw:?}"))?;
+    if !v.is_finite() {
+        return Err(format!("not a finite fraction: {raw:?}"));
+    }
+    if v < 0.0 {
+        return Err(format!("below minimum 0: {v}"));
+    }
+    if v > 1.0 {
+        return Err(format!("above maximum 1: {v}"));
+    }
+    Ok(v)
 }
 
 /// clap value parser for `--keep-days` / `NRO_KEEP_DAYS` (open-ended upper).
@@ -192,6 +241,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "skipped_iana": out.stored.skipped_iana,
                 "unparsed": out.stored.unparsed,
                 "batch_size": cli.batch_size,
+                "max_stale_deletion_ratio": cli.max_stale_deletion_ratio,
                 "sweep": sweep_detail(out.stored.sweep),
             })
             .to_string();
@@ -312,7 +362,13 @@ fn publish(cli: &Cli, rec: &RequiredRecorder) -> Result<Outcome, Box<dyn std::er
         // The load `block_on`s the recorder's runtime, which is deliberately
         // *not* entered during the blocking download above (a nested runtime
         // would panic).
-        let stored = load_tables(&staging, snapshot_serial.as_deref(), cli.batch_size, rec)?;
+        let stored = load_tables(
+            &staging,
+            snapshot_serial.as_deref(),
+            cli.batch_size,
+            cli.max_stale_deletion_ratio,
+            rec,
+        )?;
         Ok((bytes, snapshot_serial, stored))
     })();
 
@@ -349,6 +405,7 @@ fn load_tables(
     path: &Path,
     snapshot_serial: Option<&str>,
     batch_size: usize,
+    max_stale_deletion_ratio: f64,
     rec: &RequiredRecorder,
 ) -> Result<StoreStats, Box<dyn std::error::Error>> {
     // A larger buffer keeps the read-syscall count low over the ~57 MB stream.
@@ -359,6 +416,7 @@ fn load_tables(
         reader,
         snapshot_serial,
         batch_size,
+        max_stale_deletion_ratio,
     ))?)
 }
 
@@ -368,12 +426,13 @@ mod tests {
 
     /// Every env var this binary reads through clap's `env` feature, including
     /// the shared `DATABASE_URL` the required-database check consumes.
-    const ENV_KEYS: [&str; 7] = [
+    const ENV_KEYS: [&str; 8] = [
         "NRO_WORK_DIR",
         "NRO_BASE_NAME",
         "NRO_EXTENDED_STATS_URL",
         "NRO_EXTENDED_STATS_TIMEOUT_SECS",
         "NRO_EXTENDED_STATS_BATCH_SIZE",
+        "NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO",
         "NRO_KEEP_DAYS",
         "DATABASE_URL",
     ];
@@ -408,6 +467,7 @@ mod tests {
             ("NRO_EXTENDED_STATS_URL", "https://mirror.example/stats"),
             ("NRO_EXTENDED_STATS_TIMEOUT_SECS", "120"),
             ("NRO_EXTENDED_STATS_BATCH_SIZE", "250"),
+            ("NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO", "0.25"),
             ("NRO_WORK_DIR", "/tmp/nro-out"),
             ("NRO_BASE_NAME", "custom-stats"),
             ("NRO_KEEP_DAYS", "7"),
@@ -418,6 +478,7 @@ mod tests {
         assert_eq!(cli.url, "https://mirror.example/stats");
         assert_eq!(cli.timeout, 120);
         assert_eq!(cli.batch_size, 250);
+        assert_eq!(cli.max_stale_deletion_ratio, 0.25);
         assert_eq!(cli.out_dir, PathBuf::from("/tmp/nro-out"));
         assert_eq!(cli.base_name, "custom-stats");
         assert_eq!(cli.keep_days, 7);
@@ -430,6 +491,7 @@ mod tests {
         set_env(&[
             ("NRO_EXTENDED_STATS_TIMEOUT_SECS", "120"),
             ("NRO_EXTENDED_STATS_BATCH_SIZE", "250"),
+            ("NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO", "0.25"),
         ]);
         // WHEN parsing with explicit flags
         let cli = Cli::try_parse_from([
@@ -438,11 +500,14 @@ mod tests {
             "45",
             "--batch-size",
             "999",
+            "--max-stale-deletion-ratio",
+            "0.5",
         ])
         .expect("parse");
         // THEN the CLI wins (clap's env precedence)
         assert_eq!(cli.timeout, 45);
         assert_eq!(cli.batch_size, 999);
+        assert_eq!(cli.max_stale_deletion_ratio, 0.5);
     }
 
     #[test]
@@ -456,6 +521,7 @@ mod tests {
         assert_eq!(cli.url, NRO_EXTENDED_STATS_URL);
         assert_eq!(cli.timeout, DEFAULT_TIMEOUT_SECS);
         assert_eq!(cli.batch_size, DEFAULT_BATCH_SIZE);
+        assert_eq!(cli.max_stale_deletion_ratio, MAX_STALE_DELETION_RATIO);
         assert_eq!(cli.out_dir, PathBuf::from("work"));
         assert_eq!(cli.base_name, NRO_BASE_NAME);
         assert_eq!(cli.keep_days, taskrun::DEFAULT_KEEP_DAYS);
@@ -470,6 +536,7 @@ mod tests {
             ("NRO_EXTENDED_STATS_URL", "  https://example.test/stats  "),
             ("NRO_EXTENDED_STATS_TIMEOUT_SECS", " 90 "),
             ("NRO_EXTENDED_STATS_BATCH_SIZE", " 500 "),
+            ("NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO", " 0.12 "),
         ]);
         // WHEN parsing
         let cli = Cli::try_parse_from(["nro-extended-stats"]).expect("parse");
@@ -477,6 +544,7 @@ mod tests {
         assert_eq!(cli.url, "https://example.test/stats");
         assert_eq!(cli.timeout, 90);
         assert_eq!(cli.batch_size, 500);
+        assert_eq!(cli.max_stale_deletion_ratio, 0.12);
     }
 
     #[test]
@@ -539,6 +607,84 @@ mod tests {
         // THEN the bounded parser rejects it
         assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
         assert!(err.to_string().contains("above maximum"));
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn blank_stale_deletion_ratio_env_is_rejected() {
+        // GIVEN a blank NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO
+        set_env(&[("NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO", "")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-extended-stats"])
+            .expect_err("blank deletion ratio must fail");
+        // THEN it is rejected rather than silently defaulting
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(err.to_string().contains("empty value"));
+    }
+
+    #[test]
+    fn stale_deletion_ratio_accepts_the_closed_unit_interval() {
+        // GIVEN the endpoints and interior values, padded
+        // THEN they parse to the intended fractions
+        assert_eq!(parse_max_stale_deletion_ratio("0").expect("zero"), 0.0);
+        assert_eq!(
+            parse_max_stale_deletion_ratio("0.05").expect("default-ish"),
+            0.05
+        );
+        assert_eq!(
+            parse_max_stale_deletion_ratio(" 0.5 ").expect("padded"),
+            0.5
+        );
+        assert_eq!(parse_max_stale_deletion_ratio("1").expect("one"), 1.0);
+    }
+
+    #[test]
+    fn stale_deletion_ratio_rejects_values_outside_the_unit_interval() {
+        // GIVEN a share above the whole table, and a negative one
+        // THEN both are rejected with the bound that was violated
+        assert!(
+            parse_max_stale_deletion_ratio("1.01")
+                .unwrap_err()
+                .contains("above maximum")
+        );
+        assert!(
+            parse_max_stale_deletion_ratio("-0.1")
+                .unwrap_err()
+                .contains("below minimum")
+        );
+    }
+
+    #[test]
+    fn stale_deletion_ratio_rejects_values_that_are_not_usable_fractions() {
+        // GIVEN values that parse as `f64` but cannot drive a share
+        // comparison: `NaN` in particular compares false against
+        // everything, which is the wrong direction for a safety guard
+        // THEN each is rejected before it can reach the sweep
+        assert!(
+            parse_max_stale_deletion_ratio("nan")
+                .unwrap_err()
+                .contains("not a finite fraction")
+        );
+        assert!(
+            parse_max_stale_deletion_ratio("inf")
+                .unwrap_err()
+                .contains("not a finite fraction")
+        );
+        assert!(
+            parse_max_stale_deletion_ratio("-infinity")
+                .unwrap_err()
+                .contains("not a finite fraction")
+        );
+        assert!(
+            parse_max_stale_deletion_ratio("abc")
+                .unwrap_err()
+                .contains("not a valid fraction")
+        );
+        assert!(
+            parse_max_stale_deletion_ratio("   ")
+                .unwrap_err()
+                .contains("empty value")
+        );
     }
 
     #[test]

@@ -39,7 +39,9 @@
 //!   forever under its old holder. Because it is the pipeline's only
 //!   destructive step, it withholds itself rather than delete on any doubt: no
 //!   serial, a feed missing a RIR, a serial older than what is stored, or a
-//!   deletion larger than [`MAX_STALE_DELETION_RATIO`]. The outcome is
+//!   deletion larger than the configured tolerance (default
+//!   [`MAX_STALE_DELETION_RATIO`], settable via the producer's
+//!   `--max-stale-deletion-ratio`). The outcome is
 //!   reported in [`StoreStats::sweep`] either way.
 //! - **A wrong sweep is survivable.** The tables are a pure projection of the
 //!   feed, so even a sweep that deleted something it should not have is
@@ -67,14 +69,19 @@ use crate::nro::{
     DelegationRecord, is_iana_line, is_serial_line, is_summary_line, parse_delegation_line,
 };
 
-/// Share of a delegation table one [`sweep`] may delete before the load is
-/// treated as suspect.
+/// Default share of a delegation table one [`sweep`] may delete before the
+/// load is treated as suspect.
 ///
 /// A complete daily snapshot only ever drops the rows that genuinely left the
 /// delegation set — a few tenths of a percent in a day's churn — so a
 /// larger share means a truncated or partial feed, not a bad day. Deleting
 /// on that assumption would be unrecoverable until the next good load, so the
 /// sweep stands down instead and says so in the run detail.
+///
+/// This is only the *default*: `nro-extended-stats` exposes it as
+/// `--max-stale-deletion-ratio` / `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO`
+/// so a known bulk deallocation can be loaded without waiting for the
+/// tolerance to be recompiled.
 pub const MAX_STALE_DELETION_RATIO: f64 = 0.05;
 
 /// Counts produced by one [`store_stats`] pass over a stats stream.
@@ -138,8 +145,9 @@ pub enum SkipReason {
     /// mis-pointed file), so sweeping would replace newer rows with older
     /// ones' absence.
     SerialBackwards,
-    /// More than [`MAX_STALE_DELETION_RATIO`] of a table would have gone at
-    /// once, which reads as a truncated feed rather than a day's churn.
+    /// More than the configured tolerance (default
+    /// [`MAX_STALE_DELETION_RATIO`]) of a table would have gone at once,
+    /// which reads as a truncated feed rather than a day's churn.
     DeletionVolume,
 }
 
@@ -220,6 +228,12 @@ fn classify(line: &str) -> LineKind {
 /// post-load staleness sweep ([`sweep`]) compares against, so a `None` here
 /// means nothing is ever retired.
 ///
+/// `max_stale_deletion_ratio` bounds how much of either table the sweep may
+/// delete in one pass — see [`sweep`] and
+/// [`MAX_STALE_DELETION_RATIO`](self::MAX_STALE_DELETION_RATIO). Expected in
+/// `0.0..=1.0`; anything outside that range (or `NaN`) makes the guard fail
+/// safe by refusing to delete, never by disabling itself.
+///
 /// # Errors
 ///
 /// [`StoreError::Read`] when the stream cannot be read, [`StoreError::Db`]
@@ -229,6 +243,7 @@ pub async fn store_stats<R: BufRead>(
     reader: R,
     snapshot_serial: Option<&str>,
     batch_size: usize,
+    max_stale_deletion_ratio: f64,
 ) -> Result<StoreStats, StoreError> {
     // Guard against a zero batch size (the CLI already rejects it, but this
     // function is public): a zero would flush one record at a time.
@@ -337,7 +352,14 @@ pub async fn store_stats<R: BufRead>(
 
     // Every batch is committed, so the tables now reflect this snapshot as
     // far as the feed described it: retire whatever the snapshot left out.
-    stats.sweep = sweep(db, snapshot_serial, &touched, stored_max).await?;
+    stats.sweep = sweep(
+        db,
+        snapshot_serial,
+        &touched,
+        stored_max,
+        max_stale_deletion_ratio,
+    )
+    .await?;
     Ok(stats)
 }
 
@@ -359,6 +381,11 @@ pub async fn store_stats<R: BufRead>(
 /// * `stored_max` — the newest numeric serial on disk **before this load
 ///   began**. It cannot be read after: the UPSERTs have already rewritten
 ///   `snapshot_serial` on every row they touched.
+/// * `max_stale_deletion_ratio` — the largest share of either table the
+///   sweep may delete, in `0.0..=1.0`. `0.0` tolerates no deletion at all:
+///   any nonzero stale count trips the guard. `1.0` makes the guard
+///   untrippable, so the sweep may retire every stored row the snapshot
+///   does not vouch for.
 ///
 /// # Concurrency
 ///
@@ -387,6 +414,7 @@ async fn sweep(
     serial: Option<&str>,
     touched: &HashSet<Registry>,
     stored_max: Option<i64>,
+    max_stale_deletion_ratio: f64,
 ) -> Result<SweepOutcome, StoreError> {
     // 1. Without a serial there is no "this snapshot", and
     //    `snapshot_serial IS DISTINCT FROM NULL` would match every row that
@@ -425,15 +453,32 @@ async fn sweep(
     let (stale_nets, stale_asns) = nro::count_stale(db, serial).await?;
     let total_nets = nro::count_ip_networks(db).await?;
     let total_asns = nro::count_asn_allocations(db).await?;
-    if over_tolerance(stale_nets, total_nets) || over_tolerance(stale_asns, total_asns) {
-        tracing::warn!(
-            stale_nets,
-            total_nets,
-            stale_asns,
-            total_asns,
-            tolerance = MAX_STALE_DELETION_RATIO,
-            "delegation sweep skipped: deletion volume above tolerance"
-        );
+    if over_tolerance(stale_nets, total_nets, max_stale_deletion_ratio)
+        || over_tolerance(stale_asns, total_asns, max_stale_deletion_ratio)
+    {
+        // A zero tolerance is an operator's *intent* to stop retiring, not a
+        // suspect feed; saying so keeps them from chasing a truncation that
+        // does not exist. The reason stays `deletion_volume` either way —
+        // the outcome is identical, and the configured ratio sits beside it
+        // in the run detail.
+        if max_stale_deletion_ratio == 0.0 {
+            tracing::warn!(
+                stale_nets,
+                total_nets,
+                stale_asns,
+                total_asns,
+                "delegation sweep disabled by configuration (max_stale_deletion_ratio = 0)"
+            );
+        } else {
+            tracing::warn!(
+                stale_nets,
+                total_nets,
+                stale_asns,
+                total_asns,
+                tolerance = max_stale_deletion_ratio,
+                "delegation sweep skipped: deletion volume above tolerance"
+            );
+        }
         return Ok(SweepOutcome::Skipped(SkipReason::DeletionVolume));
     }
 
@@ -485,10 +530,24 @@ fn is_backwards(serial: &str, stored_max: Option<i64>) -> bool {
     }
 }
 
-/// Whether `stale` is more than [`MAX_STALE_DELETION_RATIO`] of `total`.
-/// An empty table is never over tolerance (there is nothing to delete).
-fn over_tolerance(stale: i64, total: i64) -> bool {
-    total > 0 && (stale as f64 / total as f64) > MAX_STALE_DELETION_RATIO
+/// Whether `stale` is more than `max_ratio` of `total`. An empty table is
+/// never over tolerance (there is nothing to delete).
+///
+/// Only a sane fraction may widen the guard. `NaN`, a negative, and anything
+/// above `1.0` (including `+inf`) all fail **safe** by tripping it:
+/// `x > NaN` is always false, and a stale share above `1.0` is unreachable
+/// (`count_stale` and the total scan the same table with no divergent
+/// predicate, so `stale <= total`), so either would otherwise leave the
+/// final comparison permanently false — the guard *disabled*, which is the
+/// opposite of what a tolerance is for.
+fn over_tolerance(stale: i64, total: i64, max_ratio: f64) -> bool {
+    if total <= 0 {
+        return false;
+    }
+    if !(0.0..=1.0).contains(&max_ratio) {
+        return true;
+    }
+    stale as f64 / total as f64 > max_ratio
 }
 
 /// UPSERT the buffered rows in one transaction and fold the counts into `stats`.
@@ -569,23 +628,88 @@ mod tests {
     }
 
     #[test]
-    fn over_tolerance_tracks_the_configured_share() {
-        // GIVEN the 5% tolerance
+    fn over_tolerance_tracks_the_supplied_share() {
+        // GIVEN a 5% tolerance
         // WHEN stale rows are at or below it
         // THEN the volume guard stays down
-        assert!(!over_tolerance(0, 100));
-        assert!(!over_tolerance(5, 100));
+        assert!(!over_tolerance(0, 100, 0.05));
+        assert!(!over_tolerance(5, 100, 0.05));
         // AND above it, the guard trips
-        assert!(over_tolerance(6, 100));
-        assert!(over_tolerance(95, 100));
+        assert!(over_tolerance(6, 100, 0.05));
+        assert!(over_tolerance(95, 100, 0.05));
+    }
+
+    #[test]
+    fn the_tolerance_is_the_parameter_not_a_constant() {
+        // GIVEN the same numbers and a different tolerance
+        // WHEN the share is re-evaluated
+        // THEN the guard follows the supplied value, so the CLI flag really
+        // does move the line
+        assert!(over_tolerance(20, 100, 0.05));
+        assert!(!over_tolerance(20, 100, 0.25));
+        assert!(over_tolerance(21, 100, 0.2));
+    }
+
+    #[test]
+    fn a_zero_tolerance_retires_nothing() {
+        // GIVEN a tolerance of zero — the "disable the sweep" setting
+        // WHEN any row at all is stale
+        // THEN the guard trips, so nothing gets deleted
+        assert!(over_tolerance(1, 100, 0.0));
+        assert!(over_tolerance(100, 100, 0.0));
+        // AND with nothing stale there is nothing to trip on
+        assert!(!over_tolerance(0, 100, 0.0));
+    }
+
+    #[test]
+    fn a_full_tolerance_removes_the_volume_guard() {
+        // GIVEN a tolerance of one: the whole table may go
+        // WHEN the whole table is stale
+        // THEN the volume guard no longer trips (the other guards still apply)
+        assert!(!over_tolerance(100, 100, 1.0));
+        assert!(!over_tolerance(99, 100, 1.0));
     }
 
     #[test]
     fn an_empty_table_is_never_over_tolerance() {
         // GIVEN nothing stored, the division would be undefined
-        // WHEN the guard is asked about it
+        // WHEN the guard is asked about it under any tolerance
         // THEN it reports no risk (there is nothing to delete)
-        assert!(!over_tolerance(0, 0));
+        assert!(!over_tolerance(0, 0, 0.05));
+        assert!(!over_tolerance(0, 0, 0.0));
+    }
+
+    #[test]
+    fn an_insan_tolerance_fails_safe_by_deleting_nothing() {
+        // GIVEN a tolerance that is not a usable fraction
+        // WHEN the guard is asked about a fully stale table
+        // THEN it trips: `x > NaN` is always false and a share above 1.0 is
+        // unreachable, so either would silently *disable* the guard
+        assert!(over_tolerance(100, 100, f64::NAN));
+        assert!(over_tolerance(100, 100, -0.5));
+        assert!(over_tolerance(100, 100, f64::NEG_INFINITY));
+        // AND the upper side fails safe too — `> 1.0` is not "a very
+        // generous tolerance", it is a guard that can never trip
+        assert!(over_tolerance(100, 100, 1.000_001));
+        assert!(over_tolerance(100, 100, 1.5));
+        assert!(over_tolerance(1, 100, 1.5));
+        assert!(over_tolerance(100, 100, f64::INFINITY));
+        // AND an empty table is still nothing to delete
+        assert!(!over_tolerance(0, 0, f64::NAN));
+        assert!(!over_tolerance(0, 0, 1.5));
+    }
+
+    #[test]
+    fn the_in_band_endpoints_still_behave_as_documented() {
+        // GIVEN the fix widened the sanity check to the closed unit interval
+        // WHEN the intended endpoints are re-checked
+        // THEN neither one changed behaviour: 1.0 stays untrippable and 0.0
+        // stays maximally strict, only values *outside* the interval moved
+        assert!(!over_tolerance(100, 100, 1.0));
+        assert!(!over_tolerance(0, 100, 0.0));
+        assert!(over_tolerance(1, 100, 0.0));
+        // AND -0.0 is just zero: any stale row trips
+        assert!(over_tolerance(1, 100, -0.0));
     }
 
     #[test]
