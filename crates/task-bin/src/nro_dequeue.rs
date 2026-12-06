@@ -147,6 +147,9 @@ pub struct DequeueStats {
     pub geofeed_not_applicable: usize,
     /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
     pub geofeeds_invalid: usize,
+    /// Persisted lines that needed a recoverable-error repair to pass strict
+    /// RFC 8805 validation (a subset of [`Self::geofeed_rows`]).
+    pub geofeed_lines_recovered: usize,
     /// Downloaded geofeed files that carried a well-formed RFC 9632 RPKI
     /// signature (stored on the result row).
     pub geofeeds_signed: usize,
@@ -288,6 +291,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.geofeed_overclaimed += o.geofeed_overclaimed;
         self.geofeed_not_applicable += o.geofeed_not_applicable;
         self.geofeeds_invalid += o.geofeeds_invalid;
+        self.geofeed_lines_recovered += o.geofeed_lines_recovered;
         self.geofeeds_signed += o.geofeeds_signed;
         self.sig_contained += o.sig_contained;
         self.sig_partially_overclaimed += o.sig_partially_overclaimed;
@@ -1440,8 +1444,10 @@ async fn process_item(
         match validate_geofeed(&bytes) {
             Ok(mut report) => {
                 log_geofeed_failures(href, addr, &report);
+                log_geofeed_recoveries(href, addr, &report);
                 if report.is_geofeed() {
                     stats.geofeeds += 1;
+                    stats.geofeed_lines_recovered += report.recovered_entries;
                     csv = Some(bytes.to_vec());
                     // Take the file-level signature before consuming
                     // `report.entries` (which moves out of `report`). Its range
@@ -1475,6 +1481,7 @@ async fn process_item(
                             city: non_empty(e.city),
                             postal_code: non_empty(e.postal_code),
                             line_number: e.line as i64,
+                            repaired: e.repaired,
                         });
                     }
                 } else {
@@ -1608,6 +1615,32 @@ fn log_geofeed_failures(href: &str, addr: IpAddr, report: &GeofeedReport) {
             %addr,
             logged = report.failures.len(),
             "additional geofeed field failures suppressed"
+        );
+    }
+}
+
+/// Log each recoverable-error repair as a warning: the line was accepted, but
+/// only because the validator repaired a typo the publisher should know
+/// about. Like the failure log, the report's recovery list is already bounded
+/// by the validator, and a trailing summary records any suppression.
+fn log_geofeed_recoveries(href: &str, addr: IpAddr, report: &GeofeedReport) {
+    for recovery in &report.recoveries {
+        tracing::warn!(
+            %href,
+            %addr,
+            line = recovery.line,
+            kind = %recovery.kind,
+            from = %recovery.from,
+            to = %recovery.to,
+            "geofeed line repaired and accepted"
+        );
+    }
+    if report.recoveries_truncated {
+        tracing::warn!(
+            %href,
+            %addr,
+            logged = report.recoveries.len(),
+            "additional geofeed line repairs suppressed"
         );
     }
 }

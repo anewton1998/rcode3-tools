@@ -23,6 +23,7 @@ fn entry_with_claim(prefix: &str, line: i64, claim: GeofeedClaim) -> NewGeofeedE
         city: None,
         postal_code: None,
         line_number: line,
+        repaired: false,
     }
 }
 
@@ -41,6 +42,7 @@ fn entry_with_claims(
         city: None,
         postal_code: None,
         line_number: line,
+        repaired: false,
     }
 }
 
@@ -57,6 +59,7 @@ fn entry_country(prefix: &str, line: i64, country: Option<&str>) -> NewGeofeedEn
         city: None,
         postal_code: None,
         line_number: line,
+        repaired: false,
     }
 }
 
@@ -350,6 +353,7 @@ async fn large_batch_preserves_positional_alignment() {
                 None
             },
             line_number: i + 1,
+            repaired: false,
         })
         .collect();
     // WHEN the batch is stored
@@ -1193,6 +1197,29 @@ async fn replace_entries_stores_alpha2code_uppercase() {
             None,
         ]
     );
+}
+
+#[tokio::test]
+async fn repaired_flag_round_trips() {
+    // GIVEN one repaired line and one strict-valid line
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let mut repaired = entry("198.51.100.0/24", 1);
+    repaired.repaired = true;
+    store(&ctx, addr, &[repaired, entry("198.51.101.0/24", 2)]).await;
+    // WHEN reading each line's own /24 back (`prefix >>= $q` matches the
+    // equal network)
+    let mut flags: Vec<(i64, bool)> = Vec::new();
+    for cidr in ["198.51.100.0/24", "198.51.101.0/24"] {
+        let rows = geofeed::find_containing(&ctx.db, cidr.parse().unwrap())
+            .await
+            .expect("find");
+        flags.extend(rows.iter().map(|r| (r.line_number, r.repaired)));
+    }
+    // THEN the repaired line reads back repaired and the strict one does not
+    flags.sort();
+    assert_eq!(flags, vec![(1, true), (2, false)]);
 }
 
 #[tokio::test]

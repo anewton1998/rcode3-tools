@@ -58,6 +58,7 @@ async fn attach_entries(db: &db::Db, addr: IpAddr, n: u64) {
             city: None,
             postal_code: None,
             line_number: i as i64 + 1,
+            repaired: false,
         })
         .collect();
     geofeed::replace_entries(&mut tx, addr, &entries)

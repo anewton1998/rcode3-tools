@@ -193,6 +193,10 @@ pub struct NewGeofeedEntry {
     pub postal_code: Option<String>,
     /// 1-based line number within the source feed.
     pub line_number: i64,
+    /// Whether the line needed a recoverable-error repair to pass strict
+    /// RFC 8805 validation (see the validator's `RecoveryKind`). The geo
+    /// fields carry the repaired values.
+    pub repaired: bool,
 }
 
 /// A persisted geofeed entry row (public read shape).
@@ -218,6 +222,8 @@ pub struct GeofeedEntryRow {
     pub postal_code: Option<String>,
     /// Source line number.
     pub line_number: i64,
+    /// Whether the line was accepted only after a recoverable-error repair.
+    pub repaired: bool,
 }
 
 /// Private decode row: `rdap_result_address` arrives as `IpNet` (the `inet`
@@ -234,6 +240,7 @@ struct EntryRow {
     city: Option<String>,
     postal_code: Option<String>,
     line_number: i64,
+    repaired: bool,
 }
 
 impl EntryRow {
@@ -249,6 +256,7 @@ impl EntryRow {
             city: self.city,
             postal_code: self.postal_code,
             line_number: self.line_number,
+            repaired: self.repaired,
         }
     }
 }
@@ -694,13 +702,14 @@ pub async fn replace_entries(
     let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
     let postal: Vec<Option<String>> = entries.iter().map(|e| e.postal_code.clone()).collect();
     let lines: Vec<i64> = entries.iter().map(|e| e.line_number).collect();
+    let repaired: Vec<bool> = entries.iter().map(|e| e.repaired).collect();
 
     let res = sqlx::query(
         "INSERT INTO geofeed_entries
-             (rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number)
-         SELECT $1, v.prefix, v.claim, v.sig_claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number
-         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::geofeed_claim[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[])
-             AS v(prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number)",
+             (rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)
+         SELECT $1, v.prefix, v.claim, v.sig_claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number, v.repaired
+         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::geofeed_claim[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::boolean[])
+             AS v(prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)",
     )
     .bind(addr)
     .bind(&prefixes)
@@ -711,6 +720,7 @@ pub async fn replace_entries(
     .bind(&city)
     .bind(&postal)
     .bind(&lines)
+    .bind(&repaired)
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected())
@@ -725,7 +735,7 @@ pub async fn replace_entries(
 /// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRow>> {
     let rows = sqlx::query_as::<_, EntryRow>(
-        "SELECT id, rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number
+        "SELECT id, rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired
          FROM geofeed_entries
          WHERE prefix >>= $1",
     )

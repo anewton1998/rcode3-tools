@@ -706,6 +706,7 @@ fn stats_detail(
         "geofeed_overclaimed": stats.geofeed_overclaimed,
         "geofeed_not_applicable": stats.geofeed_not_applicable,
         "geofeeds_invalid": stats.geofeeds_invalid,
+        "geofeed_lines_recovered": stats.geofeed_lines_recovered,
         "geofeeds_signed": stats.geofeeds_signed,
         "sig_contained": stats.sig_contained,
         "sig_partially_overclaimed": stats.sig_partially_overclaimed,

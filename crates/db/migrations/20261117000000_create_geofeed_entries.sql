@@ -50,6 +50,13 @@
 -- pipeline, whose validator rejects non-ASCII first, but a caller of the public
 -- `replace_entries` should validate before calling.
 
+-- `repaired` marks a line that failed strict RFC 8805 validation but was
+-- accepted after a recoverable-error repair by the validator: a `_` used for
+-- `-` in the region, a bare two-letter subdivision prefixed with the line's
+-- own country, a region duplicating the country dropped, or a whole-line
+-- quote stripped. The stored geo fields hold the *repaired* values; the raw
+-- feed bytes remain on `rdap_results.geofeed_csv` for audit.
+
 -- The `geofeed_claim` enum this table uses is created in the preceding migration
 -- (20261116), which is the first one to need it.
 
@@ -64,6 +71,7 @@ CREATE TABLE geofeed_entries (
     city                text,
     postal_code         text,
     line_number         bigint      NOT NULL,
+    repaired            boolean     NOT NULL DEFAULT false,
     created_at          timestamptz NOT NULL DEFAULT now()
 );
 

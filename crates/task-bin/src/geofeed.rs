@@ -38,6 +38,31 @@
 //! A line is a *valid entry* only when every validated field passes. The file
 //! is a geofeed iff it has at least one valid entry ([`GeofeedReport::is_geofeed`]).
 //!
+//! ## Recoverable errors
+//!
+//! Many feeds fail the strict rules on typos whose intent is unambiguous. A
+//! line that fails strict validation gets one **repair pass** ([`recover_fields`]);
+//! if the repaired line then passes the *same* strict rules, it is accepted as
+//! a **recovered** entry — counted in [`GeofeedReport::recovered_entries`]
+//! (a subset of `valid_entries`) and recorded in
+//! [`GeofeedReport::recoveries`] rather than in `failures`. The repaired
+//! values are what get stored; the raw feed bytes stay on the result row for
+//! audit. The repairs, in pipeline order:
+//!
+//! - **Whole-line dequote**: the row was wrapped in quotes as one CSV field
+//!   (a spreadsheet-export artifact); the unescaped row string is re-parsed
+//!   as CSV, recovering the individual fields.
+//! - **Region `_` for `-`**: `US_CA` → `US-CA`.
+//! - **Bare subdivision region**: a two-letter region with a present, valid
+//!   country is prefixed with it: `CA` under `US` → `US-CA`.
+//! - **Region duplicates the country**: `US` under `US` is dropped (empty
+//!   region) rather than fabricating the nonexistent `US-US` subdivision.
+//!
+//! Repairs compose (a dequoted line can also get its region fixed), but a
+//! partial repair is never reported: if any unrecoverable failure remains
+//! (e.g. a bad prefix), the line is dropped with its **original** failures,
+//! exactly as if no repair had been tried.
+//!
 //! Design notes:
 //! - The module is pure: it never logs. It returns [`FieldFailure`] records so
 //!   the caller decides how loudly to complain, keeping this offline-testable.
@@ -60,6 +85,10 @@ const VALUE_SAMPLE_LIMIT: usize = 120;
 /// growth. When exceeded, [`GeofeedReport::failures_truncated`] is set and the
 /// caller's log summary reports that more were dropped.
 const MAX_TRACKED_FAILURES: usize = 20;
+
+/// Cap on the number of [`LineRecovery`]s retained in a report, mirroring
+/// [`MAX_TRACKED_FAILURES`]'s defence against unbounded growth.
+const MAX_TRACKED_RECOVERIES: usize = 20;
 
 /// Opening marker of the RFC 9632 RPKI signature block, as it appears after the
 /// leading `#` and whitespace are stripped (`# RPKI Signature: <start> - <end>`).
@@ -90,6 +119,52 @@ pub struct FieldFailure {
     pub value: String,
 }
 
+/// The kind of repair that turned a line failing strict RFC 8805 validation
+/// into an accepted entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecoveryKind {
+    /// The whole line was wrapped in quotes (`"1.2.3.0/24,US,..."`), which
+    /// CSV parses as one field; the outer quotes were stripped and the line
+    /// re-parsed.
+    LineDequoted,
+    /// The region used `_` where `-` belongs (`US_CA` → `US-CA`).
+    RegionUnderscoreSeparator,
+    /// The region was a bare two-letter subdivision code; it was prefixed
+    /// with the line's own country code (`CA` under `US` → `US-CA`).
+    RegionCountryPrefixed,
+    /// The region equalled the line's country code (`US` under `US`); it was
+    /// dropped rather than fabricating the nonexistent `US-US` subdivision.
+    RegionDroppedAsCountryDuplicate,
+}
+
+impl std::fmt::Display for RecoveryKind {
+    /// Stable snake_case name for logs and counters.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            Self::LineDequoted => "line_dequoted",
+            Self::RegionUnderscoreSeparator => "region_underscore_separator",
+            Self::RegionCountryPrefixed => "region_country_prefixed",
+            Self::RegionDroppedAsCountryDuplicate => "region_dropped_as_country_duplicate",
+        };
+        f.write_str(name)
+    }
+}
+
+/// A repair applied to a line that failed strict validation but was accepted
+/// afterwards. Records what changed so the caller can log it and the raw
+/// bytes stay auditable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineRecovery {
+    /// 1-based line number within the feed.
+    pub line: usize,
+    /// What was repaired.
+    pub kind: RecoveryKind,
+    /// The offending raw value, truncated to [`VALUE_SAMPLE_LIMIT`] chars.
+    pub from: String,
+    /// The repaired value, truncated to [`VALUE_SAMPLE_LIMIT`] chars.
+    pub to: String,
+}
+
 /// A valid geofeed line, parsed for persistence.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidEntry {
@@ -99,12 +174,15 @@ pub struct ValidEntry {
     pub prefix: IpNet,
     /// Country-code field (field 1), as written.
     pub alpha2code: String,
-    /// Region field (field 2), as written.
+    /// Region field (field 2), as written (repaired if [`Self::repaired`]).
     pub region: String,
     /// City field (field 3), as written.
     pub city: String,
     /// Postal-code field (field 4), as written.
     pub postal_code: String,
+    /// Whether the line needed a recoverable-error repair to be accepted
+    /// (see [`RecoveryKind`]). Strict-valid lines are `false`.
+    pub repaired: bool,
 }
 
 /// The RFC 9632 §5 RPKI authenticator extracted from a geofeed's trailing
@@ -136,18 +214,32 @@ pub struct RpkiSignature {
 /// Outcome of validating a geofeed's bytes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GeofeedReport {
-    /// Lines that parsed and whose validated fields all passed.
+    /// Lines that parsed and whose validated fields all passed, including
+    /// those accepted after a recoverable-error repair (see
+    /// [`Self::recovered_entries`]).
     pub valid_entries: usize,
-    /// Lines that were neither blank nor comment but failed validation.
+    /// Lines that were neither blank nor comment but failed validation and
+    /// could not be repaired.
     pub invalid_entries: usize,
     /// The valid lines, parsed for persistence (in file order).
     pub entries: Vec<ValidEntry>,
+    /// The subset of `valid_entries` that needed a repair to pass the strict
+    /// rules. The repaired values are what `entries` carries.
+    pub recovered_entries: usize,
     /// Field-level failures encountered, in file order, capped at
-    /// [`MAX_TRACKED_FAILURES`].
+    /// [`MAX_TRACKED_FAILURES`]. Recorded only for dropped lines — a
+    /// recovered line's original failure surfaces as a [`LineRecovery`]
+    /// instead.
     pub failures: Vec<FieldFailure>,
     /// `true` if more failures occurred than [`MAX_TRACKED_FAILURES`] (so
     /// `failures` is a truncated view).
     pub failures_truncated: bool,
+    /// The repairs applied to accepted lines, in file order, capped at
+    /// [`MAX_TRACKED_RECOVERIES`].
+    pub recoveries: Vec<LineRecovery>,
+    /// `true` if more repairs occurred than [`MAX_TRACKED_RECOVERIES`] (so
+    /// `recoveries` is a truncated view).
+    pub recoveries_truncated: bool,
     /// The RFC 9632 RPKI signature extracted from the trailing comment block,
     /// if the feed carried a well-formed one.
     pub signature: Option<RpkiSignature>,
@@ -157,7 +249,9 @@ impl GeofeedReport {
     /// Whether the bytes constitute a geofeed file: at least one valid entry.
     ///
     /// A file with zero valid entries (empty, only comments, or every line
-    /// malformed) is *not* a geofeed and must not be stored.
+    /// malformed) is *not* a geofeed and must not be stored. Recovered lines
+    /// count, so a feed whose every line carries only repairable typos is
+    /// still a geofeed.
     pub fn is_geofeed(&self) -> bool {
         self.valid_entries > 0
     }
@@ -169,6 +263,16 @@ impl GeofeedReport {
             self.failures.push(failure);
         } else {
             self.failures_truncated = true;
+        }
+    }
+
+    /// Record a line repair, bounding retained recoveries at
+    /// [`MAX_TRACKED_RECOVERIES`] and flagging truncation beyond that.
+    fn record_recovery(&mut self, recovery: LineRecovery) {
+        if self.recoveries.len() < MAX_TRACKED_RECOVERIES {
+            self.recoveries.push(recovery);
+        } else {
+            self.recoveries_truncated = true;
         }
     }
 }
@@ -204,7 +308,7 @@ pub fn validate_geofeed(bytes: &[u8]) -> Result<GeofeedReport, GeofeedError> {
             continue;
         }
         match parse_csv_line(content) {
-            Some(fields) => validate_entry(line, &fields, &mut report),
+            Some(fields) => validate_entry(line, content, &fields, &mut report),
             // A line that won't even CSV-parse has no usable prefix field.
             None => {
                 report.invalid_entries += 1;
@@ -316,19 +420,56 @@ pub(crate) fn same_family_ordered(start: IpAddr, end: IpAddr) -> bool {
     start.is_ipv4() == end.is_ipv4() && start <= end
 }
 
-/// Validate one CSV record against the RFC 8805 field rules, folding the result
-/// into `report`.
-fn validate_entry(line: usize, fields: &[String], report: &mut GeofeedReport) {
+/// Validate one CSV record, folding the result into `report`.
+///
+/// Strict first; on failure a repair pass tries the known recoverable errors
+/// (see [`recover_fields`]). A repaired line is accepted only when it passes
+/// the *same* strict rules, and is counted in
+/// [`GeofeedReport::recovered_entries`] with its repairs recorded. A line
+/// that cannot be fully repaired is recorded with its **original** failures
+/// — a partial repair is never reported, since the line is dropped anyway.
+fn validate_entry(line: usize, content: &str, fields: &[String], report: &mut GeofeedReport) {
+    match check_strict(line, fields) {
+        Ok(entry) => {
+            report.valid_entries += 1;
+            report.entries.push(entry);
+        }
+        Err(original) => {
+            if let Some((repaired, repairs)) = recover_fields(line, content, fields)
+                && let Ok(mut entry) = check_strict(line, &repaired)
+            {
+                entry.repaired = true;
+                report.valid_entries += 1;
+                report.recovered_entries += 1;
+                for recovery in repairs {
+                    report.record_recovery(recovery);
+                }
+                report.entries.push(entry);
+                return;
+            }
+            report.invalid_entries += 1;
+            for failure in original {
+                report.record_failure(failure);
+            }
+        }
+    }
+}
+
+/// Run the strict RFC 8805 field rules over one CSV record.
+///
+/// `Ok(ValidEntry)` when every validated field passes; `Err(failures)` with
+/// the per-field failures otherwise. Nothing is recorded here — the caller
+/// decides whether the failures are final or feed a recovery attempt.
+fn check_strict(line: usize, fields: &[String]) -> Result<ValidEntry, Vec<FieldFailure>> {
     let field = |i: usize| fields.get(i).map(String::as_str).unwrap_or("");
-    let mut valid = true;
+    let mut failures = Vec::new();
 
     // Field 0: ip_prefix — REQUIRED. A `/` means CIDR (parse as a network),
     // otherwise a bare address (parse as a host address), per RFC 8805 §2.1.1.1.
     let prefix = field(0);
     let prefix_net = parse_prefix(prefix);
     if prefix_net.is_none() {
-        valid = false;
-        report.record_failure(FieldFailure {
+        failures.push(FieldFailure {
             line,
             field: "ip_prefix",
             value: sample(prefix),
@@ -338,8 +479,7 @@ fn validate_entry(line: usize, fields: &[String], report: &mut GeofeedReport) {
     // Field 1: alpha2code — optional, but if present must be two ASCII letters.
     let alpha2 = field(1);
     if !alpha2.is_empty() && !is_valid_alpha2(alpha2) {
-        valid = false;
-        report.record_failure(FieldFailure {
+        failures.push(FieldFailure {
             line,
             field: "alpha2code",
             value: sample(alpha2),
@@ -349,29 +489,141 @@ fn validate_entry(line: usize, fields: &[String], report: &mut GeofeedReport) {
     // Field 2: region — optional, but if present must look like ISO 3166-2.
     let region = field(2);
     if !region.is_empty() && !is_valid_region(region) {
-        valid = false;
-        report.record_failure(FieldFailure {
+        failures.push(FieldFailure {
             line,
             field: "region",
             value: sample(region),
         });
     }
 
-    if valid {
-        report.valid_entries += 1;
-        // `valid` implies the prefix parsed, so the expect is an invariant, not
-        // a runtime check.
-        report.entries.push(ValidEntry {
-            line,
-            prefix: prefix_net.expect("validated prefix parses"),
-            alpha2code: alpha2.to_string(),
-            region: region.to_string(),
-            city: field(3).to_string(),
-            postal_code: field(4).to_string(),
-        });
-    } else {
-        report.invalid_entries += 1;
+    if !failures.is_empty() {
+        return Err(failures);
     }
+    Ok(ValidEntry {
+        line,
+        // No failures implies the prefix parsed, so the expect is an
+        // invariant, not a runtime check.
+        prefix: prefix_net.expect("validated prefix parses"),
+        alpha2code: alpha2.to_string(),
+        region: region.to_string(),
+        city: field(3).to_string(),
+        postal_code: field(4).to_string(),
+        repaired: false,
+    })
+}
+
+/// Attempt the known recoverable repairs on a line that failed strict
+/// validation.
+///
+/// Repairs are applied in order — whole-line dequote first (a parse-level
+/// repair that can expose the fields the field-level repairs need), then the
+/// region repairs — and compose: a dequoted line may also get its region
+/// fixed. Returns the repaired fields and the repairs applied, or `None` if
+/// no rule fired. The caller re-validates; a repair is honoured only when
+/// the repaired line passes the strict rules, so a speculative repair can
+/// never smuggle a bad line in.
+fn recover_fields(
+    line: usize,
+    content: &str,
+    fields: &[String],
+) -> Option<(Vec<String>, Vec<LineRecovery>)> {
+    let mut fields = fields.to_vec();
+    let mut repairs: Vec<LineRecovery> = Vec::new();
+
+    // 1. Whole-line dequote: a spreadsheet export may wrap the entire row
+    //    in quotes, which CSV parses as one field holding the whole line.
+    //    The first pass already unescaped that field's `""` into literal
+    //    quotes, so `fields[0]` is the original row string — re-parsing it
+    //    recovers the individual fields with their quoting intact.
+    if fields.len() == 1
+        && content.starts_with('"')
+        && content.ends_with('"')
+        && content.len() >= 2
+        && let Some(dequoted) = parse_csv_line(&fields[0])
+    {
+        repairs.push(LineRecovery {
+            line,
+            kind: RecoveryKind::LineDequoted,
+            from: sample(content),
+            to: sample(&fields[0]),
+        });
+        fields = dequoted;
+    }
+
+    // 2. Region repairs, on whatever fields the line now has.
+    let alpha2 = fields.get(1).map(String::as_str).unwrap_or("");
+    let region = fields.get(2).map(String::as_str).unwrap_or("");
+    if let Some((fixed, kind)) = repair_region(alpha2, region) {
+        repairs.push(LineRecovery {
+            line,
+            kind,
+            from: sample(region),
+            to: sample(&fixed),
+        });
+        // A fired region repair implies `region` was non-empty, which
+        // implies field 2 exists.
+        fields[2] = fixed;
+    }
+
+    if repairs.is_empty() {
+        None
+    } else {
+        Some((fields, repairs))
+    }
+}
+
+/// Try to repair a malformed region against the line's country code.
+///
+/// Rules (each producing a distinct [`RecoveryKind`]):
+/// - `_` used for `-`: `US_CA` → `US-CA` (all underscores replaced).
+/// - Bare two-letter subdivision with a present, valid country: `CA` under
+///   `US` → `US-CA`. The manufactured country segment is folded to the
+///   canonical uppercase the store applies to `alpha2code`; the subdivision
+///   stays as written.
+/// - Region equal to the country — directly (`US` under `US`) or after the
+///   underscore normalisation (`US_US` under `US`) — is dropped (empty)
+///   rather than fabricating the nonexistent `US-US` subdivision.
+///
+/// Returns `None` when the region is empty or already valid, or when no
+/// rule applies.
+fn repair_region(alpha2: &str, region: &str) -> Option<(String, RecoveryKind)> {
+    if region.is_empty() || is_valid_region(region) {
+        return None;
+    }
+    let has_alpha2 = is_valid_alpha2(alpha2);
+
+    // `_` used for `-`: normalise the separator, then re-check.
+    if region.contains('_') {
+        let fixed = region.replace('_', "-");
+        if is_valid_region(&fixed) {
+            // The normalised value must not be the forbidden `<CC>-<CC>`.
+            if has_alpha2 && is_country_duplicate(&fixed, alpha2) {
+                return Some((String::new(), RecoveryKind::RegionDroppedAsCountryDuplicate));
+            }
+            return Some((fixed, RecoveryKind::RegionUnderscoreSeparator));
+        }
+    }
+
+    // Bare two-letter subdivision with a present, valid country: prefix it.
+    if is_valid_alpha2(region) && has_alpha2 {
+        if region.eq_ignore_ascii_case(alpha2) {
+            return Some((String::new(), RecoveryKind::RegionDroppedAsCountryDuplicate));
+        }
+        return Some((
+            format!("{}-{region}", alpha2.to_ascii_uppercase()),
+            RecoveryKind::RegionCountryPrefixed,
+        ));
+    }
+
+    None
+}
+
+/// Whether `region`'s subdivision segment repeats the country code — the
+/// nonexistent `<CC>-<CC>` shape — compared case-insensitively.
+fn is_country_duplicate(region: &str, alpha2: &str) -> bool {
+    region
+        .split_once('-')
+        .is_some_and(|(_cc, sub)| sub.eq_ignore_ascii_case(alpha2))
 }
 
 /// Parse an RFC 8805 IP-prefix field into a network: a CIDR network when it
@@ -763,6 +1015,203 @@ mod tests {
         assert_eq!(space_for_dash.failures[0].field, "region");
         assert_eq!(padded_three_letter.invalid_entries, 1);
         assert_eq!(padded_three_letter.failures[0].field, "region");
+    }
+
+    // --- recoverable errors -------------------------------------------------
+
+    #[test]
+    fn region_underscore_is_recovered_to_dash() {
+        // GIVEN a line whose region uses `_` instead of `-`
+        let report = validate("192.0.2.1,US,US_CA,,\n");
+        // THEN the line is accepted as a recovered entry with the repaired
+        // region, and nothing is recorded as a failure
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.invalid_entries, 0);
+        assert!(report.failures.is_empty());
+        assert!(report.entries[0].repaired);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+        assert_eq!(report.recoveries[0].from, "US_CA");
+        assert_eq!(report.recoveries[0].to, "US-CA");
+    }
+
+    #[test]
+    fn bare_region_is_prefixed_with_the_line_country() {
+        // GIVEN a two-letter region with no country prefix but a present
+        // country
+        let report = validate("192.0.2.1,US,CA,,\n");
+        // THEN it is recovered as US-CA
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert!(report.entries[0].repaired);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionCountryPrefixed
+        );
+    }
+
+    #[test]
+    fn bare_region_without_country_is_not_recoverable() {
+        // GIVEN a two-letter region but no country to prefix it with
+        let report = validate("192.0.2.1,,CA,,\n");
+        // THEN the line stays invalid with the original region failure
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.recovered_entries, 0);
+        assert_eq!(report.failures[0].field, "region");
+        assert!(report.recoveries.is_empty());
+    }
+
+    #[test]
+    fn region_equal_to_country_is_dropped_not_fabricated() {
+        // GIVEN a region that just repeats the country code
+        let report = validate("192.0.2.1,US,US,,\n");
+        // THEN the region is dropped (empty) rather than stored as the
+        // nonexistent "US-US"
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionDroppedAsCountryDuplicate
+        );
+    }
+
+    #[test]
+    fn underscore_region_that_becomes_country_duplicate_is_dropped() {
+        // GIVEN a `_`-separated region whose subdivision repeats the country
+        let report = validate("192.0.2.1,US,US_US,,\n");
+        // THEN the underscore normalisation must not fabricate "US-US" — the
+        // duplicate check catches it and the region is dropped
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionDroppedAsCountryDuplicate
+        );
+    }
+
+    #[test]
+    fn prefixed_region_folds_the_country_segment_to_uppercase() {
+        // GIVEN a lowercase country and a bare lowercase subdivision
+        let report = validate("192.0.2.1,us,ca,,\n");
+        // THEN the manufactured country segment is folded to the canonical
+        // uppercase the store applies to alpha2code, while the subdivision
+        // stays as written
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-ca");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionCountryPrefixed
+        );
+    }
+
+    #[test]
+    fn whole_line_quoted_is_dequoted_and_recovered() {
+        // GIVEN a spreadsheet export that wrapped the entire row in quotes
+        let report = validate("\"192.0.2.1,US,US-CA,Somewhere,12345\"\n");
+        // THEN the line dequotes into its five fields and is recovered
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        let e = &report.entries[0];
+        assert!(e.repaired);
+        assert_eq!(e.prefix, "192.0.2.1/32".parse::<IpNet>().unwrap());
+        assert_eq!(e.alpha2code, "US");
+        assert_eq!(e.city, "Somewhere");
+        assert_eq!(e.postal_code, "12345");
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::LineDequoted);
+    }
+
+    #[test]
+    fn dequoted_line_keeps_inner_escaped_quotes() {
+        // GIVEN a whole-line-quoted row whose city carries an escaped quote
+        let report = validate("\"192.0.2.1,US,,abc\"\"def,12345\"\n");
+        // THEN the second CSV pass unescapes `""` into a literal quote
+        // (stripping the outer quotes from the raw line, not from the
+        // already-unescaped field value, is what keeps this correct)
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].city, "abc\"def");
+    }
+
+    #[test]
+    fn dequote_and_region_repair_compose() {
+        // GIVEN a whole-line-quoted row whose region also uses `_`
+        let report = validate("\"192.0.2.1,US,US_CA,Somewhere,\"\n");
+        // THEN both repairs apply and the line is recovered once
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(report.recoveries.len(), 2);
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::LineDequoted);
+        assert_eq!(
+            report.recoveries[1].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+    }
+
+    #[test]
+    fn dequote_that_does_not_fix_the_line_is_not_reported_as_recovered() {
+        // GIVEN a whole-line-quoted row whose prefix is still garbage inside
+        let report = validate("\"not-an-ip,US,,,\"");
+        // THEN the line is dropped with the original ip_prefix failure and
+        // no recovery is recorded
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.recovered_entries, 0);
+        assert!(report.recoveries.is_empty());
+        assert_eq!(report.failures[0].field, "ip_prefix");
+    }
+
+    #[test]
+    fn unrecoverable_line_with_repairable_region_keeps_original_failures() {
+        // GIVEN a line with a bad prefix AND a repairable region
+        let report = validate("bogus,US,US_CA,,\n");
+        // THEN the line is dropped and the original failures are recorded —
+        // the region repair is not reported for a dropped line
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.recovered_entries, 0);
+        assert!(report.recoveries.is_empty());
+        assert_eq!(report.failures.len(), 2);
+        assert_eq!(report.failures[0].field, "ip_prefix");
+        assert_eq!(report.failures[1].field, "region");
+    }
+
+    #[test]
+    fn recovered_only_feed_is_still_a_geofeed() {
+        // GIVEN a feed whose only entry needs repair
+        let report = validate("192.0.2.1,US,US_CA,,\n");
+        // THEN the file is still a geofeed
+        assert!(report.is_geofeed());
+    }
+
+    #[test]
+    fn mixed_strict_and_recovered_lines_are_counted_apart() {
+        // GIVEN one strict-valid line and one recovered line
+        let report = validate("192.0.2.1,US,US-CA,,\n192.0.2.2,US,US_CA,,\n");
+        // THEN valid counts both, recovered counts only the repaired one
+        assert_eq!(report.valid_entries, 2);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.invalid_entries, 0);
+        assert!(!report.entries[0].repaired);
+        assert!(report.entries[1].repaired);
+    }
+
+    #[test]
+    fn recovery_list_is_capped_and_flagged() {
+        // GIVEN more recovered lines than MAX_TRACKED_RECOVERIES
+        let many = "192.0.2.1,US,US_CA,,\n".repeat(MAX_TRACKED_RECOVERIES + 5);
+        let report = validate(&many);
+        // THEN retained recoveries stop at the cap and truncation is flagged
+        assert_eq!(report.recoveries.len(), MAX_TRACKED_RECOVERIES);
+        assert!(report.recoveries_truncated);
+        // AND every line was still counted recovered
+        assert_eq!(report.recovered_entries, MAX_TRACKED_RECOVERIES + 5);
     }
 
     #[test]
