@@ -567,9 +567,11 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         store_failed = total.store_failed,
         stale_results_deleted = total.stale_results_deleted,
         stale_entries_cascaded = total.stale_entries_cascaded,
-        stale_errors_deleted = total.stale_errors_deleted,
+        stale_geofeed_errors_deleted = total.stale_geofeed_errors_deleted,
+        stale_rdap_errors_deleted = total.stale_rdap_errors_deleted,
         stale_sweep_skips = total.stale_sweep_skips,
         geofeed_error_rows = total.geofeed_error_rows,
+        rdap_error_rows = total.rdap_error_rows,
         "dequeue complete (all workers)"
     );
 
@@ -731,9 +733,11 @@ fn stats_detail(
         "store_failed": stats.store_failed,
         "stale_results_deleted": stats.stale_results_deleted,
         "stale_entries_cascaded": stats.stale_entries_cascaded,
-        "stale_errors_deleted": stats.stale_errors_deleted,
+        "stale_geofeed_errors_deleted": stats.stale_geofeed_errors_deleted,
+        "stale_rdap_errors_deleted": stats.stale_rdap_errors_deleted,
         "stale_sweep_skips": stats.stale_sweep_skips,
         "geofeed_error_rows": stats.geofeed_error_rows,
+        "rdap_error_rows": stats.rdap_error_rows,
         "dry_run": dry_run,
     })
     .to_string()
@@ -1081,6 +1085,8 @@ mod tests {
         let stats = DequeueStats {
             stale_results_deleted: 7,
             stale_entries_cascaded: 21,
+            stale_geofeed_errors_deleted: 3,
+            stale_rdap_errors_deleted: 5,
             stale_sweep_skips: 2,
             ..Default::default()
         };
@@ -1095,6 +1101,8 @@ mod tests {
         // THEN each sweep counter is reported under its own key
         assert_eq!(detail["stale_results_deleted"], 7);
         assert_eq!(detail["stale_entries_cascaded"], 21);
+        assert_eq!(detail["stale_geofeed_errors_deleted"], 3);
+        assert_eq!(detail["stale_rdap_errors_deleted"], 5);
         assert_eq!(detail["stale_sweep_skips"], 2);
     }
 

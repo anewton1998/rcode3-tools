@@ -106,12 +106,14 @@ use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use db::geofeed_errors::{self, GeofeedErrorKind, GeofeedErrorSeverity, NewGeofeedError};
+use db::rdap_errors::{self, NewRdapError, RdapErrorKind, RdapErrorSeverity};
 use db::{Db, geofeed, metrics, queue, results, results::Registry, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::RdapClientError;
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
 use icann_rdap_common::prelude::RdapResponse;
+use ipnet::IpNet;
 use thiserror::Error;
 
 use crate::geofeed::{GeofeedReport, same_family_ordered, validate_geofeed};
@@ -167,6 +169,12 @@ pub struct DequeueStats {
     /// Counted on every write path, including the fetch-failure path whose
     /// item never reaches the result store.
     pub geofeed_error_rows: usize,
+    /// `rdap_errors` rows persisted by this pass: RDAP-query failures
+    /// (transport/bootstrap, bad status including 404, unparseable body).
+    ///
+    /// Counted on the failure paths (which never reach the result store)
+    /// and on the success path's clear (which inserts nothing).
+    pub rdap_error_rows: usize,
     /// Downloaded geofeed files that carried a well-formed RFC 9632 RPKI
     /// signature (stored on the result row).
     pub geofeeds_signed: usize,
@@ -231,7 +239,10 @@ pub struct DequeueStats {
     pub stale_entries_cascaded: u64,
     /// `geofeed_errors` rows deleted by those sweeps (on the errors' own
     /// staleness predicate, not by cascade).
-    pub stale_errors_deleted: u64,
+    pub stale_geofeed_errors_deleted: u64,
+    /// `rdap_errors` rows deleted by those sweeps (on the errors' own
+    /// staleness predicate, not by cascade).
+    pub stale_rdap_errors_deleted: u64,
     /// Drain-edge sweeps that stood down on a guard, or failed outright
     /// (the reason is on the log; the drain continues either way).
     pub stale_sweep_skips: usize,
@@ -313,6 +324,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.geofeeds_invalid += o.geofeeds_invalid;
         self.geofeed_lines_recovered += o.geofeed_lines_recovered;
         self.geofeed_error_rows += o.geofeed_error_rows;
+        self.rdap_error_rows += o.rdap_error_rows;
         self.geofeeds_signed += o.geofeeds_signed;
         self.sig_contained += o.sig_contained;
         self.sig_partially_overclaimed += o.sig_partially_overclaimed;
@@ -332,7 +344,8 @@ impl std::ops::AddAssign for DequeueStats {
         self.store_failed += o.store_failed;
         self.stale_results_deleted += o.stale_results_deleted;
         self.stale_entries_cascaded += o.stale_entries_cascaded;
-        self.stale_errors_deleted += o.stale_errors_deleted;
+        self.stale_geofeed_errors_deleted += o.stale_geofeed_errors_deleted;
+        self.stale_rdap_errors_deleted += o.stale_rdap_errors_deleted;
         self.stale_sweep_skips += o.stale_sweep_skips;
     }
 }
@@ -392,6 +405,60 @@ pub fn classify_line(line: &str) -> ItemKind {
             Err(_) => ItemKind::Skip,
         },
         _ => ItemKind::Skip,
+    }
+}
+
+/// The delegated network a payload record describes, as a start/end pair.
+///
+/// The dequeue queries only the record's start address (field 3), but the
+/// record also carries the block size: a **count** for `ipv4` (field 4), a
+/// **prefix length** for `ipv6`. This reconstructs the full delegated
+/// block's `[start, end]` so an RDAP-query failure can be attributed to
+/// the whole network rather than just the one address that was queried —
+/// giving the public lookup the same network-wide containment it has for
+/// geofeed errors (which hang under the RDAP *response* network).
+///
+/// Returns `None` when the record is not an IP record, field 4 is
+/// unparseable, or the computed end would overflow the address family —
+/// the caller then falls back to the degenerate one-address range.
+///
+/// The returned pair is always same-family and ordered (`start <= end`):
+/// the delegated block is one family, and `end` is `start` plus a
+/// non-negative span (or the CIDR broadcast, which is `>=` the network).
+fn delegated_range(line: &str) -> Option<(IpAddr, IpAddr)> {
+    let f: Vec<&str> = line.split('|').collect();
+    if f.len() < 5 {
+        return None;
+    }
+    match f[2] {
+        "ipv4" => {
+            let start: Ipv4Addr = f[3].parse().ok()?;
+            let count: u32 = f[4].parse().ok()?;
+            if count == 0 {
+                return None;
+            }
+            // Widen to u64 so `start + count - 1` cannot wrap a u32; a
+            // block that runs off the end of the v4 space is rejected
+            // rather than silently clamped.
+            let start_u = u64::from(u32::from(start));
+            let end_u = start_u.checked_add(u64::from(count) - 1)?;
+            if end_u > u64::from(u32::MAX) {
+                return None;
+            }
+            #[allow(clippy::cast_possible_truncation)] // guarded by the <= u32::MAX check above
+            let end = Ipv4Addr::from(end_u as u32);
+            Some((IpAddr::V4(start), IpAddr::V4(end)))
+        }
+        "ipv6" => {
+            let start: Ipv6Addr = f[3].parse().ok()?;
+            let prefix: u8 = f[4].parse().ok()?;
+            // `trunc()` clears any host bits so the stored start is the
+            // canonical network address; `broadcast()` is the block's last
+            // address, always `>=` the network.
+            let net = IpNet::new(IpAddr::V6(start), prefix).ok()?.trunc();
+            Some((net.network(), net.broadcast()))
+        }
+        _ => None,
     }
 }
 
@@ -781,11 +848,16 @@ pub async fn dequeue_all(
                         // Finish the current item: past the cancellable waits we let
                         // the (network-bounded) query + store run to completion,
                         // then the loop-top check breaks out.
+                        // The delegated block this record describes, so an
+                        // RDAP-query failure can be keyed to the whole
+                        // network rather than just the queried start address.
+                        let delegated = delegated_range(&job.payload);
                         match process_item(
                             db,
                             job.id,
                             addr,
                             registry,
+                            delegated,
                             client,
                             store,
                             geofeed_client,
@@ -1182,20 +1254,27 @@ async fn sweep_drained_registry(
             stale::SweepOutcome::Executed {
                 results_deleted,
                 entries_cascaded,
-                errors_deleted,
+                geofeed_errors_deleted,
+                rdap_errors_deleted,
             } => {
                 stats.stale_results_deleted += results_deleted;
                 stats.stale_entries_cascaded += entries_cascaded;
-                stats.stale_errors_deleted += errors_deleted;
+                stats.stale_geofeed_errors_deleted += geofeed_errors_deleted;
+                stats.stale_rdap_errors_deleted += rdap_errors_deleted;
                 // Only worth an info line when rows actually went; the
                 // nothing-was-stale no-op is the common case and would be
                 // pure noise at this point in every drain.
-                if results_deleted > 0 || entries_cascaded > 0 || errors_deleted > 0 {
+                if results_deleted > 0
+                    || entries_cascaded > 0
+                    || geofeed_errors_deleted > 0
+                    || rdap_errors_deleted > 0
+                {
                     tracing::info!(
                         registry = %config.registry,
                         results_deleted,
                         entries_cascaded,
-                        errors_deleted,
+                        geofeed_errors_deleted,
+                        rdap_errors_deleted,
                         "drain-edge stale sweep deleted rows"
                     );
                 }
@@ -1387,6 +1466,7 @@ async fn process_item(
     job_id: i64,
     addr: IpAddr,
     registry: Registry,
+    delegated: Option<(IpAddr, IpAddr)>,
     client: &RdapClient,
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
@@ -1398,9 +1478,35 @@ async fn process_item(
         IpAddr::V6(v6) => QueryType::IpV6Addr(v6),
     };
 
-    let response = rdap_bootstrapped_request(&query, client, store, |_| {})
-        .await
-        .map_err(ItemFailure::from_client_error)?;
+    let response = match rdap_bootstrapped_request(&query, client, store, |_| {}).await {
+        Ok(response) => response,
+        Err(err) => {
+            // A client error is a transport/bootstrap failure, except a
+            // `ParsingError` (the body came back but is not a valid RDAP
+            // document). Record the RDAP-query failure before returning,
+            // keyed to the delegated block. The `code` separates a
+            // bootstrap miss from a generic request failure; both are the
+            // `transport` kind.
+            let (kind, code) = match err {
+                RdapClientError::ParsingError(_) => (RdapErrorKind::Parse, "parse"),
+                RdapClientError::BootstrapUnavailable => (RdapErrorKind::Transport, "bootstrap"),
+                _ => (RdapErrorKind::Transport, "transport"),
+            };
+            record_rdap_failure(
+                stats,
+                db,
+                addr,
+                registry,
+                job_id,
+                delegated,
+                kind,
+                code,
+                &err.to_string(),
+            )
+            .await;
+            return Err(ItemFailure::from_client_error(err));
+        }
+    };
     stats.queried += 1;
 
     // Fall back to an address-keyed pseudo-URL if the client did not record the
@@ -1414,17 +1520,47 @@ async fn process_item(
     // The client reports any status as a plain success, so decide here what
     // this one means before touching the geofeed or the store.
     match classify_status(response.http_data.status_code) {
-        StatusOutcome::Found => {}
+        StatusOutcome::Found => {
+            // The RDAP query worked: clear any RDAP-query error an earlier
+            // run left under this address (latest-verdict-wins). Done here,
+            // right after the query is confirmed good, so the clear happens
+            // regardless of what the geofeed does next — a later geofeed
+            // failure must not leave a stale "RDAP is broken" verdict
+            // behind. Best-effort on its own transaction.
+            clear_rdap_errors(stats, db, addr, registry, job_id, delegated).await;
+        }
         StatusOutcome::NotFound => {
             stats.not_found += 1;
+            let detail = format!("rdap http status {}", response.http_data.status_code);
+            record_rdap_failure(
+                stats,
+                db,
+                addr,
+                registry,
+                job_id,
+                delegated,
+                RdapErrorKind::Status,
+                "not_found",
+                &detail,
+            )
+            .await;
             return Ok(ItemOutcome::NotFound { url });
         }
         StatusOutcome::Retryable => {
-            return Err(ItemFailure::at(
-                FailureStage::RdapStatus,
-                url,
-                format!("rdap http status {}", response.http_data.status_code),
-            ));
+            let detail = format!("rdap http status {}", response.http_data.status_code);
+            record_rdap_failure(
+                stats,
+                db,
+                addr,
+                registry,
+                job_id,
+                delegated,
+                RdapErrorKind::Status,
+                "http_status",
+                &detail,
+            )
+            .await;
+            return Err(ItemFailure::at(FailureStage::RdapStatus, url, detail));
         }
     }
 
@@ -1848,6 +1984,72 @@ async fn record_fetch_failure(
         Ok(n) => stats.geofeed_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
         Err(err) => {
             tracing::warn!(%addr, %href, %err, "failed to record geofeed fetch error");
+        }
+    }
+}
+
+/// Best-effort record of an RDAP-query failure.
+///
+/// Mirrors [`record_fetch_failure`]: the RDAP-query failure paths never
+/// reach the result-store transaction (the item fails whole, by design),
+/// so the error is written on its own transaction here. Recording must
+/// never change the job's failure semantics: a failed error write is
+/// logged and swallowed, and the caller still returns the original
+/// failure.
+///
+/// The error is keyed by the delegated network range (`delegated`), so a
+/// public lookup by any IP in that block finds it — the RDAP query itself
+/// only touched the start address, but the failure is a property of the
+/// whole delegated block's RDAP.
+#[allow(clippy::too_many_arguments)]
+async fn record_rdap_failure(
+    stats: &mut DequeueStats,
+    db: &Db,
+    addr: IpAddr,
+    registry: Registry,
+    job_id: i64,
+    delegated: Option<(IpAddr, IpAddr)>,
+    kind: RdapErrorKind,
+    code: &str,
+    detail: &str,
+) {
+    let errors = [NewRdapError {
+        kind,
+        severity: RdapErrorSeverity::Error,
+        code: code.to_string(),
+        detail: detail.to_string(),
+    }];
+    match rdap_errors::replace_errors(db, addr, registry, Some(job_id), delegated, &errors).await {
+        Ok(n) => stats.rdap_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
+        Err(err) => {
+            tracing::warn!(%addr, %err, "failed to record rdap query error");
+        }
+    }
+}
+
+/// Best-effort clear of an address's RDAP-query errors after a successful
+/// query (latest-verdict-wins).
+///
+/// Runs on its own transaction so it happens as soon as the RDAP query is
+/// confirmed good, independent of the geofeed outcome. Recording must never
+/// change the job's semantics: a failed clear is logged and swallowed.
+///
+/// The clear deletes by `addr` (the replace's `DELETE` half), so `delegated`
+/// is carried only for call-site symmetry with the failure path — with an
+/// empty error set `replace_errors` returns after the delete and never
+/// reads the range.
+async fn clear_rdap_errors(
+    stats: &mut DequeueStats,
+    db: &Db,
+    addr: IpAddr,
+    registry: Registry,
+    job_id: i64,
+    delegated: Option<(IpAddr, IpAddr)>,
+) {
+    match rdap_errors::replace_errors(db, addr, registry, Some(job_id), delegated, &[]).await {
+        Ok(n) => stats.rdap_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
+        Err(err) => {
+            tracing::warn!(%addr, %err, "failed to clear rdap query errors");
         }
     }
 }

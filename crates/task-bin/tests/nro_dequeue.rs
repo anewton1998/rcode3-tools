@@ -1355,6 +1355,15 @@ async fn metrics_disabled_writes_no_rows() {
 // semantics clear the slate on a clean re-run.
 
 use db::geofeed_errors::{self, GeofeedErrorKind, GeofeedErrorSeverity};
+use db::rdap_errors::{self, RdapErrorKind, RdapErrorSeverity};
+
+/// Read every `rdap_errors` row whose delegated network contains `addr`.
+async fn recorded_rdap_errors(db: &db::Db, addr: &str) -> Vec<rdap_errors::RdapErrorRow> {
+    let addr: IpAddr = addr.parse().expect("addr parses");
+    rdap_errors::find_containing(db, addr)
+        .await
+        .expect("find containing rdap errors")
+}
 
 /// A mock RDAP host whose advertised geofeed serves bytes from a shared,
 /// swappable buffer: `/ip/…` gets the canned `ip network` answer
@@ -1607,4 +1616,198 @@ async fn a_non_utf8_feed_records_a_not_utf8_error() {
     assert_eq!(rows[0].kind, GeofeedErrorKind::Parse);
     assert_eq!(rows[0].severity, GeofeedErrorSeverity::Error);
     assert_eq!(stats.geofeed_error_rows, 1);
+}
+
+// --- RDAP-query problem store (rdap_errors) -----------------------------
+//
+// The dequeue queries only the record's start address, but an RDAP-query
+// failure is a property of the whole delegated block. These tests pin that
+// each RDAP failure shape records a row keyed to the delegated network
+// (1.0.0.0–1.0.0.255 for the `|256|` payload), so an interior IP finds
+// it, and that a recovered query clears the verdict.
+
+#[tokio::test]
+async fn a_404_records_an_rdap_error_row() {
+    // GIVEN a mock RDAP server that answers 404 for a delegated block
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the 404 is recorded as an RDAP-query status error, keyed to the
+    // delegated block so an interior IP (1.0.0.5) finds it
+    assert_eq!(stats.rdap_error_rows, 1);
+    let rows = recorded_rdap_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(
+        rows.len(),
+        1,
+        "one rdap error recorded, found by an interior IP"
+    );
+    let row = &rows[0];
+    assert_eq!(row.kind, RdapErrorKind::Status);
+    assert_eq!(row.severity, RdapErrorSeverity::Error);
+    assert_eq!(row.code, "not_found");
+    assert_eq!(row.rdap_result_address.to_string(), "1.0.0.0");
+    assert_eq!(row.registry, Registry::Apnic);
+    // AND the lookup key is the delegated block, not the queried address
+    assert_eq!(row.query_start.to_string(), "1.0.0.0");
+    assert_eq!(row.query_end.to_string(), "1.0.0.255");
+    assert!(
+        row.detail.contains("404"),
+        "detail {} names the status",
+        row.detail
+    );
+}
+
+#[tokio::test]
+async fn a_server_error_records_an_rdap_error_row() {
+    // GIVEN a mock RDAP server that answers 503 (a retryable outage)
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(
+        503,
+        r#"{"errorCode":503,"title":"Server Error"}"#.to_string(),
+    )
+    .await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.1").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the retryable status is recorded as an RDAP-query status error
+    assert_eq!(stats.rdap_error_rows, 1);
+    let rows = recorded_rdap_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.kind, RdapErrorKind::Status);
+    assert_eq!(row.code, "http_status");
+    assert!(
+        row.detail.contains("503"),
+        "detail {} names the status",
+        row.detail
+    );
+}
+
+#[tokio::test]
+async fn an_unreachable_host_records_a_transport_rdap_error_row() {
+    // GIVEN a bootstrap store aimed at a released port (connection refused)
+    let ctx = db::testutil::fresh_db().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind a free port");
+    let port = listener.local_addr().expect("listener addr").port();
+    drop(listener);
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the unreachable host is recorded as a transport error, keyed to
+    // the delegated block
+    assert_eq!(stats.rdap_error_rows, 1);
+    let rows = recorded_rdap_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1);
+    let row = &rows[0];
+    assert_eq!(row.kind, RdapErrorKind::Transport);
+    assert_eq!(row.code, "transport");
+    assert_eq!(row.query_start.to_string(), "1.0.0.0");
+    assert_eq!(row.query_end.to_string(), "1.0.0.255");
+}
+
+#[tokio::test]
+async fn a_successful_query_clears_rdap_errors() {
+    // GIVEN an address whose first query 404s (recording an rdap error)
+    let ctx = db::testutil::fresh_db().await;
+    let bad_port =
+        spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    let client = mock_rdap_client();
+    let geofeed = Arc::new(reqwest::Client::new());
+    let config = live_config(Registry::Apnic);
+
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    let bad_store = Arc::new(mock_bootstrap_store(bad_port));
+    dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &bad_store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("first drain");
+    assert_eq!(recorded_rdap_errors(&ctx.db, "1.0.0.5").await.len(), 1);
+
+    // WHEN the same address is queried against a healthy RDAP host (200,
+    // no geofeed — a clean storable answer)
+    let good_body = r#"{"objectClassName":"ip network","handle":"TEST-NET","startAddress":"1.0.0.0","endAddress":"1.0.0.255","ipVersion":"v4","links":[{"rel":"self","href":"http://127.0.0.1/ip/1.0.0.0","type":"application/rdap+json"}]}"#;
+    let good_port = spawn_mock_rdap(200, good_body.to_string()).await;
+    let good_store = Arc::new(mock_bootstrap_store(good_port));
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &good_store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("second drain");
+
+    // THEN the successful query stored the result and cleared the rdap error
+    assert_eq!(stats.saved, 1);
+    assert!(
+        recorded_rdap_errors(&ctx.db, "1.0.0.5").await.is_empty(),
+        "a recovered query must clear the recorded rdap error"
+    );
 }

@@ -7,10 +7,10 @@
 //! was removed, or moved to another RIR. `geofeed_entries` are never
 //! selected directly: they hang off their result via `ON DELETE CASCADE`,
 //! so a deleted result takes its advertised feed's lines with it.
-//! `geofeed_errors` rows are swept in the same pass on the same rule
-//! applied to the error's own queried address — they have no FK to cascade
-//! from, because a geofeed fetch failure records its error without ever
-//! storing a result row.
+//! `geofeed_errors` and `rdap_errors` rows are swept in the same pass on
+//! the same rule applied to the error's own queried address — they have no
+//! FK to cascade from, because a geofeed fetch failure or an RDAP-query
+//! failure records its error without ever storing a result row.
 //!
 //! The same sweep runs inside `nro-dequeue` at every drain edge (see
 //! [`task_bin::stale`]); this binary is the standalone, cron-schedulable
@@ -222,12 +222,14 @@ fn print_summary(report: &SweepReport, dry_run: bool) {
             SweepOutcome::Executed {
                 results_deleted,
                 entries_cascaded,
-                errors_deleted,
+                geofeed_errors_deleted,
+                rdap_errors_deleted,
             } => println!(
-                "geofeed-purge: {}: {verb} {results_deleted} result(s), {}, {}",
+                "geofeed-purge: {}: {verb} {results_deleted} result(s), {}, {}, {}",
                 sweep.registry,
                 plural(entries_cascaded, "entry", "entries"),
-                plural(errors_deleted, "error", "errors"),
+                plural(geofeed_errors_deleted, "geofeed error", "geofeed errors"),
+                plural(rdap_errors_deleted, "rdap error", "rdap errors"),
             ),
             SweepOutcome::Skipped(reason) => println!(
                 "geofeed-purge: {}: skipped ({})",
@@ -237,10 +239,15 @@ fn print_summary(report: &SweepReport, dry_run: bool) {
         }
     }
     println!(
-        "geofeed-purge: total {verb} {} result(s), {}, {}",
+        "geofeed-purge: total {verb} {} result(s), {}, {}, {}",
         report.results_deleted(),
         plural(report.entries_cascaded(), "entry", "entries"),
-        plural(report.errors_deleted(), "error", "errors"),
+        plural(
+            report.geofeed_errors_deleted(),
+            "geofeed error",
+            "geofeed errors"
+        ),
+        plural(report.rdap_errors_deleted(), "rdap error", "rdap errors"),
     );
 }
 

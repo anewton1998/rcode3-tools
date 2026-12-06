@@ -19,6 +19,12 @@
 //!   network so [`geofeed_errors::find_containing`](geofeed_errors::find_containing)
 //!   answers "what is wrong with the geofeed behind this IP", retired by
 //!   the same stale-purge sweep as the results.
+//! - [`rdap_errors`] — RDAP-query problem store (transport/bootstrap
+//!   failures, bad statuses including 404, unparseable bodies), keyed by the
+//!   *delegated* network so [`rdap_errors::find_containing`](rdap_errors::find_containing)
+//!   answers "what is wrong with the RDAP behind this IP" (the query only
+//!   touched the start address, but the block size is reconstructed from
+//!   the record), retired by the same stale-purge sweep.
 //! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
 //!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
 //!   domain is within the scope of a public suffix (and its eTLD / eTLD+1),
@@ -42,6 +48,7 @@ pub mod nro;
 pub mod pool;
 pub mod psl;
 pub mod queue;
+pub mod rdap_errors;
 pub mod results;
 pub mod task_runs;
 
