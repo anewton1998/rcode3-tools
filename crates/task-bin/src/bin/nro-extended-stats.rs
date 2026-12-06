@@ -35,8 +35,8 @@ use std::time::Duration;
 use clap::Parser;
 use db::{results::all_registries, task_runs};
 use task_bin::cli::{
-    DbArgs, download_to_file, http_client, parse_bounded, parse_nonempty, read_first_line,
-    run_or_exit,
+    DbArgs, download_to_file, http_client, parse_bounded, parse_nonempty, parse_ratio,
+    read_first_line, run_or_exit,
 };
 use task_bin::nro::{self, NRO_BASE_NAME, NRO_EXTENDED_STATS_URL, NroError, STAMP_FORMAT};
 use task_bin::nro_store::{self, MAX_STALE_DELETION_RATIO, StoreStats, SweepOutcome};
@@ -143,27 +143,10 @@ fn parse_batch_size(raw: &str) -> Result<usize, String> {
 /// clap value parser for `--max-stale-deletion-ratio` /
 /// `NRO_EXTENDED_STATS_MAX_STALE_DELETION_RATIO` (0.0..=1.0).
 ///
-/// Hand-written rather than routed through [`parse_bounded`] because a ratio
-/// has values that parse as `f64` yet must be rejected: `NaN` compares false
-/// against everything, which would silently *disable* the guard.
+/// Thin alias over [`parse_ratio`]; the hand-written-ratio rationale lives
+/// there (a `NaN` would silently *disable* the guard).
 fn parse_max_stale_deletion_ratio(raw: &str) -> Result<f64, String> {
-    if raw.trim().is_empty() {
-        return Err("empty value (unset the variable or provide a fraction)".into());
-    }
-    let v: f64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| format!("not a valid fraction: {raw:?}"))?;
-    if !v.is_finite() {
-        return Err(format!("not a finite fraction: {raw:?}"));
-    }
-    if v < 0.0 {
-        return Err(format!("below minimum 0: {v}"));
-    }
-    if v > 1.0 {
-        return Err(format!("above maximum 1: {v}"));
-    }
-    Ok(v)
+    parse_ratio(raw)
 }
 
 /// clap value parser for `--keep-days` / `NRO_KEEP_DAYS` (open-ended upper).

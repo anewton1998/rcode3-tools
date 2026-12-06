@@ -36,7 +36,7 @@ fn build_clients() -> (
     (client, store, geofeed_client)
 }
 
-fn dry_config(max_items: Option<usize>) -> DequeueConfig {
+fn dry_config(registry: Registry, max_items: Option<usize>) -> DequeueConfig {
     DequeueConfig {
         // Dry-run never reaches the limiter, so any valid (non-zero)
         // rate/burst pair works here.
@@ -53,12 +53,15 @@ fn dry_config(max_items: Option<usize>) -> DequeueConfig {
         idle_poll: None,
         // These tests don't exercise run-history reporting.
         run_id: None,
+        registry,
+        // The drain-edge sweep is off unless a test opts in explicitly.
+        stale_sweep: None,
     }
 }
 
 /// A real (non-dry-run) config for the mock-backed tests: fast rate, short
 /// lease, two attempts so one failure requeues instead of going terminal.
-fn live_config() -> DequeueConfig {
+fn live_config(registry: Registry) -> DequeueConfig {
     DequeueConfig {
         requests_per_min: 6_000,
         burst: 1,
@@ -70,6 +73,8 @@ fn live_config() -> DequeueConfig {
         max_items: None,
         idle_poll: None,
         run_id: None,
+        registry,
+        stale_sweep: None,
     }
 }
 
@@ -320,7 +325,7 @@ async fn dry_run_counts_and_restores_the_queue() {
         &client,
         &store,
         &geofeed,
-        &dry_config(None),
+        &dry_config(Registry::Apnic, None),
         &Shutdown::new(),
     )
     .await
@@ -370,7 +375,7 @@ async fn discarded_asn_row_is_finished_not_retried() {
         &client,
         &store,
         &geofeed,
-        &live_config(),
+        &live_config(Registry::Apnic),
         &Shutdown::new(),
     )
     .await
@@ -425,7 +430,7 @@ async fn max_items_releases_the_remainder() {
         &client,
         &store,
         &geofeed,
-        &dry_config(Some(1)),
+        &dry_config(Registry::Ripencc, Some(1)),
         &Shutdown::new(),
     )
     .await
@@ -467,6 +472,8 @@ async fn real_query_stores_a_result() {
         max_items: Some(1),
         idle_poll: None,
         run_id: None,
+        registry: Registry::Apnic,
+        stale_sweep: None,
     };
 
     // WHEN drained for real
@@ -526,7 +533,7 @@ async fn graceful_shutdown_releases_unstarted_jobs() {
         let shutdown = Arc::clone(&shutdown);
         let topic = topic_for(&reg);
         handles.push(tokio::spawn(async move {
-            let mut config = dry_config(None);
+            let mut config = dry_config(reg, None);
             config.idle_poll = Some(Duration::from_millis(50));
             dequeue_all(&db, &topic, &client, &store, &geofeed, &config, &shutdown).await
         }));
@@ -566,7 +573,7 @@ async fn heartbeat_reports_idle_on_empty_queue() {
         .await
         .expect("start run");
     let (client, store, geofeed) = build_clients();
-    let mut config = dry_config(None);
+    let mut config = dry_config(Registry::Apnic, None);
     config.run_id = Some(run_id);
 
     // WHEN drained one-shot against the empty queue
@@ -610,7 +617,7 @@ async fn heartbeat_reports_idle_after_draining() {
     .await
     .expect("enqueue");
     let (client, store, geofeed) = build_clients();
-    let mut config = dry_config(None);
+    let mut config = dry_config(Registry::Apnic, None);
     config.run_id = Some(run_id);
 
     // WHEN drained one-shot in dry-run
@@ -658,7 +665,7 @@ async fn a_404_finishes_the_job_without_storing() {
         &client,
         &store,
         &geofeed,
-        &live_config(),
+        &live_config(Registry::Apnic),
         &Shutdown::new(),
     )
     .await
@@ -724,7 +731,7 @@ async fn a_server_error_retries_and_records_the_query_url() {
         &client,
         &store,
         &geofeed,
-        &live_config(),
+        &live_config(Registry::Apnic),
         &Shutdown::new(),
     )
     .await
@@ -790,7 +797,7 @@ async fn a_broken_geofeed_is_attributed_to_the_geofeed_stage() {
         &client,
         &store,
         &geofeed,
-        &live_config(),
+        &live_config(Registry::Apnic),
         &Shutdown::new(),
     )
     .await
@@ -860,7 +867,7 @@ async fn an_unreachable_rdap_host_is_attributed_to_the_rdap_stage() {
         &client,
         &store,
         &geofeed,
-        &live_config(),
+        &live_config(Registry::Apnic),
         &Shutdown::new(),
     )
     .await
@@ -888,5 +895,317 @@ async fn an_unreachable_rdap_host_is_attributed_to_the_rdap_stage() {
     assert!(
         logged.contains("stage=rdap "),
         "the retry warning should name the rdap stage, got: {logged}"
+    );
+}
+
+// --- drain-edge stale sweep ---------------------------------------------
+//
+// The sweep itself (guards, batching, cascade) is covered in `tests/stale.rs`.
+// What is pinned here is the *trigger*: the worker sweeps on the
+// productive-round -> empty-round edge, once per drain episode, and not at
+// all under dry-run or a triggered shutdown.
+
+use chrono::NaiveDate;
+use db::nro::NewIpNetwork;
+use task_bin::stale::SweepConfig;
+
+/// Seed one delegation row for `registry` covering `network`, so the
+/// sweep's `RegistryNotDelegated` guard passes.
+async fn seed_delegation(db: &db::Db, registry: Registry, network: &str) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    db::nro::upsert_ip_networks_tx(
+        &mut tx,
+        &[NewIpNetwork {
+            registry,
+            reg_id: Some("ORG-1".into()),
+            network: network.parse().expect("network parses"),
+            cc: Some("AU".into()),
+            status: "assigned".into(),
+            record_date: NaiveDate::from_ymd_opt(2020, 1, 2),
+            record_count: Some(256),
+            snapshot_serial: Some("775178".into()),
+        }],
+    )
+    .await
+    .expect("upsert delegation");
+    tx.commit().await.expect("commit");
+}
+
+/// Seed a stored result row for `addr` under `registry`.
+async fn seed_result(db: &db::Db, addr: &str, registry: Registry) {
+    let addr: IpAddr = addr.parse().expect("addr parses");
+    db::results::upsert_rdap_result(db, addr, registry, None, None, "{}", None, None, None, None)
+        .await
+        .expect("seed result");
+}
+
+/// Whether a stored result row exists for `addr`.
+async fn result_exists(db: &db::Db, addr: &str) -> bool {
+    let addr: IpAddr = addr.parse().expect("addr parses");
+    db::results::get_rdap_result(db, addr)
+        .await
+        .expect("get result")
+        .is_some()
+}
+
+/// A sweep config that tolerates any stale share: the guards are pinned in
+/// `tests/stale.rs`, so these tests exercise only the trigger.
+fn tolerant_sweep() -> SweepConfig {
+    SweepConfig {
+        batch_size: 10,
+        max_delete_ratio: 1.0,
+        dry_run: false,
+    }
+}
+
+/// A mock RDAP client + bootstrap store + geofeed client pointed at a
+/// canned-status server, so a round is productive without the internet.
+fn mock_stack(
+    port: u16,
+) -> (
+    Arc<RdapClient>,
+    Arc<MemoryBootstrapStore>,
+    Arc<reqwest::Client>,
+) {
+    (
+        mock_rdap_client(),
+        Arc::new(mock_bootstrap_store(port)),
+        Arc::new(reqwest::Client::new()),
+    )
+}
+
+#[tokio::test]
+async fn the_drain_edge_runs_the_stale_sweep() {
+    // GIVEN a productive round (a 404 that finishes the job) and a stale
+    // apnic result the delegation misses
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    seed_delegation(&ctx.db, Registry::Apnic, "1.0.0.0/24").await;
+    seed_result(&ctx.db, "198.51.100.77", Registry::Apnic).await;
+
+    let (client, store, geofeed) = mock_stack(port);
+    let mut config = live_config(Registry::Apnic);
+    // The 404 must go terminal so the queue actually empties
+    config.max_attempts = 1;
+    config.stale_sweep = Some(tolerant_sweep());
+
+    // WHEN drained one-shot
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the round was productive, the edge fired the sweep, and the
+    // stale row is gone
+    assert_eq!(stats.processed, 1);
+    assert_eq!(stats.stale_results_deleted, 1);
+    assert_eq!(stats.stale_sweep_skips, 0);
+    assert!(!result_exists(&ctx.db, "198.51.100.77").await);
+}
+
+#[tokio::test]
+async fn a_queue_empty_from_the_start_never_sweeps() {
+    // GIVEN a stale result and a delegation, but nothing ever queued (no
+    // productive round to edge off)
+    let ctx = db::testutil::fresh_db().await;
+    let apnic = topic_for(&Registry::Apnic);
+    seed_delegation(&ctx.db, Registry::Apnic, "1.0.0.0/24").await;
+    seed_result(&ctx.db, "198.51.100.77", Registry::Apnic).await;
+
+    let (client, store, geofeed) = build_clients();
+    let mut config = live_config(Registry::Apnic);
+    config.stale_sweep = Some(tolerant_sweep());
+
+    // WHEN drained one-shot against the empty queue
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN no sweep ran and the stale row survives
+    assert_eq!(stats.processed, 0);
+    assert_eq!(stats.stale_results_deleted, 0);
+    assert!(result_exists(&ctx.db, "198.51.100.77").await);
+}
+
+#[tokio::test]
+async fn dry_run_suppresses_the_drain_edge_sweep() {
+    // GIVEN a dry-run worker (which stores nothing) with the sweep enabled
+    // and a stale row on hand
+    let ctx = db::testutil::fresh_db().await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    seed_delegation(&ctx.db, Registry::Apnic, "1.0.0.0/24").await;
+    seed_result(&ctx.db, "198.51.100.77", Registry::Apnic).await;
+
+    let (client, store, geofeed) = build_clients();
+    let mut config = dry_config(Registry::Apnic, None);
+    config.stale_sweep = Some(tolerant_sweep());
+
+    // WHEN drained one-shot in dry-run
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the round was productive but the sweep stood down: a dry-run
+    // drain must not delete anything
+    assert_eq!(stats.processed, 1);
+    assert_eq!(stats.stale_results_deleted, 0);
+    assert_eq!(stats.stale_sweep_skips, 0);
+    assert!(result_exists(&ctx.db, "198.51.100.77").await);
+}
+
+#[tokio::test]
+async fn a_triggered_shutdown_suppresses_the_drain_edge_sweep() {
+    // GIVEN shutdown already requested, with work and a stale row queued
+    let ctx = db::testutil::fresh_db().await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    seed_delegation(&ctx.db, Registry::Apnic, "1.0.0.0/24").await;
+    seed_result(&ctx.db, "198.51.100.77", Registry::Apnic).await;
+
+    let (client, store, geofeed) = build_clients();
+    let mut config = dry_config(Registry::Apnic, None);
+    // Not dry-run, so the only thing that can suppress the sweep is the
+    // shutdown flag
+    config.dry_run = false;
+    config.stale_sweep = Some(tolerant_sweep());
+    let shutdown = Shutdown::new();
+    shutdown.trigger();
+
+    // WHEN drained with shutdown already triggered
+    let stats = dequeue_all(
+        &ctx.db, &apnic, &client, &store, &geofeed, &config, &shutdown,
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the loop never claimed, and the stale row survives for the next
+    // run's drain edge (or a `geofeed-purge` run)
+    assert_eq!(stats.processed, 0);
+    assert_eq!(stats.stale_results_deleted, 0);
+    assert!(result_exists(&ctx.db, "198.51.100.77").await);
+}
+
+#[tokio::test]
+async fn the_drain_edge_sweep_only_touches_the_workers_own_registry() {
+    // GIVEN a productive arin round, a stale arin row, and a stale row under
+    // a *different* registry the worker must not reach
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Arin);
+    db::queue::enqueue(
+        &ctx.db,
+        &apnic,
+        "arin|US|ipv4|192.0.2.5|256|20110811|assigned|A|e-stats",
+        "arin",
+        None,
+    )
+    .await
+    .expect("enqueue arin job");
+    seed_delegation(&ctx.db, Registry::Arin, "192.0.2.0/24").await;
+    seed_delegation(&ctx.db, Registry::Ripencc, "198.51.100.0/24").await;
+    seed_result(&ctx.db, "192.0.3.77", Registry::Arin).await;
+    seed_result(&ctx.db, "198.51.101.77", Registry::Ripencc).await;
+
+    let (client, store, geofeed) = mock_stack(port);
+    let mut config = live_config(Registry::Arin);
+    config.max_attempts = 1;
+    config.stale_sweep = Some(tolerant_sweep());
+
+    // WHEN the arin worker drains
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN only the worker's own registry was swept: the arin row went, the
+    // ripe row survives for ripe's own worker
+    assert_eq!(stats.stale_results_deleted, 1);
+    assert!(!result_exists(&ctx.db, "192.0.3.77").await);
+    assert!(result_exists(&ctx.db, "198.51.101.77").await);
+}
+
+#[tokio::test]
+async fn the_drain_edge_sweeps_once_per_drain_episode_not_per_idle_poll() {
+    // GIVEN a serve-mode worker that polls idle repeatedly after draining,
+    // with the sweep configured to *skip* (no delegations at all), so the
+    // skip counter counts how many times the sweep actually ran
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let (client, store, geofeed) = mock_stack(port);
+    let mut config = live_config(Registry::Apnic);
+    config.max_attempts = 1;
+    config.idle_poll = Some(Duration::from_millis(20));
+    config.stale_sweep = Some(tolerant_sweep());
+
+    let shutdown = Arc::new(Shutdown::new());
+    let trigger = {
+        let s = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            // Long enough for the productive round and several idle polls
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            s.trigger();
+        })
+    };
+    let db = ctx.db.clone();
+    let worker = {
+        let client = Arc::clone(&client);
+        let store = Arc::clone(&store);
+        let geofeed = Arc::clone(&geofeed);
+        let shutdown = Arc::clone(&shutdown);
+        tokio::spawn(async move {
+            dequeue_all(&db, &apnic, &client, &store, &geofeed, &config, &shutdown).await
+        })
+    };
+
+    // WHEN the worker drains, idles, and is then shut down
+    let stats = tokio::time::timeout(Duration::from_secs(15), worker)
+        .await
+        .expect("worker should return after shutdown")
+        .expect("worker joined")
+        .expect("no dequeue error");
+    trigger.await.expect("trigger joined");
+
+    // THEN it did work, idled through several rounds, and swept exactly
+    // once — the skip counter is the sweep's invocation count
+    assert!(stats.processed >= 1, "the worker should have drained a job");
+    assert_eq!(
+        stats.stale_sweep_skips, 1,
+        "one sweep per drain episode, not one per idle poll"
     );
 }

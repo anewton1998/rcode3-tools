@@ -499,6 +499,34 @@ pub async fn count_ip_networks(db: &Db) -> Result<i64> {
     Ok(n)
 }
 
+/// Count the stored IP network rows for one registry on any executor.
+async fn count_ip_networks_for_registry_exec<'e, Ex>(exec: Ex, registry: Registry) -> Result<u64>
+where
+    Ex: sqlx::Executor<'e, Database = Postgres>,
+{
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nro_ip_networks WHERE registry = $1")
+        .bind(registry)
+        .fetch_one(exec)
+        .await?;
+    Ok(n as u64)
+}
+
+/// [`count_ip_networks_for_registry_tx`]'s query evaluated inside `tx`.
+///
+/// The stale purge's `RegistryNotDelegated` guard: a registry with zero
+/// delegation rows would have *every* one of its stored results deleted by a
+/// sweep, which reads as a partial delegation load rather than churn.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_ip_networks_for_registry_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+) -> Result<u64> {
+    count_ip_networks_for_registry_exec(&mut **tx, registry).await
+}
+
 /// Count the stored ASN allocation rows.
 ///
 /// # Errors

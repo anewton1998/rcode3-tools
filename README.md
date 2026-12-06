@@ -254,6 +254,9 @@ variable to use the default.
 - `psl-extract` — download and extract the PSL / IANA RDAP TLD sets
 - `queue-purge` — delete terminal (`done`/`failed`) queue jobs older than a
   retention window (active `pending`/`running` jobs are never touched)
+- `geofeed-purge` — delete stored RDAP results (and their cascaded geofeed
+  entries) that no same-registry NRO delegation covers any more (see *Stale
+  result purge*)
 - `db-migrate` — apply pending sqlx migrations and exit (the deploy's schema step)
 
 ## Building and running
@@ -319,7 +322,7 @@ docker run -d --env-file .env -p 8080:8080 ghcr.io/<owner>/rcode3-tools:latest
 ```
 
 **Cron** — the image ships [supercronic](https://github.com/aptible/supercronic)
-and the `task-bin` job binaries (`/app/bin/{nro-enqueue,psl-extract,nro-extended-stats}`;
+and the `task-bin` job binaries (`/app/bin/{nro-enqueue,psl-extract,nro-extended-stats,queue-purge,geofeed-purge}`;
 `nro-dequeue` and `db-migrate` also live in `/app/bin`). Launch a second container
 from the same tag with supercronic as the command:
 
@@ -330,11 +333,13 @@ docker run -d --env-file .env \
 ```
 
 The default crontab (`docker/crontab`, baked in at `/app/crontab`) runs the
-four jobs daily: the NRO producer at 01:00 UTC, the enqueue at 02:00, the
-PSL extract at 03:00 and the queue purge at 04:00 — the producer runs first
-so the delegation tables and the queue both carry the newest snapshot by the
-time the enqueue reads it, and the purge runs last to reclaim the terminal
-rows the day's cycle just produced.
+five jobs daily: the NRO producer at 01:00 UTC, the enqueue at 02:00, the
+PSL extract at 03:00, the queue purge at 04:00 and the stale-result purge at
+05:00 — the producer runs first so the delegation tables and the queue both
+carry the newest snapshot by the time the enqueue reads it, the queue purge
+runs to reclaim the terminal rows the day's cycle just produced, and the
+stale purge runs last so it reconciles the result store against that same
+newest snapshot.
 Jobs inherit the container
 environment (`DATABASE_URL`, `RUST_LOG`, ...) and their output goes to the
 container's stdout. Override the schedule without rebuilding by bind-mounting
@@ -371,6 +376,9 @@ docker run -d --restart=unless-stopped --env-file .env \
   only as a backstop — `nro-enqueue` filters them at the source, so that
   counter is expected to stay `0` unless rows were queued by an older binary
   or replayed by hand.
+- When a worker's queue drains (a productive round followed by an empty one)
+  it sweeps its own registry's stale `rdap_results` before parking idle —
+  see *Stale result purge*. Disable with `NRO_STALE_SWEEP=false`.
 
 Rate limiting: a global `--requests-per-min`/`--burst` (default 6/min, burst 1)
 applies to every RIR; override per registry with
@@ -512,6 +520,47 @@ unset = every topic) and `QUEUE_PURGE_DRY_RUN` (`true`/`false`, default
 are eligible; `pending`/`running` rows are active work and never removed, so
 the purge is safe to run at any time. Each run records its counts in
 `task_runs` under the `queue-purge` task.
+
+**Stale result purge.** A stored `rdap_results` row is *stale* when the NRO
+delegation table no longer vouches for it: no `nro_ip_networks` row both
+*contains* the result's address and carries the *same* registry. The registry
+arm is what catches a network re-delegated to a different RIR — under
+address-only containment the old row would survive underneath its new owner's
+block. `geofeed_entries` are never selected directly: they hang off their
+result via `ON DELETE CASCADE`, so a deleted result takes its advertised
+feed's lines with it. (Overclaimed feed lines are deliberately *not* swept on
+their own `prefix` — they are the interesting data the `claim` / `sig_claim`
+columns exist to surface, not staleness.)
+
+The sweep runs in two places:
+
+- **At every drain edge** in `nro-dequeue`: when a productive round is
+  followed by an empty one, the worker sweeps its own registry before
+  parking idle — before the idle heartbeat, so `nro-enqueue` never starts
+  the next cycle against a not-yet-swept table. It fires once per drain
+  episode (not per idle poll), is suppressed by `--dry-run` and by a
+  triggered shutdown, and its counts land in the run's `stale_*` detail
+  keys. A sweep failure is logged and counted as a skip; it never aborts the
+  drain. Tunables: `NRO_STALE_SWEEP` (`true`/`false`, default `true`),
+  `NRO_STALE_SWEEP_BATCH_SIZE` (1..=100000, default 5000) and
+  `NRO_STALE_SWEEP_MAX_DELETE_RATIO` (0.0..=1.0, default 0.05).
+- **Standalone**, as `geofeed-purge` — the cron-schedulable form, for a day
+  when no worker drained. Its own `GEOFEED_PURGE_*` namespace:
+  `GEOFEED_PURGE_REGISTRY` (comma-separated; unset = all five RIRs),
+  `GEOFEED_PURGE_BATCH_SIZE` (1..=100000, default 5000),
+  `GEOFEED_PURGE_MAX_DELETE_RATIO` (0.0..=1.0, default 0.05) and
+  `GEOFEED_PURGE_DRY_RUN` (`true`/`false`). It requires `DATABASE_URL`
+  (the delete *is* its output) and records its outcome in `task_runs` under
+  the `geofeed-purge` task.
+
+Either form stands down — reporting the reason rather than silently deleting
+nothing — when the delegation tables are empty (`no_delegations`), when a
+swept registry has no delegation rows at all (`registry_not_delegated`, a
+partial snapshot), or when the stale share of a registry's stored results
+exceeds the configured tolerance (`volume_tolerance`, a truncated feed
+rather than a day of churn). Both forms take a transaction-scoped advisory
+lock, so a drain-edge sweep and a `geofeed-purge` run never interleave
+deletes against a shared guard read.
 
 **Database configuration.** The `db` library no longer reads the environment:
 each task binary builds a `db::DbConfig` from a shared set of clap flags

@@ -4,9 +4,12 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use db::geofeed::GeofeedClaim;
+use chrono::NaiveDate;
+use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry};
+use db::nro::{self, NewIpNetwork};
 use db::results::{self, RdapResult, Registry};
 use db::testutil::fresh_db;
+use ipnet::IpNet;
 
 /// A signature over `start`–`end` with a filler blob, for the sig-vs-query tests.
 fn sig(start: &str, end: &str) -> results::NewGeofeedSignature {
@@ -450,4 +453,275 @@ async fn sig_query_claim_recomputed_on_each_upsert() {
     )
     .await;
     assert_eq!(third.geofeed_sig_query_claim, GeofeedClaim::Contained);
+}
+
+// --- stale purge (count / batched delete / cascade) ------------------------
+
+/// A minimal delegated network row for `registry` covering `network`.
+fn delegated(registry: Registry, network: &str) -> NewIpNetwork {
+    NewIpNetwork {
+        registry,
+        reg_id: Some("ORG-1".into()),
+        network: network.parse().expect("network parses"),
+        cc: Some("US".into()),
+        status: "assigned".into(),
+        record_date: NaiveDate::from_ymd_opt(2020, 1, 2),
+        record_count: Some(256),
+        snapshot_serial: Some("775178".into()),
+    }
+}
+
+/// Store a minimal RDAP result row for `addr` under `registry`.
+async fn store_result(ctx: &db::testutil::TestDb, addr: IpAddr, registry: Registry) {
+    results::upsert_rdap_result(
+        &ctx.db, addr, registry, None, None, "{}", None, None, None, None,
+    )
+    .await
+    .expect("upsert result");
+}
+
+/// Insert delegation rows in their own transaction.
+async fn delegate(ctx: &db::testutil::TestDb, nets: &[NewIpNetwork]) {
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    nro::upsert_ip_networks_tx(&mut tx, nets)
+        .await
+        .expect("upsert networks");
+    tx.commit().await.expect("commit");
+}
+
+/// Attach `n` geofeed entry rows to the result for `addr`.
+async fn attach_entries(ctx: &db::testutil::TestDb, addr: IpAddr, n: u64) {
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    let entries: Vec<NewGeofeedEntry> = (0..n)
+        .map(|i| NewGeofeedEntry {
+            prefix: format!("198.51.100.{i}/32").parse::<IpNet>().unwrap(),
+            claim: GeofeedClaim::Contained,
+            sig_claim: GeofeedClaim::NotApplicable,
+            alpha2code: Some("US".into()),
+            region: None,
+            city: None,
+            postal_code: None,
+            line_number: i as i64 + 1,
+        })
+        .collect();
+    geofeed::replace_entries(&mut tx, addr, &entries)
+        .await
+        .expect("replace entries");
+    tx.commit().await.expect("commit");
+}
+
+/// Count all `geofeed_entries` rows for `addr`.
+async fn entry_count(ctx: &db::testutil::TestDb, addr: IpAddr) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM geofeed_entries WHERE rdap_result_address = $1")
+        .bind(IpNet::from(addr))
+        .fetch_one(ctx.db.pool())
+        .await
+        .expect("count entries")
+}
+
+#[tokio::test]
+async fn a_result_with_no_delegation_is_stale() {
+    // GIVEN a stored result and no delegation rows at all
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.10".parse().unwrap();
+    store_result(&ctx, addr, Registry::Arin).await;
+    // THEN it counts as stale
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        1
+    );
+    // AND deleting removes exactly it
+    let mut tx = ctx.db.pool().begin().await.unwrap();
+    let (deleted, cascaded) = results::delete_stale_results_tx(&mut tx, Registry::Arin, 10)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!((deleted, cascaded), (1, 0));
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(
+        results::get_rdap_result(&ctx.db, addr)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn a_result_inside_a_same_registry_delegation_is_fresh() {
+    // GIVEN a result inside a delegation held by the same registry
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.10".parse().unwrap();
+    store_result(&ctx, addr, Registry::Arin).await;
+    delegate(&ctx, &[delegated(Registry::Arin, "192.0.2.0/24")]).await;
+    // THEN it is not stale, and a sweep deletes nothing
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        0
+    );
+    let mut tx = ctx.db.pool().begin().await.unwrap();
+    assert_eq!(
+        results::delete_stale_results_tx(&mut tx, Registry::Arin, 10)
+            .await
+            .unwrap(),
+        (0, 0)
+    );
+    tx.commit().await.unwrap();
+    assert!(
+        results::get_rdap_result(&ctx.db, addr)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn a_result_covered_only_by_another_registry_is_stale() {
+    // GIVEN a result whose address is delegated, but to a different RIR
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.10".parse().unwrap();
+    store_result(&ctx, addr, Registry::Arin).await;
+    delegate(&ctx, &[delegated(Registry::Lacnic, "192.0.2.0/24")]).await;
+    // THEN the registry mismatch makes it stale (the re-delegation case)
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        1
+    );
+    // AND the lacnic-side result set (empty) is untouched by an arin sweep
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Lacnic)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_stale_result_cascades_its_geofeed_entries() {
+    // GIVEN a stale result carrying three geofeed entry rows
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.10".parse().unwrap();
+    store_result(&ctx, addr, Registry::Arin).await;
+    attach_entries(&ctx, addr, 3).await;
+    assert_eq!(entry_count(&ctx, addr).await, 3);
+    // AND the cascade count agrees with what is attached
+    assert_eq!(
+        results::count_stale_entries(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        3
+    );
+    // WHEN the stale result is deleted
+    let mut tx = ctx.db.pool().begin().await.unwrap();
+    let (deleted, cascaded) = results::delete_stale_results_tx(&mut tx, Registry::Arin, 10)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // THEN the delete reports the cascaded entry rows, and they are gone
+    assert_eq!((deleted, cascaded), (1, 3));
+    assert_eq!(entry_count(&ctx, addr).await, 0);
+}
+
+#[tokio::test]
+async fn the_delete_drains_in_bounded_batches() {
+    // GIVEN five stale results and a batch size of two
+    let ctx = fresh_db().await;
+    for i in 0..5u8 {
+        let addr: IpAddr = format!("192.0.2.{i}").parse().unwrap();
+        store_result(&ctx, addr, Registry::Arin).await;
+    }
+    let mut tx = ctx.db.pool().begin().await.unwrap();
+    // WHEN deleting until a pass removes none
+    let mut rounds = Vec::new();
+    loop {
+        let (deleted, _) = results::delete_stale_results_tx(&mut tx, Registry::Arin, 2)
+            .await
+            .unwrap();
+        rounds.push(deleted);
+        if deleted == 0 {
+            break;
+        }
+    }
+    tx.commit().await.unwrap();
+    // THEN each round was bounded by the batch size and the total drained all five
+    assert_eq!(rounds, vec![2, 2, 1, 0]);
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        0
+    );
+}
+
+#[tokio::test]
+async fn the_delete_only_touches_the_named_registry() {
+    // GIVEN stale results under two registries
+    let ctx = fresh_db().await;
+    let arin_addr: IpAddr = "192.0.2.10".parse().unwrap();
+    let ripe_addr: IpAddr = "198.51.100.10".parse().unwrap();
+    store_result(&ctx, arin_addr, Registry::Arin).await;
+    store_result(&ctx, ripe_addr, Registry::Ripencc).await;
+    // WHEN only arin is swept
+    let mut tx = ctx.db.pool().begin().await.unwrap();
+    let (deleted, _) = results::delete_stale_results_tx(&mut tx, Registry::Arin, 10)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // THEN only the arin row went
+    assert_eq!(deleted, 1);
+    assert!(
+        results::get_rdap_result(&ctx.db, arin_addr)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        results::get_rdap_result(&ctx.db, ripe_addr)
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn count_results_for_registry_counts_every_row_of_that_registry() {
+    // GIVEN two arin results (one fresh, one stale) and one ripe result
+    let ctx = fresh_db().await;
+    let fresh: IpAddr = "192.0.2.10".parse().unwrap();
+    let stale: IpAddr = "192.0.3.10".parse().unwrap();
+    let ripe: IpAddr = "198.51.100.10".parse().unwrap();
+    store_result(&ctx, fresh, Registry::Arin).await;
+    store_result(&ctx, stale, Registry::Arin).await;
+    store_result(&ctx, ripe, Registry::Ripencc).await;
+    delegate(&ctx, &[delegated(Registry::Arin, "192.0.2.0/24")]).await;
+    // THEN the total counts both arin rows regardless of staleness,
+    // and the stale count sees only the uncovered one
+    assert_eq!(
+        results::count_results_for_registry(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        results::count_stale_results(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        results::count_results_for_registry(&ctx.db, Registry::Ripencc)
+            .await
+            .unwrap(),
+        1
+    );
 }

@@ -318,6 +318,280 @@ pub async fn delete_rdap_result(db: &Db, address: IpAddr) -> Result<u64> {
     Ok(res.rows_affected())
 }
 
+/// The stale-purge sweep's transaction-scoped advisory-lock key.
+///
+/// Arbitrary, but it must stay stable and must not be reused for any other
+/// advisory lock in this database. (The delegation-table sweep takes
+/// [`crate::nro::SWEEP_ADVISORY_KEY`] — a different key — so the two purges
+/// never serialize against each other.)
+pub const STALE_PURGE_ADVISORY_KEY: i64 = 0x5354_414C_4550_5552; // "STALEPUR"
+
+/// Try to take the stale purge's advisory lock for the lifetime of `tx`.
+///
+/// Returns `true` if the lock was acquired, `false` if another purge already
+/// holds it. Transaction-scoped on purpose (the same discipline as
+/// [`crate::nro::lock_sweep_tx`]): a session-level lock would stay held when
+/// its connection returned to the pool. It serializes concurrent stale
+/// purges — the `nro-dequeue` drain-edge sweep and a `geofeed-purge` run —
+/// so two of them never interleave deletes against a shared guard read.
+///
+/// Deliberately the *try* form rather than the blocking
+/// `pg_advisory_xact_lock`: a contended purge has nothing to wait *for*.
+/// Whoever holds the lock is deleting the same doomed set, so standing down
+/// is the correct response — and it keeps the drain-edge sweep from parking
+/// an uninterruptible SQL wait that a SIGTERM could not break (the blocking
+/// form would hold the worker until the other purge finished, however long
+/// that took).
+///
+/// Callers should not open the transaction themselves — use
+/// [`begin_stale_purge_tx`], which pairs the lock with the isolation level
+/// the guards require.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn try_lock_stale_purge_tx(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
+    let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+        .bind(STALE_PURGE_ADVISORY_KEY)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(locked)
+}
+
+/// Open a `REPEATABLE READ` transaction and try to take the stale purge's
+/// advisory lock inside it.
+///
+/// Bundles the two things every stale purge must get right, so neither can
+/// be forgotten by a caller:
+///
+/// - **`REPEATABLE READ`** pins one snapshot for every statement in the
+///   transaction, so the guard counts ([`count_stale_results_tx`],
+///   [`count_results_for_registry_tx`]) and the doomed sets the deletes
+///   ([`delete_stale_results_tx`]) select are computed against the *same*
+///   state. Under the default `READ COMMITTED` each statement takes a fresh
+///   snapshot, and a delegation-table commit landing between the guard and
+///   the deletes (the `nro-enqueue` sweep holds a *different* advisory key
+///   and does not block it) could let the deletes remove far more than the
+///   volume guard approved.
+/// - **The advisory lock** serializes purge-vs-purge (see
+///   [`try_lock_stale_purge_tx`]).
+///
+/// Returns `Ok(Some(tx))` when the lock was acquired — the caller owns the
+/// transaction and must commit or roll it back. Returns `Ok(None)` when
+/// another purge holds the lock (nothing was locked; the caller should stand
+/// down). On an error the transaction is rolled back before returning.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn begin_stale_purge_tx(db: &Db) -> Result<Option<Transaction<'static, Postgres>>> {
+    let mut tx = db
+        .pool()
+        .begin_with(sqlx::AssertSqlSafe("BEGIN ISOLATION LEVEL REPEATABLE READ"))
+        .await?;
+    match try_lock_stale_purge_tx(&mut tx).await {
+        Ok(true) => Ok(Some(tx)),
+        Ok(false) => {
+            tx.rollback().await?;
+            Ok(None)
+        }
+        Err(err) => {
+            // Best-effort cleanup; surface the original error.
+            let _ = tx.rollback().await;
+            Err(err)
+        }
+    }
+}
+
+/// The staleness predicate, shared verbatim by every count/delete below.
+///
+/// A result row is **stale** when the delegation table no longer vouches for
+/// it: no `nro_ip_networks` row both *contains* the result's address and
+/// carries the *same registry*. The registry arm is what catches a network
+/// re-delegated to a different RIR — under address-only containment the old
+/// row would survive underneath its new owner's block.
+///
+/// Qualified against the bare table name (`rdap_results.…`) so the same
+/// fragment embeds in both the `SELECT COUNT` and the `DELETE` forms. The
+/// containment arm is served by the GiST `nro_ip_networks_net_gist` index
+/// (`network >>= address`), the registry arm by `rdap_results_registry_idx`.
+const STALE_CLAUSE: &str = "NOT EXISTS ( \
+     SELECT 1 FROM nro_ip_networks n \
+     WHERE n.registry = rdap_results.registry \
+       AND n.network >>= rdap_results.address)";
+
+/// Count every stored result for `registry` (stale or not) on any executor.
+async fn count_for_registry_exec<'e, Ex>(exec: Ex, registry: Registry) -> Result<u64>
+where
+    Ex: Executor<'e, Database = Postgres>,
+{
+    let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM rdap_results WHERE registry = $1")
+        .bind(registry)
+        .fetch_one(exec)
+        .await?;
+    Ok(n as u64)
+}
+
+/// Count the stale results for `registry` on any executor.
+async fn count_stale_exec<'e, Ex>(exec: Ex, registry: Registry) -> Result<u64>
+where
+    Ex: Executor<'e, Database = Postgres>,
+{
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM rdap_results WHERE registry = $1 AND {STALE_CLAUSE}"
+    )))
+    .bind(registry)
+    .fetch_one(exec)
+    .await?;
+    Ok(n as u64)
+}
+
+/// Count the geofeed entries hanging off `registry`'s stale results on any
+/// executor — the rows a [`delete_stale_results_tx`] would remove by cascade.
+async fn count_stale_entries_exec<'e, Ex>(exec: Ex, registry: Registry) -> Result<u64>
+where
+    Ex: Executor<'e, Database = Postgres>,
+{
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM geofeed_entries e \
+         WHERE e.rdap_result_address IN ( \
+             SELECT address FROM rdap_results \
+             WHERE registry = $1 AND {STALE_CLAUSE} \
+         )"
+    )))
+    .bind(registry)
+    .fetch_one(exec)
+    .await?;
+    Ok(n as u64)
+}
+
+/// Count every stored result for `registry` (stale or not).
+///
+/// The denominator of the purge's volume guard: the stale share is measured
+/// against this, not against the whole table, so one registry's churn is never
+/// diluted (or amplified) by another's size.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_results_for_registry(db: &Db, registry: Registry) -> Result<u64> {
+    count_for_registry_exec(db.pool(), registry).await
+}
+
+/// [`count_results_for_registry`] evaluated inside `tx`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_results_for_registry_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+) -> Result<u64> {
+    count_for_registry_exec(&mut **tx, registry).await
+}
+
+/// Count `registry`'s results that no same-registry delegation contains —
+/// the purge's candidate set.
+///
+/// `IS DISTINCT`-free by design: the predicate is pure containment, so a
+/// result whose delegation was deleted (or moved to another RIR) counts as
+/// stale. Results for a registry with *no* delegations at all are all stale;
+/// callers guard against that (a partial delegation load) before deleting —
+/// see `task_bin::stale::sweep_registries`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_stale_results(db: &Db, registry: Registry) -> Result<u64> {
+    count_stale_exec(db.pool(), registry).await
+}
+
+/// [`count_stale_results`] evaluated inside `tx`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_stale_results_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+) -> Result<u64> {
+    count_stale_exec(&mut **tx, registry).await
+}
+
+/// Count the `geofeed_entries` rows that hang off `registry`'s stale
+/// results — i.e. the rows [`delete_stale_results_tx`] would remove by
+/// `ON DELETE CASCADE`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_stale_entries(db: &Db, registry: Registry) -> Result<u64> {
+    count_stale_entries_exec(db.pool(), registry).await
+}
+
+/// [`count_stale_entries`] evaluated inside `tx`.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn count_stale_entries_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+) -> Result<u64> {
+    count_stale_entries_exec(&mut **tx, registry).await
+}
+
+/// Delete up to `batch` of `registry`'s stale results in `tx`, returning
+/// `(results_deleted, entries_cascaded)`.
+///
+/// One statement: the doomed addresses are selected (bounded by `batch`),
+/// their dependent `geofeed_entries` counted against the same snapshot, then
+/// the results are deleted — the cascade removing those entries. Because all
+/// CTEs share the statement's snapshot, the cascade count is taken *before*
+/// the delete's effects are visible, which is exactly the number of entry
+/// rows the delete is about to remove.
+///
+/// Callers loop until a call returns `(0, 0)` to drain the whole candidate
+/// set in bounded batches. The delete must run under [`lock_stale_purge_tx`]
+/// so a concurrent purge cannot make a guard read (stale count, volume
+/// ratio) disagree with what this statement actually deletes.
+///
+/// # Errors
+///
+/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+pub async fn delete_stale_results_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+    batch: u64,
+) -> Result<(u64, u64)> {
+    // `batch` is a row count; the CLI caps it far below `i64::MAX`, but the
+    // function is `pub`, so a negative wrap is rejected rather than silently
+    // turning into a `LIMIT -1` (which Postgres rejects anyway, with a worse
+    // message).
+    let batch: i64 = i64::try_from(batch)
+        .map_err(|_| crate::error::DbError::Config(format!("batch {batch} exceeds i64::MAX")))?;
+    let (deleted, cascaded): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "WITH doomed AS ( \
+             SELECT address FROM rdap_results \
+             WHERE registry = $1 AND {STALE_CLAUSE} \
+             LIMIT $2 \
+         ), cascaded AS ( \
+             SELECT COUNT(*) AS n FROM geofeed_entries \
+             WHERE rdap_result_address IN (SELECT address FROM doomed) \
+         ), deleted AS ( \
+             DELETE FROM rdap_results \
+             WHERE address IN (SELECT address FROM doomed) \
+             RETURNING address \
+         ) \
+         SELECT (SELECT COUNT(*)::bigint FROM deleted), (SELECT n FROM cascaded)"
+    )))
+    .bind(registry)
+    .bind(batch)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok((deleted as u64, cascaded as u64))
+}
+
 /// Fetch the stored result for `address`, if present.
 ///
 /// # Errors

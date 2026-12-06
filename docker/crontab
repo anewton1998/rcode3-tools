@@ -31,6 +31,16 @@
 # QUEUE_PURGE_KEEP_DAYS / add --topic via a bind-mounted crontab.
 0 4 * * * /app/bin/queue-purge
 
+# Daily at 05:00 UTC: delete stored RDAP results (and their cascaded
+# geofeed entries) that no same-registry NRO delegation covers any more —
+# the reconciliation the delegation reload at 01:00 makes necessary. The
+# dequeue workers already sweep at every drain edge; this is the standalone
+# safety net for a day when no worker drained, and it runs after the
+# delegation load so it compares against the newest snapshot. Tunables:
+# GEOFEED_PURGE_BATCH_SIZE / GEOFEED_PURGE_MAX_DELETE_RATIO /
+# GEOFEED_PURGE_DRY_RUN / GEOFEED_PURGE_REGISTRY.
+0 5 * * * /app/bin/geofeed-purge
+
 # NOTE: the dequeue worker is NOT a cron job. Run it as a separate persistent
 # container: `/app/bin/nro-dequeue` launches one worker per RIR (each with its
 # own queue + rate limit) and shuts them all down gracefully on SIGTERM. See the

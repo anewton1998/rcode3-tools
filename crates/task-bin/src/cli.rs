@@ -134,6 +134,33 @@ where
     Ok(v)
 }
 
+/// clap value parser for a fraction in `0.0..=1.0` (a delete tolerance or a
+/// similar ratio).
+///
+/// Hand-written rather than routed through [`parse_bounded`] because a ratio
+/// has values that parse as `f64` yet must be rejected: `NaN` compares false
+/// against everything, which would silently *disable* the guard the value
+/// feeds. A blank value is a startup error, not a silent fallback.
+pub fn parse_ratio(raw: &str) -> Result<f64, String> {
+    if raw.trim().is_empty() {
+        return Err("empty value (unset the variable or provide a fraction)".into());
+    }
+    let v: f64 = raw
+        .trim()
+        .parse()
+        .map_err(|_| format!("not a valid fraction: {raw:?}"))?;
+    if !v.is_finite() {
+        return Err(format!("not a finite fraction: {raw:?}"));
+    }
+    if v < 0.0 {
+        return Err(format!("below minimum 0: {v}"));
+    }
+    if v > 1.0 {
+        return Err(format!("above maximum 1: {v}"));
+    }
+    Ok(v)
+}
+
 /// clap value parser for a required string: trims surrounding whitespace and
 /// rejects an empty/blank value (e.g. a bare `NRO_EXTENDED_STATS_URL=` line),
 /// so a forgotten value fails at parse time rather than at use time.

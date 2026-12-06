@@ -37,12 +37,13 @@ use db::{
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
-use task_bin::cli::DbArgs;
+use task_bin::cli::{DbArgs, parse_bounded, parse_ratio};
 use task_bin::nro_dequeue::{
     DequeueConfig, DequeueStats, RateLimitOverride, RateLimitSpec, dequeue_all, effective_for,
 };
 use task_bin::nro_queue::{dequeue_task_for, topic_for};
 use task_bin::shutdown::{Shutdown, wait_for_termination};
+use task_bin::stale;
 use task_bin::taskrun;
 
 /// Default sustained rate (requests per minute) to the same server.
@@ -182,6 +183,42 @@ struct Cli {
     #[arg(long, default_value_t = taskrun::DEFAULT_KEEP_DAYS, value_parser = clap::value_parser!(u64).range(1..))]
     keep_days: u64,
 
+    /// Sweep this worker's registry for stale `rdap_results` each time its
+    /// queue drains (a productive round followed by an empty one);
+    /// `geofeed_entries` follow by cascade. Set false to disable the
+    /// drain-edge sweep.
+    /// Env: `NRO_STALE_SWEEP` (`true`/`false`).
+    #[arg(
+        long,
+        env = "NRO_STALE_SWEEP",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    stale_sweep: bool,
+
+    /// Result rows deleted per batch by the drain-edge stale sweep.
+    /// Env: `NRO_STALE_SWEEP_BATCH_SIZE` (1..=100000).
+    #[arg(
+        long,
+        env = "NRO_STALE_SWEEP_BATCH_SIZE",
+        default_value_t = stale::DEFAULT_BATCH_SIZE,
+        value_parser = parse_stale_sweep_batch_size
+    )]
+    stale_sweep_batch_size: u64,
+
+    /// Max share of a registry's stored results the drain-edge sweep may
+    /// delete in one pass (0.0..=1.0); a bigger share reads as a truncated
+    /// delegation load and the sweep stands down instead.
+    /// Env: `NRO_STALE_SWEEP_MAX_DELETE_RATIO`.
+    #[arg(
+        long,
+        env = "NRO_STALE_SWEEP_MAX_DELETE_RATIO",
+        default_value_t = stale::DEFAULT_MAX_DELETE_RATIO,
+        value_parser = parse_stale_sweep_max_delete_ratio
+    )]
+    stale_sweep_max_delete_ratio: f64,
+
     /// Database connection settings (shared across the task binaries).
     /// This binary requires a database, so `--database-url` / `DATABASE_URL`
     /// must be set.
@@ -193,6 +230,18 @@ struct Cli {
 fn parse_registry(s: &str) -> Result<Registry, String> {
     s.parse::<Registry>()
         .map_err(|_| format!("unknown registry {s:?} (expected arin|ripencc|apnic|lacnic|afrinic)"))
+}
+
+/// clap value parser for `--stale-sweep-batch-size` /
+/// `NRO_STALE_SWEEP_BATCH_SIZE`.
+fn parse_stale_sweep_batch_size(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, Some(100_000))
+}
+
+/// clap value parser for `--stale-sweep-max-delete-ratio` /
+/// `NRO_STALE_SWEEP_MAX_DELETE_RATIO`.
+fn parse_stale_sweep_max_delete_ratio(raw: &str) -> Result<f64, String> {
+    parse_ratio(raw)
 }
 
 /// clap value parser for the global rate: trims, parses, and bounds-checks, so
@@ -284,6 +333,9 @@ struct WorkerGlobals {
     dry_run: bool,
     max_items: Option<usize>,
     idle_poll: Option<Duration>,
+    stale_sweep: bool,
+    stale_sweep_batch_size: u64,
+    stale_sweep_max_delete_ratio: f64,
 }
 
 #[tokio::main]
@@ -384,6 +436,9 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         dry_run: cli.dry_run,
         max_items: cli.max_items,
         idle_poll,
+        stale_sweep: cli.stale_sweep,
+        stale_sweep_batch_size: cli.stale_sweep_batch_size,
+        stale_sweep_max_delete_ratio: cli.stale_sweep_max_delete_ratio,
     };
     tracing::info!(
         mode = if cli.once { "once" } else { "serve" },
@@ -468,6 +523,9 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         rdap_status_failed = total.rdap_status_failed,
         geofeed_failed = total.geofeed_failed,
         store_failed = total.store_failed,
+        stale_results_deleted = total.stale_results_deleted,
+        stale_entries_cascaded = total.stale_entries_cascaded,
+        stale_sweep_skips = total.stale_sweep_skips,
         "dequeue complete (all workers)"
     );
 
@@ -528,6 +586,12 @@ async fn run_worker(
         max_items: g.max_items,
         idle_poll: g.idle_poll,
         run_id: Some(run_id),
+        registry,
+        stale_sweep: g.stale_sweep.then_some(stale::SweepConfig {
+            batch_size: g.stale_sweep_batch_size,
+            max_delete_ratio: g.stale_sweep_max_delete_ratio,
+            dry_run: g.dry_run,
+        }),
     };
 
     match dequeue_all(
@@ -617,6 +681,9 @@ fn stats_detail(
         "rdap_status_failed": stats.rdap_status_failed,
         "geofeed_failed": stats.geofeed_failed,
         "store_failed": stats.store_failed,
+        "stale_results_deleted": stats.stale_results_deleted,
+        "stale_entries_cascaded": stats.stale_entries_cascaded,
+        "stale_sweep_skips": stats.stale_sweep_skips,
         "dry_run": dry_run,
     })
     .to_string()
@@ -644,10 +711,19 @@ mod tests {
     /// The rate env vars the CLI reads through clap's `env` feature.
     const RATE_ENV_KEYS: [&str; 3] = ["NRO_REQUESTS_PER_MIN", "NRO_BURST", "NRO_RATE_LIMITS"];
 
-    /// Clear the rate env vars. Every test calls this first (directly or via
-    /// `set_rate_env`) so a panicking test's leftovers can't leak forward.
-    fn clear_rate_env() {
-        for key in RATE_ENV_KEYS {
+    /// The drain-edge stale-sweep env vars the CLI reads.
+    const STALE_ENV_KEYS: [&str; 3] = [
+        "NRO_STALE_SWEEP",
+        "NRO_STALE_SWEEP_BATCH_SIZE",
+        "NRO_STALE_SWEEP_MAX_DELETE_RATIO",
+    ];
+
+    /// Clear every env var this binary's CLI reads (rate + stale sweep).
+    /// Every env-touching test calls this first (directly or via a setter)
+    /// so a panicking test's leftovers can't leak forward into another's
+    /// parse.
+    fn clear_all_env() {
+        for key in RATE_ENV_KEYS.into_iter().chain(STALE_ENV_KEYS) {
             // SAFETY: the rule for this module is that every test that reads
             // or mutates the environment carries `#[serial(env)]`, so no
             // two env-touching tests run concurrently and no other thread
@@ -657,10 +733,31 @@ mod tests {
         }
     }
 
+    /// Clear the rate env vars (and the sweep vars, so a leftover from a
+    /// sweep test can't flip a rate test's defaults).
+    fn clear_rate_env() {
+        clear_all_env();
+    }
+
+    /// Clear the stale-sweep env vars (and the rate vars — see
+    /// `clear_rate_env`).
+    fn clear_stale_env() {
+        clear_all_env();
+    }
+
     fn set_rate_env(pairs: &[(&str, &str)]) {
-        clear_rate_env();
+        clear_all_env();
         for (key, value) in pairs {
-            // SAFETY: see `clear_rate_env` — all env mutation here happens
+            // SAFETY: see `clear_all_env` — all env mutation here happens
+            // under the `#[serial(env)]` key.
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+
+    fn set_stale_env(pairs: &[(&str, &str)]) {
+        clear_all_env();
+        for (key, value) in pairs {
+            // SAFETY: see `clear_all_env` — all env mutation here happens
             // under the `#[serial(env)]` key.
             unsafe { std::env::set_var(key, value) };
         }
@@ -926,5 +1023,140 @@ mod tests {
         assert_eq!(detail["geofeed_failed"], 3);
         assert_eq!(detail["store_failed"], 4);
         assert_eq!(detail["failed"], 10);
+    }
+
+    #[test]
+    fn stats_detail_reports_the_stale_sweep_counters() {
+        // GIVEN stats carrying drain-edge sweep results
+        let stats = DequeueStats {
+            stale_results_deleted: 7,
+            stale_entries_cascaded: 21,
+            stale_sweep_skips: 2,
+            ..Default::default()
+        };
+        let rate = RateLimitSpec {
+            requests_per_min: 6,
+            burst: 1,
+        };
+        // WHEN the run-detail JSON is built
+        let detail: serde_json::Value =
+            serde_json::from_str(&stats_detail(Registry::Apnic, rate, false, &stats))
+                .expect("detail is json");
+        // THEN each sweep counter is reported under its own key
+        assert_eq!(detail["stale_results_deleted"], 7);
+        assert_eq!(detail["stale_entries_cascaded"], 21);
+        assert_eq!(detail["stale_sweep_skips"], 2);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_is_on_by_default() {
+        // GIVEN no sweep env and no flags
+        clear_stale_env();
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN the drain-edge sweep is enabled with the library defaults
+        assert!(cli.stale_sweep);
+        assert_eq!(cli.stale_sweep_batch_size, stale::DEFAULT_BATCH_SIZE);
+        assert_eq!(
+            cli.stale_sweep_max_delete_ratio,
+            stale::DEFAULT_MAX_DELETE_RATIO
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_env_can_turn_it_off() {
+        // GIVEN the boolean env var set false
+        set_stale_env(&[("NRO_STALE_SWEEP", "false")]);
+        // WHEN parsing
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN the sweep is disabled
+        assert!(!cli.stale_sweep);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_flag_overrides_env() {
+        // GIVEN the env disables the sweep
+        set_stale_env(&[("NRO_STALE_SWEEP", "false")]);
+        // WHEN the CLI explicitly enables it
+        let cli = Cli::try_parse_from(["nro-dequeue", "--stale-sweep", "true"]).expect("parse");
+        // THEN the CLI wins
+        assert!(cli.stale_sweep);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_tunables_come_from_env() {
+        // GIVEN the tunable env vars
+        set_stale_env(&[
+            ("NRO_STALE_SWEEP_BATCH_SIZE", "1234"),
+            ("NRO_STALE_SWEEP_MAX_DELETE_RATIO", "0.02"),
+        ]);
+        // WHEN parsing with no flags
+        let cli = Cli::try_parse_from(["nro-dequeue"]).expect("parse");
+        // THEN both tunables are picked up
+        assert_eq!(cli.stale_sweep_batch_size, 1234);
+        assert_eq!(cli.stale_sweep_max_delete_ratio, 0.02);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_invalid_bool_env_is_rejected() {
+        // GIVEN a non-boolean sweep flag value
+        set_stale_env(&[("NRO_STALE_SWEEP", "maybe")]);
+        // WHEN parsing
+        let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("non-boolean must fail");
+        // THEN clap rejects it rather than guessing
+        assert_eq!(err.kind(), clap::error::ErrorKind::ValueValidation);
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_batch_size_bounds_are_enforced() {
+        // GIVEN a zero and an over-max batch size
+        for raw in ["0", "100001"] {
+            set_stale_env(&[("NRO_STALE_SWEEP_BATCH_SIZE", raw)]);
+            // WHEN parsing
+            let err =
+                Cli::try_parse_from(["nro-dequeue"]).expect_err("out-of-range batch must fail");
+            // THEN the bounded parser rejects it
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{raw:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::serial(env)]
+    fn stale_sweep_ratio_validation_rejects_guard_disabling_values() {
+        // GIVEN values that parse as `f64` but must not silently disable the
+        // volume guard (NaN compares false against everything)
+        for raw in ["nan", "NaN", "-0.1", "1.5", "inf", "  "] {
+            set_stale_env(&[("NRO_STALE_SWEEP_MAX_DELETE_RATIO", raw)]);
+            // WHEN parsing
+            let err = Cli::try_parse_from(["nro-dequeue"]).expect_err("invalid ratio must fail");
+            // THEN it is a validation error, never a silent pass
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "{raw:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_sweep_ratio_accepts_the_valid_range() {
+        // GIVEN the endpoints and an interior value
+        for raw in ["0", "0.05", "1", " 0.5 "] {
+            // WHEN parsed
+            let v = parse_stale_sweep_max_delete_ratio(raw)
+                .unwrap_or_else(|e| panic!("{raw:?} should parse: {e}"));
+            // THEN it round-trips within bounds
+            assert!((0.0..=1.0).contains(&v), "{raw:?} out of range");
+        }
     }
 }

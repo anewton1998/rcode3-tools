@@ -68,6 +68,16 @@
 //!   failures are logged, never fatal. On [`Shutdown`], the loop stops claiming
 //!   at safe points, releases claimed-but-unstarted rows to `pending`, and
 //!   lets the one in-flight item finish.
+//! - **Drain-edge stale sweep.** When a productive round is followed by an
+//!   empty one — the moment the queue has drained — the worker sweeps its own
+//!   registry's stale `rdap_results` (rows no same-registry NRO delegation
+//!   contains) before parking idle, via [`crate::stale`]; `geofeed_entries`
+//!   follow by cascade. The sweep runs before the idle heartbeat so
+//!   `nro-enqueue` never starts the next cycle against a not-yet-swept
+//!   table. It fires once per drain episode (not per idle poll), is
+//!   suppressed by `dry_run` and by a triggered shutdown, and its counts
+//!   land in the `stale_*` stats fields. A sweep failure is logged and
+//!   counted as a skip — it never aborts the drain.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -85,6 +95,7 @@ use thiserror::Error;
 use crate::geofeed::{GeofeedReport, same_family_ordered, validate_geofeed};
 use crate::nro::should_skip_line;
 use crate::shutdown::Shutdown;
+use crate::stale;
 
 /// The RFC 9877 link relation type that marks a geofeed link.
 const GEOFEED_REL: &str = "geofeed";
@@ -181,6 +192,15 @@ pub struct DequeueStats {
     /// row or its geofeed entries). The network work succeeded; the database
     /// step did not.
     pub store_failed: usize,
+    /// Stale `rdap_results` rows deleted by drain-edge sweeps (see
+    /// [`crate::stale`]).
+    pub stale_results_deleted: u64,
+    /// `geofeed_entries` rows removed by `ON DELETE CASCADE` with those
+    /// deleted results.
+    pub stale_entries_cascaded: u64,
+    /// Drain-edge sweeps that stood down on a guard, or failed outright
+    /// (the reason is on the log; the drain continues either way).
+    pub stale_sweep_skips: usize,
 }
 
 /// Which stage of the pipeline a per-item failure came from, so the summary can
@@ -274,6 +294,9 @@ impl std::ops::AddAssign for DequeueStats {
         self.rdap_status_failed += o.rdap_status_failed;
         self.geofeed_failed += o.geofeed_failed;
         self.store_failed += o.store_failed;
+        self.stale_results_deleted += o.stale_results_deleted;
+        self.stale_entries_cascaded += o.stale_entries_cascaded;
+        self.stale_sweep_skips += o.stale_sweep_skips;
     }
 }
 
@@ -527,6 +550,20 @@ pub struct DequeueConfig {
     /// [`task_runs::TaskRunStatus::Running`] after a productive one. This is the
     /// signal `nro-enqueue` reads to decide whether the worker has drained.
     pub run_id: Option<i64>,
+    /// The registry this worker serves.
+    ///
+    /// The drain-edge stale sweep scopes its staleness check and delete to
+    /// this registry's rows (see [`crate::stale`]); it is the same registry
+    /// the worker's `topic` was derived from.
+    pub registry: Registry,
+    /// The drain-edge stale sweep, or `None` to disable it.
+    ///
+    /// When set, the worker runs [`crate::stale::sweep_registries`] for its
+    /// own registry each time a productive round is followed by an empty one
+    /// — the moment the queue has drained — before parking idle. A dry-run
+    /// round or a triggered shutdown suppresses the sweep; a sweep failure is
+    /// logged and counted as a skip, never fatal to the drain.
+    pub stale_sweep: Option<stale::SweepConfig>,
 }
 
 /// Drain one per-registry `topic` and process every IP record.
@@ -564,6 +601,10 @@ pub async fn dequeue_all(
     // released only AFTER the loop: during the loop every claimed row stays
     // `running`, so the loop keeps draining instead of re-claiming them.
     let mut to_release: Vec<i64> = Vec::new();
+    // Set once a round has done work, cleared when the next empty round fires
+    // the drain-edge stale sweep — so the sweep runs once per drain episode,
+    // not on every idle poll.
+    let mut pending_stale_sweep = false;
 
     // The claim loop runs inside an async block so that, whatever way it exits
     // (drained, `--max-items`, graceful shutdown, or a DB error via `?`), the
@@ -577,6 +618,15 @@ pub async fn dequeue_all(
 
             let jobs = queue::claim_many(db, topic, config.claim_batch, config.lease).await?;
             if jobs.is_empty() {
+                // Drain edge: the queue emptied after a productive round, so
+                // everything this worker could process is done. Sweep this
+                // registry's stale results before parking idle — and before
+                // the idle heartbeat, so `nro-enqueue` never sees `idle` and
+                // starts the next cycle against a not-yet-swept table.
+                if pending_stale_sweep {
+                    pending_stale_sweep = false;
+                    sweep_drained_registry(db, config, shutdown, &mut stats).await;
+                }
                 // Report the empty round before parking, so an observer sees
                 // `idle` during the poll sleep rather than a stale `running`.
                 heartbeat(db, config, task_runs::TaskRunStatus::Idle).await;
@@ -594,9 +644,11 @@ pub async fn dequeue_all(
                     _ => break,
                 }
             }
-            // A productive round: re-assert `running` (we may have been `idle`
-            // on the previous round) so the worker never looks idle while it
-            // still has work in hand.
+            // A productive round: arm the drain-edge sweep (the next empty
+            // round owes the sweep) and re-assert `running` (we may have been
+            // `idle` on the previous round) so the worker never looks idle
+            // while it still has work in hand.
+            pending_stale_sweep = true;
             heartbeat(db, config, task_runs::TaskRunStatus::Running).await;
 
             for job in jobs {
@@ -784,6 +836,71 @@ async fn finalize_or_release(
         queue::mark_done(db, id).await?;
     }
     Ok(())
+}
+
+/// Run the drain-edge stale sweep for this worker's registry and fold the
+/// report into `stats`.
+///
+/// Never fails: a sweep error is logged and counted as a skip, so a purge
+/// problem can never break the drain or strand the idle gate. Suppressed
+/// under `dry_run` — a dry-run round must not delete anything, even though
+/// stale rows from *earlier* real runs may well be on hand — and once
+/// `shutdown` is triggered (exit promptly; the next run's drain edge, or a
+/// `geofeed-purge` run, will do the sweep).
+async fn sweep_drained_registry(
+    db: &Db,
+    config: &DequeueConfig,
+    shutdown: &Shutdown,
+    stats: &mut DequeueStats,
+) {
+    let Some(sweep_config) = &config.stale_sweep else {
+        return;
+    };
+    if config.dry_run || shutdown.is_triggered() {
+        return;
+    }
+    let report = match stale::sweep_registries(db, &[config.registry], sweep_config).await {
+        Ok(report) => report,
+        Err(err) => {
+            stats.stale_sweep_skips += 1;
+            tracing::warn!(
+                registry = %config.registry,
+                %err,
+                "drain-edge stale sweep failed; continuing"
+            );
+            return;
+        }
+    };
+    for sweep in &report.sweeps {
+        match sweep.outcome {
+            stale::SweepOutcome::Executed {
+                results_deleted,
+                entries_cascaded,
+            } => {
+                stats.stale_results_deleted += results_deleted;
+                stats.stale_entries_cascaded += entries_cascaded;
+                // Only worth an info line when rows actually went; the
+                // nothing-was-stale no-op is the common case and would be
+                // pure noise at this point in every drain.
+                if results_deleted > 0 || entries_cascaded > 0 {
+                    tracing::info!(
+                        registry = %config.registry,
+                        results_deleted,
+                        entries_cascaded,
+                        "drain-edge stale sweep deleted rows"
+                    );
+                }
+            }
+            stale::SweepOutcome::Skipped(reason) => {
+                stats.stale_sweep_skips += 1;
+                tracing::info!(
+                    registry = %config.registry,
+                    reason = reason.as_str(),
+                    "drain-edge stale sweep stood down"
+                );
+            }
+        }
+    }
 }
 
 /// What an RDAP HTTP status code means for the queued item.

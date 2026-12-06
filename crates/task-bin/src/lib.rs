@@ -24,6 +24,9 @@
 //!   the dequeue pipeline to reject non-geofeed payloads before storing them.
 //! - [`shutdown`] — the cooperative [`shutdown::Shutdown`] flag and termination
 //!   signal handler that let a long-running worker drain gracefully on SIGTERM.
+//! - [`stale`] — the guarded stale-result sweep (rows no same-registry NRO
+//!   delegation contains) shared by `nro-dequeue`'s drain-edge purge and the
+//!   `geofeed-purge` binary.
 //! - [`taskrun`] — run-history recording over [`db::task_runs`]: each binary
 //!   publishes a summary row, and `nro-enqueue` reads `nro-dequeue`'s live
 //!   state to gate itself on the worker being idle.
@@ -38,4 +41,5 @@ pub mod nro_queue;
 pub mod nro_store;
 pub mod psl;
 pub mod shutdown;
+pub mod stale;
 pub mod taskrun;
