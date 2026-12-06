@@ -1344,3 +1344,267 @@ async fn metrics_disabled_writes_no_rows() {
     // THEN no hourly row was written
     assert!(metric_rows(&ctx.db, Registry::Apnic).await.is_empty());
 }
+
+// --- geofeed error recording ------------------------------------------
+//
+// The dequeue persists every geofeed problem (fetch failures, file-level
+// parse failures, dropped lines, repair warnings) to `geofeed_errors`,
+// keyed by the RDAP query network so a later lookup finds them by
+// containment of any IP in that network. These tests pin what lands in
+// the table for each failure shape, and that the replace-per-address
+// semantics clear the slate on a clean re-run.
+
+use db::geofeed_errors::{self, GeofeedErrorKind, GeofeedErrorSeverity};
+
+/// A mock RDAP host whose advertised geofeed serves bytes from a shared,
+/// swappable buffer: `/ip/…` gets the canned `ip network` answer
+/// advertising `http://127.0.0.1:<port>/geo.csv` (network
+/// `1.0.0.0–1.0.0.255`), and anything else gets the buffer's current
+/// bytes with status 200. Swapping the buffer between drains lets one
+/// address be replayed against a different feed.
+async fn spawn_mock_rdap_with_geofeed_body(body: Arc<Mutex<Vec<u8>>>) -> u16 {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock rdap+geofeed bind");
+    let port = listener
+        .local_addr()
+        .expect("mock rdap+geofeed addr")
+        .port();
+    let rdap_body = format!(
+        r#"{{"objectClassName":"ip network","handle":"TEST-NET","startAddress":"1.0.0.0","endAddress":"1.0.0.255","ipVersion":"v4","links":[{{"rel":"self","href":"http://127.0.0.1:{port}/ip/1.0.0.0","type":"application/rdap+json"}},{{"rel":"geofeed","href":"http://127.0.0.1:{port}/geo.csv","type":"application/geofeed+csv"}}]}}"#
+    );
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            // Read until the request line's terminator (same discipline as
+            // the broken-geofeed mock: a partial first read must not
+            // misroute the RDAP query into the feed branch).
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(2).any(|w| w == b"\r\n") {
+                let read = sock.read(&mut chunk).await.unwrap_or(0);
+                if read == 0 {
+                    break;
+                }
+                head.extend_from_slice(&chunk[..read]);
+            }
+            let text = String::from_utf8_lossy(&head);
+            let path = text.split_whitespace().nth(1).unwrap_or("");
+            let (body_bytes, ctype) = if path.starts_with("/ip/") {
+                (rdap_body.as_bytes().to_vec(), "application/rdap+json")
+            } else {
+                (body.lock().expect("feed buffer").clone(), "text/csv")
+            };
+            let header = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: {ctype}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body_bytes.len()
+            );
+            let mut response = header.into_bytes();
+            response.extend_from_slice(&body_bytes);
+            let _ = sock.write_all(&response).await;
+            let _ = sock.shutdown().await;
+        }
+    });
+    port
+}
+
+/// The errors recorded for `addr`, read back by containment.
+async fn recorded_errors(db: &db::Db, addr: &str) -> Vec<geofeed_errors::GeofeedErrorRow> {
+    let addr: IpAddr = addr.parse().expect("addr parses");
+    geofeed_errors::find_containing(db, addr)
+        .await
+        .expect("find containing")
+}
+
+#[tokio::test]
+async fn a_broken_geofeed_records_a_fetch_error_row() {
+    // GIVEN a mock RDAP host whose advertised geofeed 404s
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap_with_broken_geofeed(404).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the fetch failure is recorded as a fetch-kind error even
+    // though no result row was stored
+    assert_eq!(stats.saved, 0);
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1, "one fetch error recorded");
+    let row = &rows[0];
+    assert_eq!(row.kind, GeofeedErrorKind::Fetch);
+    assert_eq!(row.severity, GeofeedErrorSeverity::Error);
+    assert_eq!(row.code, "http_status");
+    assert_eq!(row.rdap_result_address.to_string(), "1.0.0.0");
+    assert_eq!(row.registry, Registry::Apnic);
+    // AND the lookup key is the RDAP query network, not the queried
+    // address: 1.0.0.5 is inside 1.0.0.0–1.0.0.255
+    assert_eq!(row.query_start.to_string(), "1.0.0.0");
+    assert_eq!(row.query_end.to_string(), "1.0.0.255");
+    assert!(
+        row.href
+            .contains(&format!("http://127.0.0.1:{port}/geo.csv"))
+    );
+    assert!(
+        row.detail.contains("404"),
+        "detail {0} names the status",
+        row.detail
+    );
+    assert_eq!(stats.geofeed_error_rows, 1);
+}
+
+#[tokio::test]
+async fn a_feed_with_bad_lines_records_field_errors_and_repair_warnings() {
+    // GIVEN a feed whose first line needs a repair and whose second line
+    // has an invalid country code
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(
+        b"1.0.0.0/24,US,US_CA,,\n203.0.113.0/24,X,,,\n".to_vec(),
+    ));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the item stored (the feed is still a geofeed) and both
+    // problems landed: the dropped line as an error, the repair as a
+    // warning
+    assert_eq!(stats.saved, 1);
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 2, "one error + one warning, got {rows:?}");
+    let field_err = rows
+        .iter()
+        .find(|r| r.code == "field_invalid")
+        .expect("field_invalid row");
+    assert_eq!(field_err.kind, GeofeedErrorKind::Parse);
+    assert_eq!(field_err.severity, GeofeedErrorSeverity::Error);
+    assert_eq!(field_err.line_number, Some(2));
+    assert_eq!(field_err.field.as_deref(), Some("alpha2code"));
+    assert_eq!(field_err.value.as_deref(), Some("X"));
+    let warn = rows
+        .iter()
+        .find(|r| r.code == "region_underscore_separator")
+        .expect("repair warning row");
+    assert_eq!(warn.severity, GeofeedErrorSeverity::Warning);
+    assert_eq!(warn.line_number, Some(1));
+    assert_eq!(warn.value.as_deref(), Some("US_CA"));
+    assert_eq!(stats.geofeed_error_rows, 2);
+}
+
+#[tokio::test]
+async fn a_clean_re_run_clears_recorded_errors() {
+    // GIVEN an address whose first feed had a bad line (errors recorded)
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(
+        b"1.0.0.0/24,US,US_CA,,\n203.0.113.0/24,X,,,\n".to_vec(),
+    ));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let config = live_config(Registry::Apnic);
+
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("first drain");
+    assert_eq!(recorded_errors(&ctx.db, "1.0.0.5").await.len(), 2);
+
+    // WHEN the feed is fixed and the address is processed again
+    *feed.lock().expect("feed buffer") = b"1.0.0.0/24,US,,,\n".to_vec();
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("second drain");
+
+    // THEN the clean verdict replaced the old errors: nothing is recorded
+    // against the address anymore
+    assert_eq!(stats.saved, 1);
+    assert_eq!(stats.geofeed_error_rows, 0);
+    assert!(recorded_errors(&ctx.db, "1.0.0.5").await.is_empty());
+}
+
+#[tokio::test]
+async fn a_non_utf8_feed_records_a_not_utf8_error() {
+    // GIVEN a feed whose bytes are not valid UTF-8
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(vec![0xFFu8, 0xFE, 0x41, 0x00, 0xC3]));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the file-level failure is recorded as a parse error (the
+    // result itself is still stored, just without the unusable CSV)
+    assert_eq!(stats.saved, 1);
+    assert_eq!(stats.geofeeds_invalid, 1);
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].code, "not_utf8");
+    assert_eq!(rows[0].kind, GeofeedErrorKind::Parse);
+    assert_eq!(rows[0].severity, GeofeedErrorSeverity::Error);
+    assert_eq!(stats.geofeed_error_rows, 1);
+}

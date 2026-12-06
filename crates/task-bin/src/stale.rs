@@ -15,6 +15,14 @@
 //! `prefix` — the overclaimed lines are the interesting data the `claim` /
 //! `sig_claim` columns exist to surface, not staleness.
 //!
+//! `geofeed_errors` rows are swept in the same pass but on their *own*
+//! staleness predicate — the same "no same-registry delegation contains the
+//! address" rule, evaluated against the error's `rdap_result_address`
+//! instead of a result row (they have no FK to cascade from: a fetch
+//! failure records an error without ever storing a result). The error sweep
+//! runs even when the registry's result set holds nothing stale, so
+//! orphaned fetch-failure errors are retired too.
+//!
 //! Like [`crate::nro_store::sweep`], the sweep is modelled as an *outcome*
 //! rather than a bare count, so "deleted nothing" and "refused to delete"
 //! never look alike. Four guards stand between a bad delegation-table state
@@ -29,8 +37,13 @@
 //!   delegation rows at all: a partial load (a registry missing from the
 //!   snapshot) would delete that registry's whole result set.
 //! - [`SweepSkipReason::VolumeTolerance`] — the stale share of the
-//!   registry's stored results exceeds the configured tolerance, which reads
-//!   as a truncated feed rather than a day of churn.
+//!   registry's stored rows exceeds the configured tolerance, which reads
+//!   as a truncated feed rather than a day of churn. The ratio folds the
+//!   `geofeed_errors` table into `rdap_results` (stale results + stale
+//!   errors over total results + total errors), because a fetch-failure
+//!   error lives in a block that stores no result row and so is invisible
+//!   to a results-only ratio — exactly the rows a truncated load could
+//!   otherwise wipe with no signal.
 //!
 //! The whole per-registry sequence (guards + deletes) runs inside one
 //! `REPEATABLE READ` transaction holding
@@ -57,7 +70,7 @@
 //! failure, which surfaces as a sweep error and is counted as a skip rather
 //! than corrupting anything.
 
-use db::{Db, nro, results, results::Registry};
+use db::{Db, geofeed_errors, nro, results, results::Registry};
 
 /// Default rows deleted per batch.
 pub const DEFAULT_BATCH_SIZE: u64 = 5_000;
@@ -134,12 +147,23 @@ impl SweepSkipReason {
 pub enum SweepOutcome {
     /// Stale results were deleted (or, under `dry_run`, would be).
     /// `entries_cascaded` counts the `geofeed_entries` rows removed by
-    /// cascade with those results.
+    /// cascade with those results; `errors_deleted` counts the
+    /// `geofeed_errors` rows removed by the same sweep on their own
+    /// staleness predicate.
     Executed {
         /// `rdap_results` rows deleted.
         results_deleted: u64,
         /// `geofeed_entries` rows removed by `ON DELETE CASCADE`.
         entries_cascaded: u64,
+        /// `geofeed_errors` rows deleted by the mirrored staleness
+        /// predicate (see [`db::geofeed_errors::delete_stale_errors_tx`]).
+        ///
+        /// These rows are covered by the volume-tolerance guard: the
+        /// guard's stale/total ratio folds the error table into the
+        /// results table, so a truncated delegation load cannot wipe a
+        /// registry's whole error set while the results-only ratio stays
+        /// blind to it.
+        errors_deleted: u64,
     },
     /// The sweep stood down; [`SweepSkipReason`] says why.
     Skipped(SweepSkipReason),
@@ -184,6 +208,15 @@ impl SweepReport {
         })
     }
 
+    /// Total `geofeed_errors` rows deleted by those sweeps (on the errors'
+    /// own staleness predicate, not by cascade).
+    pub fn errors_deleted(&self) -> u64 {
+        self.sweeps.iter().fold(0, |acc, s| match s.outcome {
+            SweepOutcome::Executed { errors_deleted, .. } => acc + errors_deleted,
+            SweepOutcome::Skipped(_) => acc,
+        })
+    }
+
     /// How many registries the sweep stood down on, and why — the skip
     /// reasons as `registry -> token` pairs for the detail JSON.
     fn skipped_map(&self) -> serde_json::Map<String, serde_json::Value> {
@@ -214,6 +247,7 @@ impl SweepReport {
                 .collect::<Vec<_>>(),
             "results_deleted": self.results_deleted(),
             "entries_cascaded": self.entries_cascaded(),
+            "errors_deleted": self.errors_deleted(),
             "skipped": self.skipped_map(),
         })
     }
@@ -279,23 +313,26 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
 
     let stale = results::count_stale_results_tx(&mut tx, registry).await?;
     let total = results::count_results_for_registry_tx(&mut tx, registry).await?;
-    if volume_exceeds_tolerance(stale, total, config.max_delete_ratio) {
+    // The guard weighs the error table alongside the results table. A
+    // fetch-failure error lives in a block that stores no result row, so
+    // the results-only ratio is structurally blind to it: a truncated
+    // (non-empty) delegation load that drops exactly those blocks leaves
+    // every result still delegated (stale = 0, guard can't trip) while
+    // making the whole `geofeed_errors` set stale. Folding both tables
+    // into one ratio keeps the guard's purpose — "a large share means a
+    // truncated feed, not a day of churn" — honest for the table that
+    // now carries the rows the results guard cannot see.
+    let stale_errors = geofeed_errors::count_stale_errors_tx(&mut tx, registry).await?;
+    let total_errors = geofeed_errors::count_for_registry_tx(&mut tx, registry).await?;
+    if volume_exceeds_tolerance(
+        stale + stale_errors,
+        total + total_errors,
+        config.max_delete_ratio,
+    ) {
         tx.rollback().await?;
         return Ok(RegistrySweep {
             registry,
             outcome: SweepOutcome::Skipped(SweepSkipReason::VolumeTolerance),
-        });
-    }
-
-    if stale == 0 {
-        // Nothing stale: an executed no-op, distinct from a guard skip.
-        tx.rollback().await?;
-        return Ok(RegistrySweep {
-            registry,
-            outcome: SweepOutcome::Executed {
-                results_deleted: 0,
-                entries_cascaded: 0,
-            },
         });
     }
 
@@ -307,6 +344,7 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
             outcome: SweepOutcome::Executed {
                 results_deleted: stale,
                 entries_cascaded: entries,
+                errors_deleted: stale_errors,
             },
         });
     }
@@ -321,12 +359,27 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
             break;
         }
     }
+    // Error rows are swept on their own staleness predicate, not by
+    // cascade: a fetch-failure error has no result row to hang off, so it
+    // must be retired even when the registry's result set held nothing
+    // stale. This is why the old `stale == 0` early return is gone — it
+    // would have skipped those orphans.
+    let mut errors_deleted = 0u64;
+    loop {
+        let e =
+            geofeed_errors::delete_stale_errors_tx(&mut tx, registry, config.batch_size).await?;
+        errors_deleted += e;
+        if e == 0 {
+            break;
+        }
+    }
     tx.commit().await?;
     Ok(RegistrySweep {
         registry,
         outcome: SweepOutcome::Executed {
             results_deleted: deleted,
             entries_cascaded: cascaded,
+            errors_deleted,
         },
     })
 }
@@ -353,10 +406,11 @@ fn volume_exceeds_tolerance(stale: u64, total: u64, max_ratio: f64) -> bool {
 mod tests {
     use super::*;
 
-    fn executed(results_deleted: u64, entries_cascaded: u64) -> SweepOutcome {
+    fn executed(results_deleted: u64, entries_cascaded: u64, errors_deleted: u64) -> SweepOutcome {
         SweepOutcome::Executed {
             results_deleted,
             entries_cascaded,
+            errors_deleted,
         }
     }
 
@@ -431,7 +485,7 @@ mod tests {
         let r = report(&[
             RegistrySweep {
                 registry: Registry::Arin,
-                outcome: executed(7, 21),
+                outcome: executed(7, 21, 3),
             },
             RegistrySweep {
                 registry: Registry::Apnic,
@@ -439,21 +493,23 @@ mod tests {
             },
             RegistrySweep {
                 registry: Registry::Ripencc,
-                outcome: executed(4, 0),
+                outcome: executed(4, 0, 1),
             },
         ]);
         // THEN the totals ignore the skipped registry
         assert_eq!(r.results_deleted(), 11);
         assert_eq!(r.entries_cascaded(), 21);
+        assert_eq!(r.errors_deleted(), 4);
     }
 
     #[test]
     fn an_empty_report_totals_zero() {
         // GIVEN nothing was swept
         let r = report(&[]);
-        // THEN both totals are zero
+        // THEN all totals are zero
         assert_eq!(r.results_deleted(), 0);
         assert_eq!(r.entries_cascaded(), 0);
+        assert_eq!(r.errors_deleted(), 0);
     }
 
     #[test]
@@ -467,7 +523,7 @@ mod tests {
         let r = report(&[
             RegistrySweep {
                 registry: Registry::Arin,
-                outcome: executed(2, 5),
+                outcome: executed(2, 5, 9),
             },
             RegistrySweep {
                 registry: Registry::Lacnic,
@@ -483,6 +539,7 @@ mod tests {
         assert_eq!(json["max_delete_ratio"], 0.25);
         assert_eq!(json["results_deleted"], 2);
         assert_eq!(json["entries_cascaded"], 5);
+        assert_eq!(json["errors_deleted"], 9);
         assert_eq!(json["registries"], serde_json::json!(["arin", "lacnic"]));
         assert_eq!(json["skipped"]["lacnic"], "registry_not_delegated");
         assert!(json["skipped"].get("arin").is_none());
@@ -493,7 +550,7 @@ mod tests {
         // GIVEN an all-executed report
         let r = report(&[RegistrySweep {
             registry: Registry::Afrinic,
-            outcome: executed(1, 1),
+            outcome: executed(1, 1, 0),
         }]);
         // THEN the skip map is present but empty
         let json = r.to_detail_json(&SweepConfig::default());

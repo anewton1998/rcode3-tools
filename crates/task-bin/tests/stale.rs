@@ -76,13 +76,14 @@ async fn total_entries(db: &db::Db) -> i64 {
 }
 
 /// The single executed outcome a one-registry sweep must produce.
-fn only_executed(report: &stale::SweepReport) -> (u64, u64) {
+fn only_executed(report: &stale::SweepReport) -> (u64, u64, u64) {
     assert_eq!(report.sweeps.len(), 1, "one registry swept");
     match report.sweeps[0].outcome {
         SweepOutcome::Executed {
             results_deleted,
             entries_cascaded,
-        } => (results_deleted, entries_cascaded),
+            errors_deleted,
+        } => (results_deleted, entries_cascaded, errors_deleted),
         SweepOutcome::Skipped(reason) => panic!("expected an executed sweep, skipped: {reason:?}"),
     }
 }
@@ -183,7 +184,7 @@ async fn a_stale_share_within_tolerance_is_deleted() {
         .await
         .expect("sweep");
     // THEN only the uncovered row is deleted
-    assert_eq!(only_executed(&report), (1, 0));
+    assert_eq!(only_executed(&report), (1, 0, 0));
     assert!(
         results::get_rdap_result(&ctx.db, stale_addr)
             .await
@@ -218,7 +219,7 @@ async fn dry_run_counts_without_deleting() {
         .await
         .expect("sweep");
     // THEN the report says what *would* go, and nothing actually did
-    assert_eq!(only_executed(&report), (1, 2));
+    assert_eq!(only_executed(&report), (1, 2, 0));
     assert!(
         results::get_rdap_result(&ctx.db, addr)
             .await
@@ -254,7 +255,7 @@ async fn a_real_sweep_drains_results_and_cascades_entries() {
         .await
         .expect("sweep");
     // THEN all three results went, with all five entries cascaded
-    assert_eq!(only_executed(&report), (3, 5));
+    assert_eq!(only_executed(&report), (3, 5, 0));
     assert_eq!(total_entries(&ctx.db).await, 0);
     assert_eq!(
         results::count_results_for_registry(&ctx.db, Registry::Arin)
@@ -317,7 +318,7 @@ async fn a_held_purge_lock_makes_the_sweep_stand_down() {
     )
     .await
     .expect("second sweep");
-    assert_eq!(only_executed(&report), (1, 0));
+    assert_eq!(only_executed(&report), (1, 0, 0));
 }
 
 #[tokio::test]
@@ -331,7 +332,7 @@ async fn a_sweep_with_nothing_stale_reports_an_executed_noop() {
         .await
         .expect("sweep");
     // THEN it reports an executed no-op, not a skip
-    assert_eq!(only_executed(&report), (0, 0));
+    assert_eq!(only_executed(&report), (0, 0, 0));
 }
 
 #[tokio::test]
@@ -364,14 +365,16 @@ async fn a_multi_registry_sweep_keeps_registries_independent() {
         report.sweeps[0].outcome,
         SweepOutcome::Executed {
             results_deleted: 0,
-            entries_cascaded: 0
+            entries_cascaded: 0,
+            errors_deleted: 0
         }
     );
     assert_eq!(
         report.sweeps[1].outcome,
         SweepOutcome::Executed {
             results_deleted: 1,
-            entries_cascaded: 0
+            entries_cascaded: 0,
+            errors_deleted: 0
         }
     );
     assert!(
@@ -381,4 +384,127 @@ async fn a_multi_registry_sweep_keeps_registries_independent() {
             .is_none()
     );
     assert_eq!(report.results_deleted(), 1);
+}
+
+// --- geofeed_errors sweep ---------------------------------------------
+//
+// The error table has no FK to cascade from (a fetch failure records an
+// error without ever storing a result), so the sweep retires error rows
+// on their own staleness predicate. What is pinned here is that the same
+// sweep pass removes them alongside the results — including orphans with
+// no result row at all — and reports the count.
+
+/// Attach `n` geofeed error rows to `addr` under `registry`.
+async fn attach_errors(db: &db::Db, addr: IpAddr, registry: Registry, n: u64) {
+    let mut tx = db.pool().begin().await.expect("begin");
+    let errors: Vec<db::geofeed_errors::NewGeofeedError> = (0..n)
+        .map(|i| db::geofeed_errors::NewGeofeedError {
+            href: format!("https://example.com/geo{i}.csv"),
+            kind: db::geofeed_errors::GeofeedErrorKind::Fetch,
+            severity: db::geofeed_errors::GeofeedErrorSeverity::Error,
+            code: "transport".into(),
+            line_number: None,
+            field: None,
+            value: None,
+            detail: "synthetic fetch failure".into(),
+        })
+        .collect();
+    db::geofeed_errors::replace_errors_tx(&mut tx, addr, registry, None, None, &errors)
+        .await
+        .expect("replace errors");
+    tx.commit().await.expect("commit");
+}
+
+/// Count every remaining `geofeed_errors` row.
+async fn total_errors(db: &db::Db) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM geofeed_errors")
+        .fetch_one(db.pool())
+        .await
+        .expect("count errors")
+}
+
+#[tokio::test]
+async fn the_sweep_retires_errors_with_their_addresses() {
+    // GIVEN a covered result and a stale result, each with errors, plus an
+    // orphan fetch-failure error whose address has no result row at all
+    let ctx = db::testutil::fresh_db().await;
+    let covered: IpAddr = "192.0.2.10".parse().unwrap();
+    let stale_addr: IpAddr = "192.0.2.200".parse().unwrap();
+    let orphan: IpAddr = "203.0.113.7".parse().unwrap();
+    store_result(&ctx.db, covered, Registry::Arin).await;
+    store_result(&ctx.db, stale_addr, Registry::Arin).await;
+    // The /25 covers .10 but not .200; 203.0.113.0/24 is not delegated.
+    delegate(&ctx.db, &[delegated(Registry::Arin, "192.0.2.0/25")]).await;
+    attach_errors(&ctx.db, covered, Registry::Arin, 1).await;
+    attach_errors(&ctx.db, stale_addr, Registry::Arin, 2).await;
+    attach_errors(&ctx.db, orphan, Registry::Arin, 1).await;
+    // WHEN sweeping with a tolerant guard
+    let config = SweepConfig {
+        max_delete_ratio: 1.0,
+        ..SweepConfig::default()
+    };
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &config)
+        .await
+        .expect("sweep");
+    // THEN the stale result goes, and with it its two errors plus the
+    // orphan — three error rows retired, the covered one left alone
+    assert_eq!(only_executed(&report), (1, 0, 3));
+    assert_eq!(total_errors(&ctx.db).await, 1);
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_orphan_errors_even_when_no_results_are_stale() {
+    // GIVEN a fully-delegated result set (nothing stale) but one orphan
+    // error whose address is undeligated
+    let ctx = db::testutil::fresh_db().await;
+    let covered: IpAddr = "192.0.2.10".parse().unwrap();
+    let orphan: IpAddr = "203.0.113.7".parse().unwrap();
+    store_result(&ctx.db, covered, Registry::Arin).await;
+    delegate(&ctx.db, &[delegated(Registry::Arin, "192.0.2.0/24")]).await;
+    attach_errors(&ctx.db, orphan, Registry::Arin, 2).await;
+    // AND the volume guard widened so this small fixture (2 stale errors
+    // of 3 total rows) exercises the orphan-purge path rather than the
+    // guard (the guard's coverage of errors is tested separately below)
+    let config = SweepConfig {
+        max_delete_ratio: 1.0,
+        ..SweepConfig::default()
+    };
+    // WHEN sweeping
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &config)
+        .await
+        .expect("sweep");
+    // THEN no results went but both orphan errors did — the old
+    // `stale == 0` early return would have skipped them
+    assert_eq!(only_executed(&report), (0, 0, 2));
+    assert_eq!(total_errors(&ctx.db).await, 0);
+}
+
+#[tokio::test]
+async fn the_volume_guard_covers_stale_errors() {
+    // GIVEN a clean result set (nothing stale) but a stale orphan error
+    // whose share of the registry's total rows exceeds the default 5%
+    // tolerance — the shape the results-only guard is blind to
+    let ctx = db::testutil::fresh_db().await;
+    let covered: IpAddr = "192.0.2.10".parse().unwrap();
+    let orphan: IpAddr = "203.0.113.7".parse().unwrap();
+    store_result(&ctx.db, covered, Registry::Arin).await;
+    delegate(&ctx.db, &[delegated(Registry::Arin, "192.0.2.0/24")]).await;
+    // 1 clean result + 1 stale error = 1/2 = 50% stale, far over 5%.
+    attach_errors(&ctx.db, orphan, Registry::Arin, 1).await;
+    // WHEN sweeping with the default tolerance
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &SweepConfig::default())
+        .await
+        .expect("sweep");
+    // THEN the guard trips on the error share and the whole sweep stands
+    // down — the orphan error survives rather than being wiped by what
+    // looks like a truncated load
+    assert_eq!(
+        report.sweeps[0].outcome,
+        SweepOutcome::Skipped(SweepSkipReason::VolumeTolerance)
+    );
+    assert_eq!(
+        total_errors(&ctx.db).await,
+        1,
+        "the guard left the error in place"
+    );
 }

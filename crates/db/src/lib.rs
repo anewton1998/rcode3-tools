@@ -14,6 +14,11 @@
 //! - [`geofeed`] — per-line geofeed entry store (each valid RFC 8805 line,
 //!   mapped back to its `rdap_results` row, queryable by `inet` containment,
 //!   by registry, and by country).
+//! - [`geofeed_errors`] — geofeed problem store (fetch failures, file-level
+//!   and per-line parse failures, repair warnings), keyed by the RDAP query
+//!   network so [`geofeed_errors::find_containing`](geofeed_errors::find_containing)
+//!   answers "what is wrong with the geofeed behind this IP", retired by
+//!   the same stale-purge sweep as the results.
 //! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
 //!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
 //!   domain is within the scope of a public suffix (and its eTLD / eTLD+1),
@@ -31,6 +36,7 @@
 pub mod config;
 pub mod error;
 pub mod geofeed;
+pub mod geofeed_errors;
 pub mod metrics;
 pub mod nro;
 pub mod pool;

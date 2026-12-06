@@ -567,7 +567,9 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         store_failed = total.store_failed,
         stale_results_deleted = total.stale_results_deleted,
         stale_entries_cascaded = total.stale_entries_cascaded,
+        stale_errors_deleted = total.stale_errors_deleted,
         stale_sweep_skips = total.stale_sweep_skips,
+        geofeed_error_rows = total.geofeed_error_rows,
         "dequeue complete (all workers)"
     );
 
@@ -729,7 +731,9 @@ fn stats_detail(
         "store_failed": stats.store_failed,
         "stale_results_deleted": stats.stale_results_deleted,
         "stale_entries_cascaded": stats.stale_entries_cascaded,
+        "stale_errors_deleted": stats.stale_errors_deleted,
         "stale_sweep_skips": stats.stale_sweep_skips,
+        "geofeed_error_rows": stats.geofeed_error_rows,
         "dry_run": dry_run,
     })
     .to_string()

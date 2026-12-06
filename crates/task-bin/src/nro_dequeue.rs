@@ -25,6 +25,16 @@
 //!   `sig_query_*` counters). The signature axis catches what per-line claims
 //!   cannot: a signature broader than the queried resource leaves every line
 //!   `contained` while the authenticator itself overclaims.
+//! - **Geofeed problems are recorded, not just logged.** Every fetch
+//!   failure and every validation report (dropped lines as errors, repairs
+//!   as warnings) is persisted to [`db::geofeed_errors`], keyed by the
+//!   RDAP query network so a later lookup can answer "what is wrong with
+//!   the geofeed behind this IP" by containment. The write is
+//!   replace-per-address: the table always shows the latest verdict per
+//!   address, and a clean re-run clears it. Fetch failures record on
+//!   their own transaction (the item never reaches the result store);
+//!   parse-level problems ride the result transaction. The drain-edge
+//!   sweep retires them with the results.
 //! - **Per-registry queue + rate limiting.** Each worker drains one
 //!   registry-scoped topic (`nro-delegations/<registry>`) with
 //!   [`queue::claim_many`], and its in-memory [`HostRateLimiter`] applies a
@@ -95,6 +105,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
+use db::geofeed_errors::{self, GeofeedErrorKind, GeofeedErrorSeverity, NewGeofeedError};
 use db::{Db, geofeed, metrics, queue, results, results::Registry, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::RdapClientError;
@@ -150,6 +161,12 @@ pub struct DequeueStats {
     /// Persisted lines that needed a recoverable-error repair to pass strict
     /// RFC 8805 validation (a subset of [`Self::geofeed_rows`]).
     pub geofeed_lines_recovered: usize,
+    /// `geofeed_errors` rows persisted by this pass: fetch failures,
+    /// file-level and per-line parse problems, and repair warnings.
+    ///
+    /// Counted on every write path, including the fetch-failure path whose
+    /// item never reaches the result store.
+    pub geofeed_error_rows: usize,
     /// Downloaded geofeed files that carried a well-formed RFC 9632 RPKI
     /// signature (stored on the result row).
     pub geofeeds_signed: usize,
@@ -212,6 +229,9 @@ pub struct DequeueStats {
     /// `geofeed_entries` rows removed by `ON DELETE CASCADE` with those
     /// deleted results.
     pub stale_entries_cascaded: u64,
+    /// `geofeed_errors` rows deleted by those sweeps (on the errors' own
+    /// staleness predicate, not by cascade).
+    pub stale_errors_deleted: u64,
     /// Drain-edge sweeps that stood down on a guard, or failed outright
     /// (the reason is on the log; the drain continues either way).
     pub stale_sweep_skips: usize,
@@ -292,6 +312,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.geofeed_not_applicable += o.geofeed_not_applicable;
         self.geofeeds_invalid += o.geofeeds_invalid;
         self.geofeed_lines_recovered += o.geofeed_lines_recovered;
+        self.geofeed_error_rows += o.geofeed_error_rows;
         self.geofeeds_signed += o.geofeeds_signed;
         self.sig_contained += o.sig_contained;
         self.sig_partially_overclaimed += o.sig_partially_overclaimed;
@@ -311,6 +332,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.store_failed += o.store_failed;
         self.stale_results_deleted += o.stale_results_deleted;
         self.stale_entries_cascaded += o.stale_entries_cascaded;
+        self.stale_errors_deleted += o.stale_errors_deleted;
         self.stale_sweep_skips += o.stale_sweep_skips;
     }
 }
@@ -1160,17 +1182,20 @@ async fn sweep_drained_registry(
             stale::SweepOutcome::Executed {
                 results_deleted,
                 entries_cascaded,
+                errors_deleted,
             } => {
                 stats.stale_results_deleted += results_deleted;
                 stats.stale_entries_cascaded += entries_cascaded;
+                stats.stale_errors_deleted += errors_deleted;
                 // Only worth an info line when rows actually went; the
                 // nothing-was-stale no-op is the common case and would be
                 // pure noise at this point in every drain.
-                if results_deleted > 0 || entries_cascaded > 0 {
+                if results_deleted > 0 || entries_cascaded > 0 || errors_deleted > 0 {
                     tracing::info!(
                         registry = %config.registry,
                         results_deleted,
                         entries_cascaded,
+                        errors_deleted,
                         "drain-edge stale sweep deleted rows"
                     );
                 }
@@ -1414,28 +1439,68 @@ async fn process_item(
     let mut csv: Option<Vec<u8>> = None;
     let mut entries: Vec<geofeed::NewGeofeedEntry> = Vec::new();
     let mut signature: Option<results::NewGeofeedSignature> = None;
+    // Problems found with this item's geofeed, to persist alongside the
+    // result. Empty means "no problems" — the replace in the store
+    // transaction then clears any errors an earlier run left behind.
+    let mut errors: Vec<NewGeofeedError> = Vec::new();
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
-        let resp = geofeed_client
-            .get(href)
-            .send()
-            .await
-            .map_err(|err| ItemFailure::at(FailureStage::Geofeed, &url, err))?;
+        let resp = match geofeed_client.get(href).send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                record_fetch_failure(
+                    stats,
+                    db,
+                    addr,
+                    registry,
+                    job_id,
+                    qnet,
+                    href,
+                    "transport",
+                    &err.to_string(),
+                )
+                .await;
+                return Err(ItemFailure::at(FailureStage::Geofeed, &url, err));
+            }
+        };
         // A non-success status means we could not fetch the feed at all (a 404,
         // a 5xx outage, a redirect loop, …). That is a transient fetch failure,
         // not a format verdict, so surface it as an error and let the job retry
         // rather than mis-classifying a broken host as a permanently-bad feed.
         if !resp.status().is_success() {
-            return Err(ItemFailure::at(
-                FailureStage::Geofeed,
-                url,
-                format!("geofeed {href}: HTTP {}", resp.status()),
-            ));
+            let detail = format!("geofeed {href}: HTTP {}", resp.status());
+            record_fetch_failure(
+                stats,
+                db,
+                addr,
+                registry,
+                job_id,
+                qnet,
+                href,
+                "http_status",
+                &detail,
+            )
+            .await;
+            return Err(ItemFailure::at(FailureStage::Geofeed, url, detail));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|err| ItemFailure::at(FailureStage::Geofeed, &url, err))?;
+        let bytes = match resp.bytes().await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                record_fetch_failure(
+                    stats,
+                    db,
+                    addr,
+                    registry,
+                    job_id,
+                    qnet,
+                    href,
+                    "transport",
+                    &err.to_string(),
+                )
+                .await;
+                return Err(ItemFailure::at(FailureStage::Geofeed, &url, err));
+            }
+        };
         // Validate the download against RFC 8805 before storing it. Field-level
         // failures are logged regardless of the file-level outcome; a file with
         // no valid entries (or non-UTF-8 bytes) is rejected and its CSV is
@@ -1445,6 +1510,10 @@ async fn process_item(
             Ok(mut report) => {
                 log_geofeed_failures(href, addr, &report);
                 log_geofeed_recoveries(href, addr, &report);
+                // Project the per-line problems (dropped lines as errors,
+                // repairs as warnings) into persisted rows before
+                // `report.entries` is consumed below.
+                errors.extend(report_problems(href, &report));
                 if report.is_geofeed() {
                     stats.geofeeds += 1;
                     stats.geofeed_lines_recovered += report.recovered_entries;
@@ -1490,23 +1559,44 @@ async fn process_item(
                         "downloaded geofeed has no valid RFC 8805 entries, not stored"
                     );
                     stats.geofeeds_invalid += 1;
+                    errors.push(NewGeofeedError {
+                        href: href.to_string(),
+                        kind: GeofeedErrorKind::Parse,
+                        severity: GeofeedErrorSeverity::Error,
+                        code: "no_valid_entries".to_string(),
+                        line_number: None,
+                        field: None,
+                        value: None,
+                        detail: "downloaded geofeed has no valid RFC 8805 entries".to_string(),
+                    });
                 }
             }
             Err(err) => {
                 tracing::warn!(%href, %addr, reason = %err, "downloaded geofeed is not RFC 8805, not stored");
                 stats.geofeeds_invalid += 1;
+                errors.push(NewGeofeedError {
+                    href: href.to_string(),
+                    kind: GeofeedErrorKind::Parse,
+                    severity: GeofeedErrorSeverity::Error,
+                    code: "not_utf8".to_string(),
+                    line_number: None,
+                    field: None,
+                    value: None,
+                    detail: err.to_string(),
+                });
             }
         }
     }
 
-    // Store the result and refresh its geofeed entries atomically. The entry
-    // replace runs even when `entries` is empty, so a feed that is absent or has
-    // become invalid clears any rows left by an earlier run. The result row is
-    // written first because `geofeed_entries` has a foreign key to it.
+    // Store the result and refresh its geofeed entries and error records
+    // atomically. The entry and error replaces run even when their sets are
+    // empty, so a feed that is absent or has become clean clears any rows
+    // left by an earlier run. The result row is written first because
+    // `geofeed_entries` has a foreign key to it.
     //
     // The whole store is one fallible unit so any of its failures can be
     // reported with the query URL that produced the data being stored.
-    let inserted = async {
+    let (inserted, error_rows) = async {
         let mut tx = db.pool().begin().await?;
         results::upsert_rdap_result_tx(
             &mut tx,
@@ -1522,13 +1612,17 @@ async fn process_item(
         )
         .await?;
         let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
+        let error_rows =
+            geofeed_errors::replace_errors_tx(&mut tx, addr, registry, Some(job_id), qnet, &errors)
+                .await?;
         tx.commit().await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(inserted)
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inserted, error_rows))
     }
     .await
     .map_err(|err| ItemFailure::at(FailureStage::Store, &url, err))?;
     stats.saved += 1;
     stats.geofeed_rows += usize::try_from(inserted).unwrap_or(usize::MAX);
+    stats.geofeed_error_rows += usize::try_from(error_rows).unwrap_or(usize::MAX);
     tracing::info!(%url, %addr, "rdap result stored");
     Ok(ItemOutcome::Stored)
 }
@@ -1642,6 +1736,119 @@ fn log_geofeed_recoveries(href: &str, addr: IpAddr, report: &GeofeedReport) {
             logged = report.recoveries.len(),
             "additional geofeed line repairs suppressed"
         );
+    }
+}
+
+/// Project a validation report's per-line problems into persisted
+/// [`NewGeofeedError`] rows: dropped lines as `field_invalid` errors,
+/// repairs as warnings keyed by the [`RecoveryKind`](crate::geofeed::RecoveryKind)
+/// token, and the validator's truncation flags as summary rows.
+///
+/// The report's lists are already bounded by the validator, so the row count
+/// this produces is bounded too — the same cap that limits the log limits the
+/// table.
+fn report_problems(href: &str, report: &GeofeedReport) -> Vec<NewGeofeedError> {
+    let mut problems = Vec::new();
+    for failure in &report.failures {
+        problems.push(NewGeofeedError {
+            href: href.to_string(),
+            kind: GeofeedErrorKind::Parse,
+            severity: GeofeedErrorSeverity::Error,
+            code: "field_invalid".to_string(),
+            line_number: Some(failure.line as i64),
+            field: Some(failure.field.to_string()),
+            value: Some(failure.value.clone()),
+            detail: format!(
+                "line {}: field {} failed RFC 8805 validation",
+                failure.line, failure.field
+            ),
+        });
+    }
+    if report.failures_truncated {
+        problems.push(NewGeofeedError {
+            href: href.to_string(),
+            kind: GeofeedErrorKind::Parse,
+            severity: GeofeedErrorSeverity::Error,
+            code: "failures_truncated".to_string(),
+            line_number: None,
+            field: None,
+            value: None,
+            detail: format!(
+                "additional geofeed field failures suppressed ({} logged)",
+                report.failures.len()
+            ),
+        });
+    }
+    for recovery in &report.recoveries {
+        problems.push(NewGeofeedError {
+            href: href.to_string(),
+            kind: GeofeedErrorKind::Parse,
+            severity: GeofeedErrorSeverity::Warning,
+            code: recovery.kind.to_string(),
+            line_number: Some(recovery.line as i64),
+            field: None,
+            value: Some(recovery.from.clone()),
+            detail: format!(
+                "line {} repaired: {} -> {}",
+                recovery.line, recovery.from, recovery.to
+            ),
+        });
+    }
+    if report.recoveries_truncated {
+        problems.push(NewGeofeedError {
+            href: href.to_string(),
+            kind: GeofeedErrorKind::Parse,
+            severity: GeofeedErrorSeverity::Warning,
+            code: "recoveries_truncated".to_string(),
+            line_number: None,
+            field: None,
+            value: None,
+            detail: format!(
+                "additional geofeed line repairs suppressed ({} logged)",
+                report.recoveries.len()
+            ),
+        });
+    }
+    problems
+}
+
+/// Best-effort record of a geofeed fetch failure.
+///
+/// The fetch-failure path never reaches the result-store transaction (the
+/// item fails whole, by design), so the error is written on its own
+/// transaction here. Recording must never change the job's failure
+/// semantics: a failed error write is logged and swallowed, and the caller
+/// still returns the original fetch failure.
+///
+/// The replace-per-address semantics mean each failed attempt overwrites the
+/// address's error set, so the table always shows the latest verdict.
+#[allow(clippy::too_many_arguments)]
+async fn record_fetch_failure(
+    stats: &mut DequeueStats,
+    db: &Db,
+    addr: IpAddr,
+    registry: Registry,
+    job_id: i64,
+    qnet: Option<(IpAddr, IpAddr)>,
+    href: &str,
+    code: &str,
+    detail: &str,
+) {
+    let errors = [NewGeofeedError {
+        href: href.to_string(),
+        kind: GeofeedErrorKind::Fetch,
+        severity: GeofeedErrorSeverity::Error,
+        code: code.to_string(),
+        line_number: None,
+        field: None,
+        value: None,
+        detail: detail.to_string(),
+    }];
+    match geofeed_errors::replace_errors(db, addr, registry, Some(job_id), qnet, &errors).await {
+        Ok(n) => stats.geofeed_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
+        Err(err) => {
+            tracing::warn!(%addr, %href, %err, "failed to record geofeed fetch error");
+        }
     }
 }
 
