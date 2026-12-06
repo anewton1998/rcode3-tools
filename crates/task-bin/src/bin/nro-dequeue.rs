@@ -39,7 +39,8 @@ use icann_rdap_client::iana::qtype_to_bootstrap_url;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, QueryType, create_client};
 use task_bin::cli::{DbArgs, parse_bounded, parse_ratio};
 use task_bin::nro_dequeue::{
-    DequeueConfig, DequeueStats, RateLimitOverride, RateLimitSpec, dequeue_all, effective_for,
+    DequeueConfig, DequeueStats, MetricsConfig, RateLimitOverride, RateLimitSpec, dequeue_all,
+    effective_for,
 };
 use task_bin::nro_queue::{dequeue_task_for, topic_for};
 use task_bin::shutdown::{Shutdown, wait_for_termination};
@@ -66,6 +67,13 @@ const DEFAULT_IDLE_POLL_SECS: u64 = 30;
 const RPM_RANGE: (u32, u32) = (1, 600);
 /// Inclusive bounds for the burst knob (CLI policy).
 const BURST_RANGE: (u32, u32) = (1, 100);
+/// Default hourly-metrics retention (days): a week of drain-rate history,
+/// which is long enough to see a full refresh cycle and small enough that the
+/// table stays under a thousand rows.
+const DEFAULT_METRICS_KEEP_DAYS: u64 = 7;
+/// Upper bound on the hourly-metrics retention window (10 years), so a typo
+/// cannot mean "keep forever".
+const MAX_METRICS_KEEP_DAYS: u64 = 3_650;
 
 /// Dequeue the per-registry NRO queues and query RDAP for each IP record.
 #[derive(Debug, Parser)]
@@ -219,6 +227,31 @@ struct Cli {
     )]
     stale_sweep_max_delete_ratio: f64,
 
+    /// Record hourly dequeue-rate measurements into `dequeue_hourly_metrics`
+    /// (one additive row per UTC hour per registry: counters, busy vs idle
+    /// seconds, and the rate configured at the time). Set false to stop
+    /// writing them.
+    /// Env: `NRO_METRICS_ENABLED` (`true`/`false`).
+    #[arg(
+        long,
+        env = "NRO_METRICS_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
+    metrics_enabled: bool,
+
+    /// Days of hourly dequeue-rate rows to keep for each registry; a worker
+    /// prunes its own registry's expired hours as each hour closes.
+    /// Env: `NRO_METRICS_KEEP_DAYS` (1..=3650).
+    #[arg(
+        long,
+        env = "NRO_METRICS_KEEP_DAYS",
+        default_value_t = DEFAULT_METRICS_KEEP_DAYS,
+        value_parser = parse_metrics_keep_days
+    )]
+    metrics_keep_days: u64,
+
     /// Database connection settings (shared across the task binaries).
     /// This binary requires a database, so `--database-url` / `DATABASE_URL`
     /// must be set.
@@ -242,6 +275,11 @@ fn parse_stale_sweep_batch_size(raw: &str) -> Result<u64, String> {
 /// `NRO_STALE_SWEEP_MAX_DELETE_RATIO`.
 fn parse_stale_sweep_max_delete_ratio(raw: &str) -> Result<f64, String> {
     parse_ratio(raw)
+}
+
+/// clap value parser for `--metrics-keep-days` / `NRO_METRICS_KEEP_DAYS`.
+fn parse_metrics_keep_days(raw: &str) -> Result<u64, String> {
+    parse_bounded(raw, 1u64, Some(MAX_METRICS_KEEP_DAYS))
 }
 
 /// clap value parser for the global rate: trims, parses, and bounds-checks, so
@@ -336,6 +374,8 @@ struct WorkerGlobals {
     stale_sweep: bool,
     stale_sweep_batch_size: u64,
     stale_sweep_max_delete_ratio: f64,
+    metrics_enabled: bool,
+    metrics_keep_days: u64,
 }
 
 #[tokio::main]
@@ -439,6 +479,8 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         stale_sweep: cli.stale_sweep,
         stale_sweep_batch_size: cli.stale_sweep_batch_size,
         stale_sweep_max_delete_ratio: cli.stale_sweep_max_delete_ratio,
+        metrics_enabled: cli.metrics_enabled,
+        metrics_keep_days: cli.metrics_keep_days,
     };
     tracing::info!(
         mode = if cli.once { "once" } else { "serve" },
@@ -591,6 +633,9 @@ async fn run_worker(
             batch_size: g.stale_sweep_batch_size,
             max_delete_ratio: g.stale_sweep_max_delete_ratio,
             dry_run: g.dry_run,
+        }),
+        metrics: g.metrics_enabled.then_some(MetricsConfig {
+            keep_days: g.metrics_keep_days,
         }),
     };
 

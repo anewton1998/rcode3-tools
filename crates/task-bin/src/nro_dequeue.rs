@@ -78,13 +78,24 @@
 //!   suppressed by `dry_run` and by a triggered shutdown, and its counts
 //!   land in the `stale_*` stats fields. A sweep failure is logged and
 //!   counted as a skip — it never aborts the drain.
+//! - **Hourly rate measurement.** With `config.metrics` set, the worker closes
+//!   one [`db::metrics`] row per UTC hour for its registry — at the loop top,
+//!   at its existing heartbeat points, and on exit — carrying the hour's
+//!   counter deltas, the seconds it spent busy versus parked idle, and the
+//!   rate it had *configured*. That makes the drain rate observable while a
+//!   multi-day drain is still running, and the gap between non-idle
+//!   throughput and the configured rate is what shows a registry throttling
+//!   below the limit. `busy_secs` is non-idle wall clock rather than pure
+//!   query time (see [`db::metrics`]), so the figure is diluted by drain-edge
+//!   sweeps. Suppressed by `dry_run`; write failures are logged, never fatal.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU32;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use db::{Db, geofeed, queue, results, results::Registry, task_runs};
+use chrono::{DateTime, Utc};
+use db::{Db, geofeed, metrics, queue, results, results::Registry, task_runs};
 use governor::{DefaultKeyedRateLimiter, Quota, RateLimiter};
 use icann_rdap_client::RdapClientError;
 use icann_rdap_client::http::Client as RdapClient;
@@ -564,6 +575,23 @@ pub struct DequeueConfig {
     /// round or a triggered shutdown suppresses the sweep; a sweep failure is
     /// logged and counted as a skip, never fatal to the drain.
     pub stale_sweep: Option<stale::SweepConfig>,
+    /// Hourly rate measurement, or `None` to record nothing.
+    ///
+    /// When set, the worker closes one [`db::metrics`] row per UTC hour for its
+    /// registry at the points it already heartbeats, and prunes its own rows
+    /// past [`MetricsConfig::keep_days`] as each hour closes. Suppressed by
+    /// `dry_run`; a write failure is logged and swallowed exactly like a failed
+    /// heartbeat, so losing the measurement can never abort a drain.
+    pub metrics: Option<MetricsConfig>,
+}
+
+/// Per-hour measurement settings for one dequeue worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetricsConfig {
+    /// Days of this registry's hourly rows to keep. Each time the worker closes
+    /// an hour it deletes its own registry's rows older than this, so the table
+    /// holds a rolling window with no separate purge job.
+    pub keep_days: u64,
 }
 
 /// Drain one per-registry `topic` and process every IP record.
@@ -605,6 +633,15 @@ pub async fn dequeue_all(
     // the drain-edge stale sweep — so the sweep runs once per drain episode,
     // not on every idle poll.
     let mut pending_stale_sweep = false;
+    // Hourly rate accumulator: `None` when metrics are disabled or this is a
+    // dry run (a dry run must write nothing, even though it does exercise the
+    // round/idle machinery). Declared outside the async block so the final
+    // partial hour can be closed after the loop regardless of how it exited.
+    let mut rollup = if config.metrics.is_some() && !config.dry_run {
+        Some(HourlyRollup::new(Utc::now(), config))
+    } else {
+        None
+    };
 
     // The claim loop runs inside an async block so that, whatever way it exits
     // (drained, `--max-items`, graceful shutdown, or a DB error via `?`), the
@@ -615,6 +652,11 @@ pub async fn dequeue_all(
             if shutdown.is_triggered() {
                 break;
             }
+
+            // Close the hour if the clock crossed a boundary during the round
+            // (or idle poll) that just finished — by now its idle time has been
+            // folded into the rollup, so the closed row is complete.
+            flush_hour(db, config, &mut rollup, &stats).await;
 
             let jobs = queue::claim_many(db, topic, config.claim_batch, config.lease).await?;
             if jobs.is_empty() {
@@ -634,9 +676,15 @@ pub async fn dequeue_all(
                     // Serve mode: idle one poll interval, but wake the instant
                     // shutdown is requested; the loop-top check then breaks out.
                     Some(poll) if !shutdown.is_triggered() => {
+                        let parked = Instant::now();
                         tokio::select! {
                             _ = tokio::time::sleep(poll) => {}
                             _ = shutdown.wait() => {}
+                        }
+                        // Account the park so the closed hour's `busy_secs`
+                        // excludes it; the loop-top flush then reads it.
+                        if let Some(rollup) = rollup.as_mut() {
+                            rollup.add_idle(parked.elapsed());
                         }
                         continue;
                     }
@@ -698,6 +746,11 @@ pub async fn dequeue_all(
                         // observer watching the idle gate.
                         if stats.processed % HEARTBEAT_EVERY == 0 {
                             heartbeat(db, config, task_runs::TaskRunStatus::Running).await;
+                            // The same periodic hook also bounds how long an
+                            // hour boundary can go unnoticed inside a long
+                            // rate-limited round, keeping the closing-bucket
+                            // attribution error to one heartbeat interval.
+                            flush_hour(db, config, &mut rollup, &stats).await;
                         }
                         // Finish the current item: past the cancellable waits we let
                         // the (network-bounded) query + store run to completion,
@@ -797,6 +850,11 @@ pub async fn dequeue_all(
         }
     }
 
+    // Close the still-open hour before reporting the loop's outcome, so the
+    // final partial hour is recorded whether the drain finished cleanly, hit
+    // `--max-items`, or was ended by a shutdown or a DB error.
+    flush_hour_final(db, config, &mut rollup, &stats).await;
+
     loop_result?;
     Ok(stats)
 }
@@ -819,6 +877,228 @@ async fn heartbeat(db: &Db, config: &DequeueConfig, status: task_runs::TaskRunSt
     };
     if let Err(err) = task_runs::heartbeat(db, run_id, status).await {
         tracing::warn!(%err, %status, "dequeue heartbeat failed; continuing");
+    }
+}
+
+/// Saturating `now - mark` for one counter, widened to the `i64` the column
+/// uses. Saturating because a snapshot taken out of order must never produce a
+/// negative contribution to an additive row.
+fn counter_delta(now: usize, mark: usize) -> i64 {
+    now.saturating_sub(mark) as i64
+}
+
+/// The [`metrics::HourlyDelta`] for a window between two stats snapshots.
+///
+/// Pure so the arithmetic is testable without a clock or a database: the
+/// caller supplies the window length and how much of it was parked idle, and
+/// busy time is their difference (saturating, so a mis-attributed idle can
+/// never make it negative).
+fn hour_delta(
+    mark: &DequeueStats,
+    now: &DequeueStats,
+    window: Duration,
+    idle: Duration,
+    requests_per_min: u32,
+    burst: u32,
+) -> metrics::HourlyDelta {
+    metrics::HourlyDelta {
+        processed: counter_delta(now.processed, mark.processed),
+        saved: counter_delta(now.saved, mark.saved),
+        not_found: counter_delta(now.not_found, mark.not_found),
+        failed: counter_delta(now.failed, mark.failed),
+        rdap_failed: counter_delta(now.rdap_failed, mark.rdap_failed),
+        rdap_status_failed: counter_delta(now.rdap_status_failed, mark.rdap_status_failed),
+        geofeed_failed: counter_delta(now.geofeed_failed, mark.geofeed_failed),
+        store_failed: counter_delta(now.store_failed, mark.store_failed),
+        geofeeds: counter_delta(now.geofeeds, mark.geofeeds),
+        busy_secs: window.saturating_sub(idle).as_secs_f64(),
+        idle_secs: idle.as_secs_f64(),
+        requests_per_min: requests_per_min as i32,
+        burst: burst as i32,
+    }
+}
+
+/// An hour the rollup has closed, ready to persist.
+struct ClosedHour {
+    /// Hour-truncated start of the hour being closed.
+    bucket: DateTime<Utc>,
+    /// Everything that happened in it.
+    delta: metrics::HourlyDelta,
+}
+
+/// Rolling per-hour accumulator for one dequeue worker.
+///
+/// The worker calls [`HourlyRollup::close_if_needed`] at the points it already
+/// heartbeats. When the wall clock has moved into a new hour, the accumulated
+/// window is handed back as a [`ClosedHour`] to persist and the window resets.
+///
+/// **Attribution rule:** the whole window is booked to the *closing* bucket, so
+/// work done in the first moments of a new hour lands in the hour it started
+/// from. The error is bounded by one heartbeat interval (≤69 s at 14/min,
+/// ≤160 s at the 6/min default) and keeps every count integral — no fractional
+/// splitting and no per-item hour lookup.
+struct HourlyRollup {
+    /// Hour-truncated start of the bucket currently being accumulated.
+    bucket: DateTime<Utc>,
+    /// When the current window opened (at construction or the last flush).
+    opened: Instant,
+    /// Stats snapshot taken at the last flush; the delta is `stats - mark`.
+    mark: DequeueStats,
+    /// Time parked in the idle poll since the window opened.
+    idle: Duration,
+    /// The rate in force, stamped on each closed hour so a later config change
+    /// stays visible in the history.
+    requests_per_min: u32,
+    /// Burst capacity in force (see [`Self::requests_per_min`]).
+    burst: u32,
+}
+
+impl HourlyRollup {
+    /// Open a rollup for the hour containing `now`, with nothing counted yet.
+    fn new(now: DateTime<Utc>, config: &DequeueConfig) -> Self {
+        Self {
+            bucket: metrics::hour_bucket(now),
+            opened: Instant::now(),
+            mark: DequeueStats::default(),
+            idle: Duration::ZERO,
+            requests_per_min: config.requests_per_min,
+            burst: config.burst,
+        }
+    }
+
+    /// Account for `parked` seconds spent in the idle poll.
+    fn add_idle(&mut self, parked: Duration) {
+        self.idle += parked;
+    }
+
+    /// Snapshot the open bucket and reset the window onto the same bucket.
+    ///
+    /// Shared by the boundary and exit paths: the caller decides *when* the
+    /// bucket is emitted, this decides what it contains.
+    fn emit(&mut self, stats: &DequeueStats) -> ClosedHour {
+        let delta = hour_delta(
+            &self.mark,
+            stats,
+            self.opened.elapsed(),
+            self.idle,
+            self.requests_per_min,
+            self.burst,
+        );
+        self.mark = *stats;
+        self.opened = Instant::now();
+        self.idle = Duration::ZERO;
+        ClosedHour {
+            bucket: self.bucket,
+            delta,
+        }
+    }
+
+    /// Close the open hour if `now` has moved **forward** past it, resetting
+    /// the window onto the new hour.
+    ///
+    /// Returns `None` (and changes nothing) while the clock is still inside the
+    /// open bucket, which is the case on most calls. A backward step across a
+    /// boundary (an NTP correction, not the usual slew) also returns `None`:
+    /// the rollup keeps accumulating in its original bucket until the clock
+    /// comes back, rather than closing a bucket early and reopening one it has
+    /// already written.
+    fn close_if_needed(&mut self, now: DateTime<Utc>, stats: &DequeueStats) -> Option<ClosedHour> {
+        let current = metrics::hour_bucket(now);
+        if current <= self.bucket {
+            return None;
+        }
+        let closed = self.emit(stats);
+        self.bucket = current;
+        Some(closed)
+    }
+
+    /// Close the open hour unconditionally, for the process-exit path.
+    ///
+    /// The clock has not moved on at exit, so [`close_if_needed`](Self::close_if_needed)
+    /// would leave the final partial hour unwritten. This emits it anyway;
+    /// because the upsert is additive, a later worker finishing the same hour
+    /// still lands in the same row.
+    fn force_close(&mut self, stats: &DequeueStats) -> ClosedHour {
+        self.emit(stats)
+    }
+}
+
+/// Close the rollup's hour if the clock crossed a boundary, and persist it.
+///
+/// A no-op when `rollup` is `None` (metrics disabled or a dry run), so call
+/// sites stay unconditional.
+async fn flush_hour(
+    db: &Db,
+    config: &DequeueConfig,
+    rollup: &mut Option<HourlyRollup>,
+    stats: &DequeueStats,
+) {
+    let Some(rollup) = rollup.as_mut() else {
+        return;
+    };
+    if let Some(closed) = rollup.close_if_needed(Utc::now(), stats) {
+        persist_closed_hour(db, config, closed).await;
+    }
+}
+
+/// Force-close the open hour on the exit path and persist it, so the final
+/// partial hour is recorded rather than lost with the process.
+async fn flush_hour_final(
+    db: &Db,
+    config: &DequeueConfig,
+    rollup: &mut Option<HourlyRollup>,
+    stats: &DequeueStats,
+) {
+    let Some(rollup) = rollup.as_mut() else {
+        return;
+    };
+    persist_closed_hour(db, config, rollup.force_close(stats)).await;
+}
+
+/// Write one closed hour and prune this registry's expired rows.
+///
+/// Never fails: like [`heartbeat`], a write error is logged and swallowed so
+/// losing a measurement cannot abort a drain that is making progress. The
+/// caller's window is already reset — replaying a delta whose outcome is
+/// uncertain would risk double-counting an hour, and a lost hour is the
+/// cheaper mistake.
+async fn persist_closed_hour(db: &Db, config: &DequeueConfig, closed: ClosedHour) {
+    if let Err(err) = metrics::record(db, closed.bucket, config.registry, &closed.delta).await {
+        tracing::warn!(
+            %err,
+            registry = %config.registry,
+            bucket = %closed.bucket.to_rfc3339(),
+            "hourly dequeue metrics write failed; continuing"
+        );
+    }
+    // `None` (or a zero window) means no retention was configured, so there is
+    // nothing to prune — and pruning with a 0-second window would delete the
+    // row just written.
+    let Some(keep_days) = config.metrics.map(|m| m.keep_days).filter(|d| *d > 0) else {
+        return;
+    };
+    let older_than = Duration::from_secs(keep_days.saturating_mul(86_400));
+    match metrics::prune(db, config.registry, older_than).await {
+        Ok(0) => {}
+        Ok(removed) => {
+            tracing::info!(
+                registry = %config.registry,
+                removed,
+                keep_days,
+                "pruned expired hourly dequeue metrics"
+            );
+        }
+        // Logged, not fatal: the next hour-close retries, and unpruned rows are
+        // a growth problem rather than a correctness one. Silent failure here
+        // would let the table grow forever with no signal.
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                registry = %config.registry,
+                keep_days,
+                "hourly dequeue metrics prune failed; rows retained until the next hour close"
+            );
+        }
     }
 }
 
@@ -2181,5 +2461,245 @@ mod tests {
         );
         // AND a registry with no override gets the global wholesale
         assert_eq!(effective_for(&map, Registry::Apnic, global), global);
+    }
+
+    // ---- hourly metrics rollup -------------------------------------------
+
+    use chrono::TimeZone;
+
+    /// 2026-12-06 10:00:00 UTC — the hour the rollup tests are built around.
+    fn h10() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 6, 10, 0, 0).unwrap()
+    }
+
+    /// 2026-12-06 11:00:00 UTC — the hour after [`h10`].
+    fn h11() -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(2026, 12, 6, 11, 0, 0).unwrap()
+    }
+
+    /// A config carrying only what the rollup reads: the rate it stamps and
+    /// the metrics switch that turns it on.
+    fn rollup_config(rpm: u32, burst: u32) -> DequeueConfig {
+        DequeueConfig {
+            requests_per_min: rpm,
+            burst,
+            lease: Duration::from_secs(60),
+            max_attempts: 3,
+            retry_backoff: Duration::from_secs(1),
+            claim_batch: 10,
+            dry_run: false,
+            max_items: None,
+            idle_poll: Some(Duration::from_secs(30)),
+            run_id: None,
+            registry: Registry::Arin,
+            stale_sweep: None,
+            metrics: Some(MetricsConfig { keep_days: 7 }),
+        }
+    }
+
+    #[test]
+    fn the_rollups_bucket_is_the_stores_hour_truncation() {
+        // GIVEN an instant inside 2026-12-06 10:00 UTC
+        let mid = Utc.with_ymd_and_hms(2026, 12, 6, 10, 37, 12).unwrap();
+        // WHEN a rollup opens on it
+        let rollup = HourlyRollup::new(mid, &rollup_config(14, 2));
+        // THEN the bucket is the exact hour start the store expects, so the
+        // row it writes merges with any other writer's row for the same hour
+        assert_eq!(rollup.bucket, metrics::hour_bucket(mid));
+        assert_eq!(rollup.bucket, h10());
+    }
+
+    #[test]
+    fn counter_delta_saturates_instead_of_wrapping() {
+        // GIVEN counters that moved forwards, and one that moved backwards
+        // THEN the forward move is reported and the backward one clamps at zero
+        assert_eq!(counter_delta(10, 3), 7);
+        assert_eq!(counter_delta(3, 10), 0);
+        assert_eq!(counter_delta(0, 0), 0);
+    }
+
+    #[test]
+    fn hour_delta_reports_only_what_changed_since_the_mark() {
+        // GIVEN a mark with some work already recorded
+        let mark = DequeueStats {
+            processed: 10,
+            saved: 7,
+            failed: 2,
+            rdap_status_failed: 2,
+            ..DequeueStats::default()
+        };
+        // AND a later snapshot where several counters moved and others did not
+        let now = DequeueStats {
+            processed: 26,
+            saved: 20,
+            not_found: 3,
+            failed: 5,
+            rdap_status_failed: 4,
+            geofeeds: 4,
+            ..mark
+        };
+        // WHEN the window delta is taken over a 100s window, 30s of it idle
+        let d = hour_delta(
+            &mark,
+            &now,
+            Duration::from_secs(100),
+            Duration::from_secs(30),
+            14,
+            2,
+        );
+        // THEN only the increments are reported
+        assert_eq!(d.processed, 16);
+        assert_eq!(d.saved, 13);
+        assert_eq!(d.not_found, 3);
+        assert_eq!(d.failed, 3);
+        assert_eq!(d.rdap_status_failed, 2);
+        assert_eq!(d.geofeeds, 4);
+        // AND untouched counters stay zero rather than re-reporting the mark
+        assert_eq!(d.rdap_failed, 0);
+        assert_eq!(d.store_failed, 0);
+        // AND busy is the window minus the parked idle
+        assert_eq!(d.busy_secs, 70.0);
+        assert_eq!(d.idle_secs, 30.0);
+        // AND the configured rate is stamped through
+        assert_eq!(d.requests_per_min, 14);
+        assert_eq!(d.burst, 2);
+    }
+
+    #[test]
+    fn hour_delta_never_reports_negative_busy_time() {
+        // GIVEN a window shorter than the idle time attributed to it
+        let mark = DequeueStats::default();
+        // WHEN the delta is taken
+        let d = hour_delta(
+            &mark,
+            &mark,
+            Duration::from_secs(10),
+            Duration::from_secs(40),
+            6,
+            1,
+        );
+        // THEN busy saturates at zero instead of going negative
+        assert_eq!(d.busy_secs, 0.0);
+        assert_eq!(d.idle_secs, 40.0);
+    }
+
+    #[test]
+    fn rollup_stays_open_inside_the_same_hour() {
+        // GIVEN a rollup opened at 10:00 that has counted some work
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(14, 2));
+        let stats = DequeueStats {
+            processed: 5,
+            ..DequeueStats::default()
+        };
+        // WHEN checked at the very end of the same hour
+        let late = Utc.with_ymd_and_hms(2026, 12, 6, 10, 59, 59).unwrap();
+        // THEN nothing closes and nothing is consumed
+        assert!(rollup.close_if_needed(late, &stats).is_none());
+        assert_eq!(rollup.bucket, h10());
+        assert_eq!(rollup.mark, DequeueStats::default());
+    }
+
+    #[test]
+    fn rollup_closes_the_hour_it_was_holding() {
+        // GIVEN a rollup that opened in hour 10 and has counted work
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(14, 2));
+        let stats = DequeueStats {
+            processed: 5,
+            saved: 4,
+            ..DequeueStats::default()
+        };
+        // WHEN the clock moves a second past the hour-11 boundary
+        let just_after = Utc.with_ymd_and_hms(2026, 12, 6, 11, 0, 1).unwrap();
+        let closed = rollup
+            .close_if_needed(just_after, &stats)
+            .expect("hour should close");
+        // THEN the closed bucket is hour 10, carrying the work done in it
+        assert_eq!(closed.bucket, h10());
+        assert_eq!(closed.delta.processed, 5);
+        assert_eq!(closed.delta.saved, 4);
+        assert_eq!(closed.delta.requests_per_min, 14);
+        // AND the rollup has re-opened on the truncated hour 11, mark advanced
+        assert_eq!(rollup.bucket, h11());
+        assert_eq!(rollup.mark, stats);
+        // AND the same hour does not close a second time
+        assert!(rollup.close_if_needed(just_after, &stats).is_none());
+    }
+
+    #[test]
+    fn rollup_closes_only_the_held_hour_across_a_multi_hour_jump() {
+        // GIVEN a rollup that opened in hour 10 (a long sweep spanned hours)
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(14, 2));
+        // WHEN the clock is suddenly in hour 13
+        let h13 = Utc.with_ymd_and_hms(2026, 12, 6, 13, 0, 0).unwrap();
+        let closed = rollup
+            .close_if_needed(h13, &DequeueStats::default())
+            .expect("hour should close");
+        // THEN only hour 10 is emitted: 11 and 12 had no heartbeat, so they
+        // get no row, which is exactly "no worker ran in that hour"
+        assert_eq!(closed.bucket, h10());
+        assert_eq!(rollup.bucket, h13);
+    }
+
+    #[test]
+    fn rollup_idle_parks_land_in_the_closed_hour() {
+        // GIVEN a rollup that parked twice
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(14, 2));
+        rollup.add_idle(Duration::from_secs(30));
+        rollup.add_idle(Duration::from_secs(30));
+        // WHEN the hour closes
+        let h11 = Utc.with_ymd_and_hms(2026, 12, 6, 11, 0, 0).unwrap();
+        let closed = rollup
+            .close_if_needed(h11, &DequeueStats::default())
+            .expect("hour should close");
+        // THEN the parked time is reported and the next window starts clean
+        assert_eq!(closed.delta.idle_secs, 60.0);
+        assert_eq!(rollup.idle, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_backward_clock_step_does_not_reopen_a_closed_bucket() {
+        // GIVEN a rollup that already closed hour 10 and reopened on hour 12
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(14, 2));
+        let h12 = Utc.with_ymd_and_hms(2026, 12, 6, 12, 0, 0).unwrap();
+        rollup
+            .close_if_needed(h12, &DequeueStats::default())
+            .expect("hour 10 should close");
+        assert_eq!(rollup.bucket, h12);
+        // WHEN the clock steps backward into hour 11 (an NTP correction)
+        let stepped_back = Utc.with_ymd_and_hms(2026, 12, 6, 11, 30, 0).unwrap();
+        let stats = DequeueStats {
+            processed: 4,
+            ..DequeueStats::default()
+        };
+        // THEN nothing closes: the rollup keeps accumulating in hour 12 rather
+        // than closing it early and reopening a bucket it has already written
+        assert!(rollup.close_if_needed(stepped_back, &stats).is_none());
+        assert_eq!(rollup.bucket, h12);
+        // AND the work is not lost — the exit force-close still carries it
+        let closed = rollup.force_close(&stats);
+        assert_eq!(closed.bucket, h12);
+        assert_eq!(closed.delta.processed, 4);
+    }
+
+    #[test]
+    fn force_close_emits_the_current_partial_hour() {
+        // GIVEN a rollup standing in hour 10 with work counted and no boundary crossed
+        let mut rollup = HourlyRollup::new(h10(), &rollup_config(16, 3));
+        let stats = DequeueStats {
+            processed: 9,
+            not_found: 2,
+            ..DequeueStats::default()
+        };
+        // WHEN the process exits without the clock having moved on
+        let closed = rollup.force_close(&stats);
+        // THEN the partial hour is emitted rather than lost
+        assert_eq!(closed.bucket, h10());
+        assert_eq!(closed.delta.processed, 9);
+        assert_eq!(closed.delta.not_found, 2);
+        assert_eq!(closed.delta.requests_per_min, 16);
+        // AND the mark advanced, so a second force-close adds nothing new
+        let again = rollup.force_close(&stats);
+        assert_eq!(again.delta.processed, 0);
+        assert_eq!(again.bucket, h10());
     }
 }

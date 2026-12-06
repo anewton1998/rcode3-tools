@@ -237,6 +237,9 @@ embedded migrations on connect. Modules:
   organization, queryable by `inet` containment)
 - `task_runs` — run-history / dashboard store: one row per run of a named task
   with live status + heartbeat so tasks can observe each other
+- `metrics` — hourly dequeue-rate store: one additive row per UTC hour per RIR
+  (counters + busy/idle seconds + the rate configured at the time), so the
+  drain rate is observable mid-drain rather than only at the end
 - `testutil` — testcontainers-backed `fresh_db()` (only with the `testutil` feature)
 
 ### crates/task-bin
@@ -383,6 +386,57 @@ docker run -d --restart=unless-stopped --env-file .env \
 Rate limiting: a global `--requests-per-min`/`--burst` (default 6/min, burst 1)
 applies to every RIR; override per registry with
 `--rate-limit REG=RPM[/BURST]` / `NRO_RATE_LIMITS=arin=12/2,apnic=4`.
+
+**Hourly rate metrics.** Each worker records one additive row per UTC hour per
+registry in `dequeue_hourly_metrics`: the hour's counters, the seconds it spent
+*busy* versus parked idle, and the rate it had **configured** at the time.
+`task_runs` only carries a per-run total written when the run ends, so a
+multi-day drain collapses to one number at the end; this is the time-resolved
+counterpart.
+
+The `busy_secs` column is what makes the counters readable. Throughput over a
+wall-clock hour is diluted by however long the worker sat idle, so
+`processed / busy_secs * 60` is the throughput per **non-idle** second — never
+an overstatement of what the registry gave, and reading it against the stored
+`requests_per_min` is the quickest way to spot a RIR throttling below the
+configured limit. One caveat: `busy_secs` is non-idle wall clock, not pure
+query time — the drain-edge stale sweep and the DB round-trips count as busy
+while producing no records. So a low figure alongside a near-empty queue means
+"nothing to do", not "turned away"; check queue depth before reading it as
+throttling:
+
+```sql
+SELECT bucket,
+       registry,
+       processed,
+       round(processed / nullif(busy_secs, 0) * 60, 1) AS actual_rpm,
+       requests_per_min                                AS configured_rpm,
+       rdap_status_failed,
+       not_found
+FROM   dequeue_hourly_metrics
+WHERE  bucket >= date_trunc('hour', now()) - interval '7 days'
+ORDER  BY bucket DESC, registry;
+```
+
+- Rows are **upsert-additive** on `(bucket, registry)`, so a worker restarting
+  mid-hour adds its post-restart deltas to the same row instead of clobbering
+  it, and two workers never fight over one row.
+- An hour with `processed = 0` and a full `idle_secs` is written rather than
+  skipped: it means *worker alive, nothing to do*, as distinct from **no row
+  at all**, which means no worker heartbeat ran in that hour.
+- Hours are closed at the loop top, at the points the worker already
+  heartbeats, and on process exit. The whole accumulated window is booked to
+  the **closing** hour, so attribution is off by at most one heartbeat
+  interval (≤69 s at 14/min) and every count stays integral. The open hour is
+  force-closed at exit, so the final partial hour is recorded too. A backward
+  clock step across a boundary (an NTP correction) does not close a bucket
+  early — the rollup keeps accumulating until the clock comes back.
+- Retention is the worker's own: as each hour closes it deletes its registry's
+  rows older than `NRO_METRICS_KEEP_DAYS` (default 7 — 168 rows per RIR, 840
+  total). No cron job is needed for this table.
+- Disabled with `NRO_METRICS_ENABLED=false`. A dry run never writes metrics,
+  and a failed metrics write is logged and swallowed exactly like a failed
+  heartbeat — losing a measurement never aborts a drain.
 
 **Failure observability.** Every per-item failure names the RDAP query URL: it
 is logged as a structured `url` field and written to the queue row's

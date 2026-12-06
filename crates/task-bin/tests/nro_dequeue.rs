@@ -19,7 +19,7 @@ use icann_rdap_client::iana::BootstrapStore;
 use icann_rdap_client::prelude::{ClientConfig, MemoryBootstrapStore, create_client};
 use icann_rdap_common::httpdata::HttpData;
 use icann_rdap_common::iana::{IanaRegistry, IanaRegistryType, RdapBootstrapRegistry};
-use task_bin::nro_dequeue::{DequeueConfig, DequeueStats, dequeue_all};
+use task_bin::nro_dequeue::{DequeueConfig, DequeueStats, MetricsConfig, dequeue_all};
 use task_bin::nro_queue::topic_for;
 use task_bin::shutdown::Shutdown;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -56,6 +56,8 @@ fn dry_config(registry: Registry, max_items: Option<usize>) -> DequeueConfig {
         registry,
         // The drain-edge sweep is off unless a test opts in explicitly.
         stale_sweep: None,
+        // So is hourly metrics: these tests assert on stats, not the table.
+        metrics: None,
     }
 }
 
@@ -75,6 +77,7 @@ fn live_config(registry: Registry) -> DequeueConfig {
         run_id: None,
         registry,
         stale_sweep: None,
+        metrics: None,
     }
 }
 
@@ -474,6 +477,7 @@ async fn real_query_stores_a_result() {
         run_id: None,
         registry: Registry::Apnic,
         stale_sweep: None,
+        metrics: None,
     };
 
     // WHEN drained for real
@@ -1208,4 +1212,135 @@ async fn the_drain_edge_sweeps_once_per_drain_episode_not_per_idle_poll() {
         stats.stale_sweep_skips, 1,
         "one sweep per drain episode, not one per idle poll"
     );
+}
+
+// ---- hourly dequeue-rate metrics ----------------------------------------
+
+/// Every hourly row held for a registry, so a test can assert the worker
+/// wrote one — or none — without pinning the bucket value.
+async fn metric_rows(db: &db::Db, registry: Registry) -> Vec<db::metrics::HourlyMetric> {
+    db::metrics::recent(db, registry, 24 * 365)
+        .await
+        .expect("recent metrics")
+}
+
+/// Drain one queued address against a 404 mock with the given metrics setting,
+/// returning the run stats and the hour buckets bracketing the run.
+async fn drain_one_with_metrics(
+    ctx: &db::testutil::TestDb,
+    metrics: Option<MetricsConfig>,
+) -> (
+    DequeueStats,
+    chrono::DateTime<chrono::Utc>,
+    chrono::DateTime<chrono::Utc>,
+) {
+    let port = spawn_mock_rdap(404, r#"{"errorCode":404,"title":"Not Found"}"#.to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    let mut config = live_config(Registry::Apnic);
+    config.metrics = metrics;
+
+    let before = db::metrics::hour_bucket(chrono::Utc::now());
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+    let after = db::metrics::hour_bucket(chrono::Utc::now());
+    (stats, before, after)
+}
+
+#[tokio::test]
+async fn a_live_run_records_the_hour_it_stood_in() {
+    // GIVEN a live drain with metrics switched on
+    let ctx = db::testutil::fresh_db().await;
+    let (stats, before, after) =
+        drain_one_with_metrics(&ctx, Some(MetricsConfig { keep_days: 7 })).await;
+    assert_eq!(stats.processed, 1);
+    assert_eq!(stats.not_found, 1);
+
+    // THEN the exit path force-closed the partial hour, because the clock
+    // never crossed a boundary for it to close on its own
+    let rows = metric_rows(&ctx.db, Registry::Apnic).await;
+    assert_eq!(rows.len(), 1, "one row for the current hour");
+    let row = &rows[0];
+    assert!(
+        row.bucket == before || row.bucket == after,
+        "the row should be the hour the run stood in, got {}",
+        row.bucket
+    );
+    // AND it carries the work the run did
+    assert_eq!(row.processed, 1);
+    assert_eq!(row.not_found, 1);
+    assert_eq!(row.saved, 0);
+    assert_eq!(row.failed, 0);
+    // AND the rate columns record what the worker had configured, so the
+    // actual-vs-configured comparison is possible from the row alone
+    assert_eq!(
+        row.requests_per_min,
+        Some(live_config(Registry::Apnic).requests_per_min as i32)
+    );
+    assert_eq!(row.burst, Some(live_config(Registry::Apnic).burst as i32));
+}
+
+#[tokio::test]
+async fn a_dry_run_records_no_hourly_metrics() {
+    // GIVEN a dry-run drain with metrics switched on
+    let ctx = db::testutil::fresh_db().await;
+    let ripe = topic_for(&Registry::Ripencc);
+    db::queue::enqueue(
+        &ctx.db,
+        &ripe,
+        "ripencc|DE|ipv4|192.0.2.0|256|20110811|assigned|B|e-stats",
+        "ripencc",
+        None,
+    )
+    .await
+    .expect("enqueue");
+
+    let (client, store, geofeed) = build_clients();
+    let mut config = dry_config(Registry::Ripencc, None);
+    config.metrics = Some(MetricsConfig { keep_days: 7 });
+
+    // WHEN the queue is drained in dry-run
+    let stats = dequeue_all(
+        &ctx.db,
+        &ripe,
+        &client,
+        &store,
+        &geofeed,
+        &config,
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+    assert_eq!(stats.processed, 1, "the dry run still counted the record");
+
+    // THEN nothing landed in the metrics table: a dry run writes nothing
+    assert!(
+        metric_rows(&ctx.db, Registry::Ripencc).await.is_empty(),
+        "a dry run must not write hourly metrics"
+    );
+}
+
+#[tokio::test]
+async fn metrics_disabled_writes_no_rows() {
+    // GIVEN the same live drain but metrics left off (the default test config)
+    let ctx = db::testutil::fresh_db().await;
+    let (stats, _before, _after) = drain_one_with_metrics(&ctx, None).await;
+    assert_eq!(stats.processed, 1, "the drain itself still happened");
+
+    // THEN no hourly row was written
+    assert!(metric_rows(&ctx.db, Registry::Apnic).await.is_empty());
 }

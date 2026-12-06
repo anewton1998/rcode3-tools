@@ -23,12 +23,15 @@
 //!   `inet` containment and by organization (and across the two by organization).
 //! - [`task_runs`] — run-history / dashboard store: one row per run of a
 //!   named task, with live status + heartbeat so tasks can observe each other.
+//! - [`metrics`] — hourly dequeue-rate store: one additive row per UTC hour per
+//!   RIR, so the drain rate is observable mid-drain rather than only at the end.
 //! - [`testutil`] — testcontainers-backed `fresh_db()` (only with the
 //!   `testutil` feature).
 
 pub mod config;
 pub mod error;
 pub mod geofeed;
+pub mod metrics;
 pub mod nro;
 pub mod pool;
 pub mod psl;
