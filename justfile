@@ -49,6 +49,14 @@ queue-purge *ARGS:
 queue-purge-dry *ARGS:
     cargo run -q -p task-bin --bin queue-purge -- --dry-run {{ARGS}}
 
+# Delete stale RDAP results (and their cascaded geofeed entries): rows no same-registry NRO delegation covers any more.
+geofeed-purge *ARGS:
+    cargo run -q -p task-bin --bin geofeed-purge -- {{ARGS}}
+
+# Dry-run the stale purge: report what would be deleted, delete nothing.
+geofeed-purge-dry *ARGS:
+    cargo run -q -p task-bin --bin geofeed-purge -- --dry-run {{ARGS}}
+
 # ---- quality gates -------------------------------------------------------
 
 # Build the whole workspace.
