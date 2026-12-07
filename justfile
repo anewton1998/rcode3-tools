@@ -3,6 +3,10 @@
 # Override host/port/base either as a just variable before the recipe
 # (`just port=8080 run`) or as an env var (`PORT=8080 just run`).
 
+# Load `.env` into the recipe environment, mirroring the precedence the
+# task binaries use themselves (real env > .env > built-in default).
+set dotenv-load
+
 # Default host/port/base for the rdap-explorer dev server.
 host := env_var_or_default("HOST", "0.0.0.0")
 port := env_var_or_default("PORT", "3000")
@@ -11,6 +15,27 @@ base := env_var_or_default("BASE_PATH", "/")
 # Local image name/tag for the Docker build (consumed by rcode3-pyinfra local tests).
 image_name := env_var_or_default("IMAGE_NAME", "rcode3-tools")
 image_tag  := env_var_or_default("IMAGE_TAG", "latest")
+
+# ---- local postgres (docker) ---------------------------------------------
+#
+# A throwaway Postgres for running the task binaries locally. Mirrors the
+# deploy's postgres:19-alpine image and `rcode3` database, but uses a
+# distinct container name/volume so it never collides with the pyinfra
+# `rcode3-db`. Data persists in a named volume across stop/start; only
+# `pg-reset` wipes it.
+pg_container := env_var_or_default("PG_CONTAINER", "rcode3-pg")
+pg_image     := env_var_or_default("PG_IMAGE", "postgres:19-alpine")
+pg_port      := env_var_or_default("PG_PORT", "5432")
+pg_user      := env_var_or_default("PGUSER", "postgres")
+pg_password  := env_var_or_default("PGPASSWORD", "postgres")
+pg_db        := env_var_or_default("PGDATABASE", "rcode3")
+pg_volume    := env_var_or_default("PG_VOLUME", "rcode3_pg_data")
+
+# Connection string the task binaries use. Defaults to the local container;
+# override with a real DATABASE_URL env var or in `.env` (which wins over
+# the default here via `set dotenv-load`). Built by concatenation because
+# just does not interpolate `{{}}` inside string literals.
+db_url := env_var_or_default("DATABASE_URL", "postgres://" + pg_user + ":" + pg_password + "@localhost:" + pg_port + "/" + pg_db)
 
 default:
     @just --list
@@ -33,29 +58,110 @@ run-dns:
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools
 
+# ---- postgres recipes ----------------------------------------------------
+
+# Start the local Postgres container (detached), recreating it if absent.
+pg-up:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if docker ps -q -f name=^{{pg_container}}$ | grep -q .; then
+        echo "postgres already running: {{pg_container}}"
+    elif docker ps -aq -f name=^{{pg_container}}$ | grep -q .; then
+        echo "starting existing container: {{pg_container}}"
+        docker start {{pg_container}} >/dev/null
+    else
+        echo "creating postgres container: {{pg_container}} ({{pg_image}})"
+        docker run -d \
+            --name {{pg_container}} \
+            -e POSTGRES_USER={{pg_user}} \
+            -e POSTGRES_PASSWORD={{pg_password}} \
+            -e POSTGRES_DB={{pg_db}} \
+            -e PGDATA=/var/lib/postgresql/data \
+            -p {{pg_port}}:5432 \
+            -v {{pg_volume}}:/var/lib/postgresql/data \
+            --health-cmd "pg_isready -U {{pg_user}} -d {{pg_db}}" \
+            --health-interval 2s --health-timeout 5s --health-retries 30 \
+            {{pg_image}} >/dev/null
+    fi
+    echo "waiting for postgres to accept connections on {{pg_port}}..."
+    until docker exec {{pg_container}} pg_isready -U {{pg_user}} -d {{pg_db}} >/dev/null 2>&1; do
+        sleep 0.5
+    done
+    echo "ready. DATABASE_URL={{db_url}}"
+
+# Stop the container (data kept in the volume).
+pg-down:
+    docker stop {{pg_container}} >/dev/null && echo "stopped {{pg_container}}" || echo "{{pg_container}} not running"
+
+# Remove the container AND wipe its data volume. Destructive.
+pg-reset:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    docker rm -f {{pg_container}} >/dev/null 2>&1 || true
+    docker volume rm -f {{pg_volume}} >/dev/null 2>&1 || true
+    echo "removed container {{pg_container}} and volume {{pg_volume}}"
+
+# Show the container's status and health.
+pg-status:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if docker ps -q -f name=^{{pg_container}}$ | grep -q .; then
+        echo "{{pg_container}}: running ($(docker inspect -f '{{"{{"}}.State.Health.Status{{"}}"}}' {{pg_container}} 2>/dev/null || echo unknown))"
+    elif docker ps -aq -f name=^{{pg_container}}$ | grep -q .; then
+        echo "{{pg_container}}: stopped"
+    else
+        echo "{{pg_container}}: absent"
+    fi
+
+# Open a psql shell against the local database.
+psql:
+    docker exec -it {{pg_container}} psql -U {{pg_user}} -d {{pg_db}}
+
 # ---- task binaries -----------------------------------------------------
 #
-# One-shot pipeline binaries (the same ones the cron container runs). They
-# read DATABASE_URL and their knobs from `.env` / the environment, so have
-# a `.env` in place or the vars exported. Extra flags pass through after
-# the recipe name, e.g.
+# One-shot pipeline binaries (the same ones the cron container runs). Each
+# recipe passes `DATABASE_URL={{db_url}}`, which resolves to your real
+# `DATABASE_URL` (env or `.env`) when set, else the local `pg-up`
+# container. Typical first-run order against a fresh local database:
+#   just pg-up && just db-migrate
+# Extra flags pass through after the recipe name, e.g.
 #   just queue-purge --keep-days 14 --topic nro-delegations/arin
+
+# Apply pending sqlx migrations and exit (idempotent; no-op if already current).
+db-migrate *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin db-migrate -- {{ARGS}}
+
+# Download the NRO extended stats snapshot and atomically load the delegation/ASN tables.
+nro-extended-stats *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin nro-extended-stats -- {{ARGS}}
+
+# Enqueue each per-RIR IP delegation of the latest snapshot (gated on idle dequeue workers).
+nro-enqueue *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin nro-enqueue -- {{ARGS}}
+
+# Run the per-RIR dequeue workers that drain the queue with RDAP lookups. Add --once to drain-and-exit.
+nro-dequeue *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin nro-dequeue -- {{ARGS}}
+
+# Download the Public Suffix List + IANA RDAP bootstrap and emit the committed artifacts.
+psl-extract *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin psl-extract -- {{ARGS}}
 
 # Purge terminal (done/failed) queue jobs older than the retention window (default 7 days); active pending/running jobs are never touched.
 queue-purge *ARGS:
-    cargo run -q -p task-bin --bin queue-purge -- {{ARGS}}
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin queue-purge -- {{ARGS}}
 
 # Dry-run the queue purge: report what would be deleted, delete nothing.
 queue-purge-dry *ARGS:
-    cargo run -q -p task-bin --bin queue-purge -- --dry-run {{ARGS}}
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin queue-purge -- --dry-run {{ARGS}}
 
 # Delete stale RDAP results (and their cascaded geofeed entries): rows no same-registry NRO delegation covers any more.
 geofeed-purge *ARGS:
-    cargo run -q -p task-bin --bin geofeed-purge -- {{ARGS}}
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin geofeed-purge -- {{ARGS}}
 
 # Dry-run the stale purge: report what would be deleted, delete nothing.
 geofeed-purge-dry *ARGS:
-    cargo run -q -p task-bin --bin geofeed-purge -- --dry-run {{ARGS}}
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin geofeed-purge -- --dry-run {{ARGS}}
 
 # ---- quality gates -------------------------------------------------------
 
