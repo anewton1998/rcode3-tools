@@ -16,16 +16,19 @@
 //! the row also carries `busy_secs`: the seconds of the window the worker was
 //! *not* parked in the idle poll. `processed / busy_secs * 60` is therefore
 //! the throughput per non-idle second — never an overstatement of what the
-//! registry gave, but not a pure query rate either, because the drain-edge
-//! stale sweep and the DB round-trips count as busy while yielding no
-//! records. Reading that figure against the stored `requests_per_min` (what
-//! the worker had *configured* for that hour) is still the quickest way to
-//! spot a registry throttling below the limit; just confirm against queue
-//! depth that a low number means "turned away" rather than "nothing to do".
+//! registry gave, but not a pure query rate either. Reading that figure against
+//! the stored `requests_per_min` (what the worker had *configured* for that
+//! hour) is the quickest way to spot a registry throttling below the limit;
+//! just confirm against queue depth that a low number means "turned away"
+//! rather than "nothing to do".
 //!
 //! A row with `processed = 0` and a full `idle_secs` is deliberately written
 //! rather than skipped: it distinguishes "the worker was alive with nothing to
 //! do" from "no worker heartbeat ran in this hour" (no row at all).
+//!
+//! Schema rationale (which counters mean what, the additive upsert, and the
+//! worker-owned retention):
+//! `crates/db/migrations/README.md#dequeue_hourly_metrics`.
 
 use std::time::Duration;
 

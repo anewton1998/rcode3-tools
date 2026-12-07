@@ -1,14 +1,7 @@
--- RDAP query results for the `db` crate.
---
--- One row per queried IP address (the dequeue UPSERTs, so this is the
--- latest-known state per address). `address` is a proper `inet` column: the
--- dequeue stores single start-addresses as host routes (/32 for v4, /128 for v6),
--- which Postgres normalises so lookups and the primary-key UPSERT stay
--- consistent. The RDAP body is stored as `jsonb` (bound as text with a cast);
--- an advertised RFC 9877 geofeed is stored alongside as raw CSV bytes, and its
--- optional RFC 9632 §5 RPKI authenticator (extracted from the feed's trailing
--- `# RPKI Signature:` / `# End Signature:` comment block) is stored in the
--- `geofeed_sig_*` columns.
+-- Creates `rir_registry`, `geofeed_claim` and `rdap_results`: the latest-known
+-- RDAP answer per queried IP, with its advertised geofeed bytes and RPKI
+-- signature.
+-- Design rationale: README.md#rdap_results
 
 -- The five Regional Internet Registries that serve RDAP. Mirrors the Rust
 -- `results::Registry` enum (`#[sqlx(rename_all = "lowercase")]`); the values are
@@ -45,22 +38,11 @@ CREATE TABLE rdap_results (
     geofeed_sig_start  inet,
     geofeed_sig_end    inet,
     geofeed_sig_base64 text,
-    -- How the signature's declared range relates to the RDAP query's own network
-    -- (the third axis, alongside `geofeed_entries.claim` and `.sig_claim`). Where
-    -- those two are per-line, this is per-signature: it answers "does the feed's
-    -- RPKI coverage stay inside the resource we actually queried", which no
-    -- per-line column can express -- a signature spanning 192.0.2.0-192.0.3.255
-    -- behind a 192.0.2.0/24 query leaves every line `contained` while the
-    -- signature itself claims twice the queried resource; that reads
-    -- `partially_overclaimed` here (the signed range encloses the query rather
-    -- than lying wholly outside it, which would be `overclaimed`).
-    --
-    -- Computed by `results::upsert_exec` from the signature range and the query
-    -- network, so it can never contradict the columns it is derived from.
-    --
-    -- `not_applicable` is doubly sourced: either the feed is unsigned, or it is
-    -- signed but the RDAP response carried no comparable network. The two stay
-    -- distinguishable via `geofeed_sig_start IS NULL`.
+    -- How the signature's declared range relates to the RDAP query's own network:
+    -- the per-signature counterpart of the per-line `geofeed_entries.claim` and
+    -- `.sig_claim` (the third overclaim axis). Computed by
+    -- `results::upsert_exec` from the signature range and the query network, so
+    -- it can never contradict the columns it is derived from.
     geofeed_sig_query_claim geofeed_claim NOT NULL DEFAULT 'not_applicable',
     queried_at   timestamptz NOT NULL DEFAULT now()
 );

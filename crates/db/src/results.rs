@@ -17,6 +17,9 @@
 //! signature, which is what surfaces a feed whose RPKI coverage is broader than
 //! the resource that was queried. It is derived inside the upsert from the
 //! signature range and the caller's `query_network`, never supplied directly.
+//!
+//! Schema rationale (host-route normalisation, the stored signature bytes, and
+//! the per-signature overclaim axis): `crates/db/migrations/README.md#rdap_results`.
 
 use std::net::IpAddr;
 

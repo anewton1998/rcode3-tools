@@ -2,11 +2,10 @@
 //! `nro_asn_allocations` tables).
 //!
 //! Each RIR delegation record from the NRO extended report is persisted against
-//! its **organization**, identified by the `(registry, reg_id)` pair (see the
-//! `20261130000000_create_nro_delegations.sql` migration for the schema
-//! rationale). Splitting IP networks and ASN ranges into two tables — each
-//! carrying the org key — preserves the relationship between an organization's
-//! ASNs and its IP networks while giving each resource type a natural index.
+//! its **organization**, identified by the `(registry, reg_id)` pair. Splitting
+//! IP networks and ASN ranges into two tables — each carrying the org key —
+//! preserves the relationship between an organization's ASNs and its IP
+//! networks while giving each resource type a natural index.
 //!
 //! The headline capabilities:
 //! - **Containment** — [`networks_contained_by`] (`network <<= $1`) returns the
@@ -22,6 +21,9 @@
 //! Writes go through the `_tx` upserts so the enqueue pipeline can make the
 //! queue insert and the table population atomic per batch. Latest-state
 //! semantics: UPSERT on the natural key (`network` / `(registry, asn_start)`).
+//!
+//! Schema rationale (the org-identity pair, non-CIDR decomposition, and sync
+//! semantics): `crates/db/migrations/README.md#nro_ip_networks--nro_asn_allocations`.
 
 use std::collections::HashMap;
 use std::hash::Hash;

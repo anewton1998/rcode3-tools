@@ -215,7 +215,10 @@ Like rdap-wasm it builds natively as an `rlib` with tokio tests.
 A generic Postgres access layer built on sqlx with **runtime queries** (no
 compile-time `DATABASE_URL` requirement) and rustls TLS. The `Db` handle wraps a
 cloneable `PgPool` (cheap to share via axum `State`) and always applies its
-embedded migrations on connect. Modules:
+embedded migrations on connect. The schema itself, and the design rationale for
+every table and index, lives in
+[`crates/db/migrations/README.md`](crates/db/migrations/README.md) — not in the
+migration `.sql` files, which sqlx freezes once applied. Modules:
 
 - `queue` — a generic, topic-partitioned durable job queue (at-least-once,
   `FOR UPDATE SKIP LOCKED`, leases + retry)

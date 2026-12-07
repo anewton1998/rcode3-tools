@@ -18,12 +18,10 @@
 //! alone: `query_start`/`query_end` hold the start–end range of the network
 //! object the RDAP lookup returned, so [`find_containing`] answers "which
 //! geofeed problems were found under a network containing this IP" via
-//! `query_start <= $1 AND query_end >= $1`. Stored pairs are same-family
-//! and ordered (enforced by the dequeue's `query_network`), which is what
-//! makes the two-sided comparison unable to cross-match v4 rows against a
-//! v6 query — all v4 addresses sort before all v6 ones. When no network was
-//! determinable, both columns fall back to the queried address itself, so
-//! the error stays attributable to at least that address.
+//! `query_start <= $1 AND query_end >= $1`. Callers must keep stored pairs
+//! same-family and ordered (the dequeue's `query_network` guarantees it);
+//! when no network was determinable, both columns fall back to the queried
+//! address itself, so the error stays attributable to at least that address.
 //!
 //! Writes go through [`replace_errors_tx`] / [`replace_errors`], which
 //! delete an address's existing errors and insert the new set — so the table
@@ -35,6 +33,9 @@
 //! `code` is a stable snake_case sub-classification (free text by design, so
 //! new codes need no schema change); `detail` is display text and must not
 //! be parsed by callers.
+//!
+//! Schema rationale (the `kind`/`severity` split and the full `code`
+//! taxonomy): `crates/db/migrations/README.md#geofeed_errors`.
 
 use std::net::IpAddr;
 

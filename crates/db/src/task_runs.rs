@@ -17,6 +17,9 @@
 //! The `detail` column is `jsonb`, bound as text with a `::jsonb` cast and read
 //! back via `detail::text` (same convention as [`crate::results`]), so this
 //! crate keeps `serde_json` out of its API; callers serialize their own stats.
+//!
+//! Schema rationale (the run shapes, the heartbeat contract, and the index
+//! layout): `crates/db/migrations/README.md#task_runs`.
 
 use std::time::Duration;
 

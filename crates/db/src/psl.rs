@@ -1,22 +1,16 @@
 //! Public Suffix List (ICANN) store + scope resolution (the `psl_entries` table).
 //!
-//! Each ICANN line of the Public Suffix List is persisted as a row (see the
-//! `20261129000000_create_psl_entries.sql` migration for the schema rationale).
-//! The list is a set of *public suffixes* — the registry-controlled tail of a
-//! domain name (`com`, `co.uk`, the wildcard `*.ck`, the exception `!www.ck`).
+//! Each ICANN line of the Public Suffix List is persisted as a row. The list is
+//! a set of *public suffixes* — the registry-controlled tail of a domain name
+//! (`com`, `co.uk`, the wildcard `*.ck`, the exception `!www.ck`).
 //!
 //! The headline capability is [`resolve`]: given a domain name, decide whether it
 //! is **within the scope of a public suffix** and, if so, return the public
 //! suffix (eTLD), the registrable domain (eTLD+1) and the entry that matched.
-//!
-//! ## Why reversed labels
-//!
-//! "Is entry X a suffix of domain D" cannot use a b-tree, but "is X a *prefix* of
-//! D" can. Every entry is stored with its labels reversed (`co.uk` -> `uk.co`).
-//! For a domain `a.b.co.uk` (reversed `uk.co.b.a`) the candidate public suffixes
-//! are the dot-prefixes of the reversed string (`uk`, `uk.co`, `uk.co.b`,
-//! `uk.co.b.a`); a single `WHERE reversed = ANY($1)` equality lookup against the
-//! UNIQUE index on `reversed` returns every matching entry in one round-trip.
+//! Matching works because every entry is stored with its labels *reversed*
+//! (`co.uk` -> `uk.co`), which turns suffix matching into a b-tree prefix
+//! equality: `WHERE reversed = ANY($1)` over the dot-prefixes of the reversed
+//! query domain returns every candidate in one round-trip.
 //!
 //! ## Normalisation
 //!
@@ -35,6 +29,10 @@
 //! TLDs, or both participate in matching. Because the flag is TLD-level, a
 //! scope filter removes whole TLDs consistently and never splits a wildcard from
 //! its exception, so the match algorithm is unaffected.
+//!
+//! Schema rationale (why the reversal, why `ltree` is unusable, what the UNIQUE
+//! on `reversed` guarantees):
+//! `crates/db/migrations/README.md#psl_entries`.
 
 use std::collections::HashMap;
 

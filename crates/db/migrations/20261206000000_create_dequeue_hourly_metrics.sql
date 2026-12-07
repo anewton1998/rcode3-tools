@@ -1,44 +1,7 @@
--- Hourly dequeue-rate measurements (one row per UTC hour per RIR).
---
--- `task_runs` only carries a per-run total, written when the run ends — so a
--- multi-day drain collapses to a single number at the end. This table is the
--- time-resolved counterpart: the dequeue worker closes one row per hour and
--- upserts its counters into it, which makes the *effective* drain rate
--- observable while the drain is still running.
---
---   * `bucket`             — start of the UTC hour (`date_trunc('hour', now())`).
---                          Rows are upsert-ADDITIVE on `(bucket, registry)`, so
---                          two worker generations inside one hour sum correctly.
---   * `registry`           — the RIR the row measures (the same `rir_registry`
---                          enum the result and delegation tables use).
---   * counter columns      — deltas for the hour, mirroring the `DequeueStats`
---                          fields that matter for throughput and for telling
---                          "throttled" from "idle": `rdap_status_failed` is the
---                          429/refused evidence, `not_found` the permanent
---                          absences, the `*_failed` four the per-stage split.
---   * `busy_secs`          — seconds of the window the worker spent in
---                          productive rounds. This is the denominator that
---                          matters: `processed / busy_secs * 60` is the true
---                          registry-limited rate, undiluted by idle time.
---   * `idle_secs`          — seconds spent parked in the idle poll. Kept
---                          beside `busy_secs` so `busy + idle == window` is
---                          checkable from the row alone.
---   * `requests_per_min`,
---     `burst`              — the rate the worker had CONFIGURED for that hour.
---                          Stored per row (not read from config at query time)
---                          so a later rate change stays visible in history and
---                          the gap against the actual rate is a two-column read.
---
--- A row with `processed = 0` and a full `idle_secs` means the worker was alive
--- with nothing to do; NO row for an hour means no worker heartbeat ran in that
--- hour. Those are different operational facts, so idle hours are written rather
--- than skipped.
---
--- Retention is the worker's own: each time it closes an hour it deletes its
--- registry's rows older than the configured window (default 7 days — 168 rows
--- per RIR, 840 total). No cron job is needed for this table.
---
--- No `IF NOT EXISTS`: sqlx tracks applied migrations and runs each file once.
+-- Creates `dequeue_hourly_metrics`: the dequeue drain rate resolved per UTC hour
+-- per RIR, so a multi-day drain is observable while it is still running.
+-- Design rationale (additive upserts, busy_secs as the denominator, retention):
+-- README.md#dequeue_hourly_metrics
 
 CREATE TABLE dequeue_hourly_metrics (
     bucket              timestamptz       NOT NULL,
@@ -52,8 +15,12 @@ CREATE TABLE dequeue_hourly_metrics (
     geofeed_failed      bigint            NOT NULL DEFAULT 0,
     store_failed        bigint            NOT NULL DEFAULT 0,
     geofeeds            bigint            NOT NULL DEFAULT 0,
+    -- Non-idle wall clock: `processed / busy_secs * 60` is the rate undiluted by
+    -- idle time. `idle_secs` sits beside it so `busy + idle == window` holds.
     busy_secs           double precision  NOT NULL DEFAULT 0,
     idle_secs           double precision  NOT NULL DEFAULT 0,
+    -- The rate the worker had CONFIGURED for that hour, stored per row so a later
+    -- rate change stays visible in history.
     requests_per_min    integer,
     burst               integer,
     updated_at          timestamptz       NOT NULL DEFAULT now(),

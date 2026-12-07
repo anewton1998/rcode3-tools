@@ -6,27 +6,14 @@
 //! networks equal or contain this IP/CIDR" via `prefix >>= $1` (GiST
 //! `inet_ops`).
 //!
-//! Each row also carries a [`GeofeedClaim`] recording how the line's prefix
-//! relates to the IP network of the RDAP query that referenced the feed (its
-//! start–end range). [`classify_prefix`] computes it from the prefix and the
-//! optional query range; the caller (the dequeue) extracts the range from the
-//! RDAP response and assigns the claim before persisting.
-//!
-//! A second [`GeofeedClaim`], `sig_claim`, records how the line's prefix relates
-//! to the address range declared by the feed's RFC 9632 RPKI signature (the
-//! `# RPKI Signature:` start–end). It is computed the same way — the signature
-//! range plays the role of the query range — and is `NotApplicable` when the feed
-//! is unsigned or its signature block is malformed.
-//!
-//! Both of those take a *line* as their subject. The third axis takes the
-//! signature itself: how the signed range relates to the RDAP query's network.
-//! No per-line column can express it — a feed signed over `192.0.2.0–192.0.3.255`
-//! behind a `192.0.2.0/24` query leaves every line `contained` on both axes
-//! while the signature claims twice the queried resource. That one lives on
-//! [`crate::results::RdapResult::geofeed_sig_query_claim`], since the signature
-//! lives on the result row, and is computed by
-//! [`classify_range`] rather than [`classify_prefix`] because neither side is
-//! necessarily CIDR-aligned.
+//! Each row carries two [`GeofeedClaim`]s: `claim` against the IP network of the
+//! RDAP query that referenced the feed, and `sig_claim` against the range
+//! declared by the feed's RFC 9632 RPKI signature. [`classify_prefix`] computes
+//! both from a prefix and an optional reference range (a missing or malformed
+//! signature range is `NotApplicable`); the caller (the dequeue) extracts the
+//! ranges and assigns them before persisting. The third, per-*signature* axis
+//! lives on [`crate::results::RdapResult::geofeed_sig_query_claim`] and is
+//! computed by [`classify_range`], since neither side need be CIDR-aligned.
 //!
 //! Writes go through [`replace_entries`], which deletes an address's existing
 //! entries and inserts the new set inside the caller's transaction — so the
@@ -42,34 +29,21 @@
 //! lives on `rdap_results` and so is reached by joining back through
 //! `rdap_result_address`.
 //!
-//! `claim = 'contained'` means the prefix lies wholly inside the referencing
-//! RDAP network, and NRO delegations are disjoint across RIRs, so a prefix can
-//! be contained under at most one registry. That makes the distinct-prefix set
-//! a clean partition by RIR — no prefix surfaces twice under two registries.
-//! (This does *not* hold for the overclaimed classes, where one prefix may be
-//! claimed by unrelated networks across several RIRs.)
-//!
-//! # What "one row per distinct prefix" means under a country filter
-//!
-//! Within a single country listing the disjointness above still holds, so the
-//! collapse is clean and the row's [`Registry`] is well-defined. Across
-//! countries it deliberately does not: a prefix that two feeds geolocate
-//! differently (one says `DE`, another `FR`) surfaces once in *each* country's
-//! listing. That is the point of the country axis — conflicting feeds stay
-//! visible per-country rather than being silently merged.
-//!
-//! The inverse is the sharper edge. The **unfiltered** [`list_contained`] can
-//! report a prefix with `alpha2code = NULL` because the lowest-`id` duplicate
-//! happened not to declare a country, while [`list_contained_for_country`]
-//! shows that same prefix under `DE`. In the unfiltered listing the country is
-//! the *winning row's*, not the prefix's — treat it as representative, exactly
-//! as [`ContainedEntryRow`]'s other provenance fields already advise.
+//! Treat the country on a listing row as **representative, not authoritative**.
+//! Contained prefixes are disjoint across RIRs, so the registry is well-defined,
+//! but a prefix two feeds geolocate differently (one says `DE`, another `FR`)
+//! surfaces once in *each* country's listing — conflicting feeds stay visible
+//! per-country rather than being silently merged. Conversely the unfiltered
+//! [`list_contained`] can report `alpha2code = NULL` because the winning row
+//! happened not to declare a country.
 //!
 //! Country matching is case-insensitive at the API and canonical-uppercase in
 //! storage: [`replace_entries`] folds every code with [`str::to_ascii_uppercase`]
 //! before binding, and the schema's `CHECK` rejects anything that bypasses it.
-//! RFC 8805 §2.1.1.2 accepts the code case-insensitively, so without the fold
-//! `us` and `US` would index as two different countries.
+//!
+//! Schema rationale (the four-way claim partition, the `COLLATE "C"` country
+//! CHECK, and why each index exists):
+//! `crates/db/migrations/README.md#geofeed_entries`.
 
 use std::net::IpAddr;
 

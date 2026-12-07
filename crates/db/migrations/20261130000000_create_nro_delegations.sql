@@ -1,32 +1,8 @@
--- NRO extended delegated-stats: per-organization IP networks and ASN allocations.
---
--- The NRO extended report (see `extended-stats-spec.txt`) records every RIR
--- allocation/assignment as `registry|cc|type|start|value|date|status|reg-id`.
--- The `reg-id` field is an in-series identifier that "uniquely identifies a
--- single organisation, an Internet number resource holder": all records sharing a
--- reg-id belong to the same holder. Because it is *in-series* (scoped to the RIR
--- that minted it), the organization identity is the pair `(registry, reg_id)`.
---
--- Two tables, not one. A single table would mix ASN and IP rows with many NULLs
--- and still need a self-join on the org key for every org-scoped query. Splitting
--- by resource type gives each table a natural primary key and a clean `inet` /
--- bigint-range index, while the shared `(registry, reg_id)` columns preserve the
--- relationship between an organization's ASNs and its IP networks.
---
--- IPv4 records may be non-CIDR ranges (the spec allows it: "This count does not
--- have to represent a CIDR range"). A single `inet` column cannot hold a non-CIDR
--- range, so the loader decomposes those records into their canonical CIDR blocks
--- (each block a row, all carrying the original `record_count` for fidelity).
--- This keeps every containment query exact and index-served by the GiST
--- `inet_ops` index, with no special-casing in SQL. IPv6 records carry the prefix
--- length directly and are always a single exact CIDR.
---
--- Latest-state only: rows are UPSERTed per network / per (registry, asn_start),
--- so the tables reflect the most recent snapshot loaded. The `reg-id` is not
--- guaranteed stable across file versions, so a changed/removed record can leave a
--- stale row under incremental UPSERT; a full sync truncates and reloads.
---
--- No `IF NOT EXISTS`: sqlx tracks applied migrations and runs each file once.
+-- Creates `nro_ip_networks` and `nro_asn_allocations`: the NRO extended
+-- delegated-stats report, split by resource type and keyed on the organization
+-- identity pair `(registry, reg_id)`.
+-- Design rationale (two-tables-not-one, non-CIDR decomposition, sync semantics):
+-- README.md#nro_ip_networks--nro_asn_allocations
 
 -- One row per delegated IP network (CIDR block) and the organization that holds
 -- it. `network` is the exact CIDR; the GiST `inet_ops` index serves the

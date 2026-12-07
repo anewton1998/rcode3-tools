@@ -11,28 +11,20 @@
 //! This is the RDAP-query sibling of [`crate::geofeed_errors`], kept as a
 //! **separate table** because the two failure vocabularies and column sets
 //! genuinely differ (a geofeed error names an `href` and carries per-line
-//! context; an RDAP-query failure has neither).
+//! context; an RDAP-query failure has neither). Like its sibling it has **no
+//! foreign key** to `rdap_results`: an RDAP-query failure fails the whole
+//! dequeue item, so no result row is stored for it, and the purge instead
+//! mirrors the results' staleness predicate against this table's own
+//! `rdap_result_address` + `registry` pair ([`delete_stale_errors_tx`]).
 //!
-//! Like [`crate::geofeed_errors`], this table has **no foreign key** to
-//! `rdap_results`: an RDAP-query failure fails the whole dequeue item, so
-//! no result row is stored for it. The purge mirrors the results'
-//! staleness predicate against this table's own `rdap_result_address` +
-//! `registry` pair ([`delete_stale_errors_tx`]).
-//!
-//! The lookup key is the **delegated network**, not the RDAP response
-//! network — the key difference from [`crate::geofeed_errors`]. A geofeed
-//! error hangs under the network the RDAP *response* reported (the query
-//! succeeded). An RDAP-query failure has no response, so it hangs under
-//! the delegated block the queue record describes: the dequeue queries
-//! only the record's start address, but the record also carries the block
-//! size, so the full `[start, end]` is reconstructed upstream and stored
-//! here. [`find_containing`] answers "which RDAP problems were found under
-//! a delegated network containing this IP" via
-//! `query_start <= $1 AND query_end >= $1`. Stored pairs are same-family
-//! and ordered, which is what makes the two-sided comparison unable to
-//! cross-match v4 rows against a v6 query — all v4 addresses sort before
-//! all v6 ones. When the block size was unparseable, both columns fall
-//! back to the queried address itself.
+//! The lookup key is the **delegated network**, not the RDAP response network —
+//! the key difference from [`crate::geofeed_errors`], whose errors hang under a
+//! response network that a failed query never produced. [`find_containing`]
+//! answers "which RDAP problems were found under a delegated network containing
+//! this IP" via `query_start <= $1 AND query_end >= $1`. Stored pairs must be
+//! same-family and ordered: the schema's `rdap_errors_range_ordered` `CHECK`
+//! enforces it, because [`replace_errors_tx`] is a public API and an inverted or
+//! cross-family pair would silently match every address between the two ends.
 //!
 //! Writes go through [`replace_errors_tx`] / [`replace_errors`], which
 //! delete an address's existing errors and insert the new set — so the
@@ -44,6 +36,10 @@
 //! `code` is a stable snake_case sub-classification (free text by design,
 //! so new codes need no schema change); `detail` is display text and must
 //! not be parsed by callers.
+//!
+//! Schema rationale (the delegated-range reconstruction, the shared severity
+//! enum, and the full `code` taxonomy):
+//! `crates/db/migrations/README.md#rdap_errors`.
 
 use std::net::IpAddr;
 

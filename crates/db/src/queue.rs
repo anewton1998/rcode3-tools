@@ -12,6 +12,9 @@
 //!
 //! Idempotent enqueue: supply a `dedup_key` and the partial unique index makes a
 //! repeat insert a no-op (see [`enqueue`] / [`enqueue_batch`]).
+//!
+//! Schema rationale (the column meanings and why each index exists):
+//! `crates/db/migrations/README.md#queue_jobs`.
 
 use std::collections::HashMap;
 use std::time::Duration;
