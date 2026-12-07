@@ -1,41 +1,7 @@
 //! Geofeed problem store (the `geofeed_errors` table).
 //!
-//! One row per problem noticed while fetching and parsing a geofeed: a file
-//! that could not be downloaded, a file-level parse failure, a dropped line,
-//! or a repaired line (a warning). The rows let a later public lookup answer
-//! "what is wrong with the geofeed behind this IP address" without log
-//! scraping, and the `geofeed-purge` sweep retires them together with the
-//! results they were found under.
-//!
-//! Unlike [`crate::geofeed`], this table has **no foreign key** to
-//! `rdap_results`. A geofeed fetch failure fails the whole dequeue item, so
-//! no result row is stored for it — a cascading FK could not cover exactly
-//! the errors that most need recording. Instead the purge mirrors the
-//! results' staleness predicate against this table's own
-//! `rdap_result_address` + `registry` pair ([`delete_stale_errors_tx`]).
-//!
-//! The lookup key is the RDAP *query network*, not the queried address
-//! alone: `query_start`/`query_end` hold the start–end range of the network
-//! object the RDAP lookup returned, so [`find_containing`] answers "which
-//! geofeed problems were found under a network containing this IP" via
-//! `query_start <= $1 AND query_end >= $1`. Callers must keep stored pairs
-//! same-family and ordered (the dequeue's `query_network` guarantees it);
-//! when no network was determinable, both columns fall back to the queried
-//! address itself, so the error stays attributable to at least that address.
-//!
-//! Writes go through [`replace_errors_tx`] / [`replace_errors`], which
-//! delete an address's existing errors and insert the new set — so the table
-//! always shows the *latest verdict per address*: a clean re-run clears the
-//! address's errors, and a later fetch failure replaces parse errors with
-//! the fetch one. The fetch-failure path records through the pool variant
-//! because its item never reaches the result-store transaction.
-//!
-//! `code` is a stable snake_case sub-classification (free text by design, so
-//! new codes need no schema change); `detail` is display text and must not
-//! be parsed by callers.
-//!
-//! Schema rationale (the `kind`/`severity` split and the full `code`
-//! taxonomy): `crates/db/migrations/README.md#geofeed_errors`.
+//! Commentary: `crates/db/src/README.md#error-stores`.
+//! Schema rationale: `crates/db/migrations/README.md#geofeed_errors`.
 
 use std::net::IpAddr;
 
@@ -79,11 +45,9 @@ pub enum GeofeedErrorSeverity {
 
 /// A geofeed problem to persist.
 ///
-/// `code` is the stable snake_case sub-classification (see the migration
-/// header for the set the task pipeline produces); `detail` is the
-/// human-readable message. `line_number`, `field` and `value` carry the
-/// per-line context where the problem has one, and are `None` for
-/// file-level and fetch-level problems.
+/// `code` is the stable snake_case sub-classification; `line_number`, `field`
+/// and `value` carry the per-line context where the problem has one, and are
+/// `None` for file-level and fetch-level problems.
 #[derive(Debug, Clone)]
 pub struct NewGeofeedError {
     /// The geofeed URL this problem is about.
@@ -192,30 +156,15 @@ const SELECT_COLUMNS: &str = "id, rdap_result_address, registry, job_id, query_s
 /// Replace every geofeed error belonging to `rdap_address` with `errors`.
 ///
 /// Runs inside the caller's transaction: a `DELETE` of the address's current
-/// rows followed by a bulk `INSERT` (one `UNNEST` statement), the same
-/// shape as [`crate::geofeed::replace_entries`]. Passing an empty `errors`
-/// slice clears the address's errors without inserting — a clean re-run
-/// leaves nothing behind.
+/// rows followed by a bulk `INSERT` (one `UNNEST` statement). Passing an empty
+/// `errors` slice clears the address's errors without inserting — a clean
+/// re-run leaves nothing behind.
 ///
-/// `query_range` is the RDAP query network the errors hang under (the
-/// dequeue's `query_network`). `None` means the response carried no
-/// comparable network: both range columns then fall back to `rdap_address`
-/// itself, so the lookup key degenerates to that exact address.
-///
-/// A `Some` range is assumed **ordered and same-family** (`start <= end`,
-/// v4 with v4). Through the task pipeline that is guaranteed upstream by
-/// `query_network`, but this is a public API: a caller that supplies an
-/// inverted or cross-family `query_range` breaks the cross-family lookup
-/// invariant in [`find_containing`] silently — the stored pair simply
-/// stops matching the addresses it should. The `None` fallback is the only
-/// case this function enforces containment for.
-///
-/// Returns the number of rows inserted.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
+/// `query_range` is the RDAP query network the errors hang under. `None` means
+/// the response carried no comparable network: both range columns then fall
+/// back to `rdap_address` itself. A `Some` range is assumed **ordered and
+/// same-family** — see the README for what a violation costs. Returns the
+/// number of rows inserted.
 #[allow(clippy::too_many_arguments)]
 pub async fn replace_errors_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -282,11 +231,6 @@ pub async fn replace_errors_tx(
 /// [`replace_errors_tx`] on its own transaction, for callers that record
 /// outside the result-store transaction — the geofeed fetch-failure path,
 /// which never reaches the result upsert.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure (including a failed commit, which rolls the replace back).
 #[allow(clippy::too_many_arguments)]
 pub async fn replace_errors(
     db: &Db,
@@ -306,13 +250,7 @@ pub async fn replace_errors(
 /// (`query_start <= $1 AND query_end >= $1`), oldest first.
 ///
 /// Because stored pairs are same-family and ordered, a v4 query can never
-/// match a v6 row and vice versa: all v4 addresses sort before all v6 ones,
-/// so the two-sided comparison fails for every cross-family pair.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
+/// match a v6 row and vice versa — see the README.
 pub async fn find_containing(db: &Db, query: IpAddr) -> Result<Vec<GeofeedErrorRow>> {
     let q = IpNet::from(query);
     let rows = sqlx::query_as::<_, ErrorRow>(sqlx::AssertSqlSafe(format!(
@@ -327,11 +265,6 @@ pub async fn find_containing(db: &Db, query: IpAddr) -> Result<Vec<GeofeedErrorR
 }
 
 /// Count every error currently stored for `rdap_address`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
 pub async fn count_for_result(db: &Db, rdap_address: IpAddr) -> Result<i64> {
     let addr = IpNet::from(rdap_address);
     let n: i64 =
@@ -344,16 +277,7 @@ pub async fn count_for_result(db: &Db, rdap_address: IpAddr) -> Result<i64> {
 
 /// Count every error currently stored under `registry`, in `tx`.
 ///
-/// The denominator for the purge's volume-tolerance guard: the guard must
-/// weigh the error table against the results table so a truncated
-/// delegation load cannot wipe a registry's whole `geofeed_errors` set
-/// while the results-only ratio stays blind to it (fetch-failure errors
-/// live in blocks that store no result row).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
+/// The denominator for the purge's volume-tolerance guard — see the README.
 pub async fn count_for_registry_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -368,13 +292,9 @@ pub async fn count_for_registry_tx(
 /// The staleness predicate for error rows, shaped exactly like
 /// [`crate::results`]'s: an error is **stale** when the delegation table no
 /// longer vouches for the address it was found under — no `nro_ip_networks`
-/// row both *contains* `rdap_result_address` and carries the *same
-/// registry*.
-///
-/// Qualified against the bare table name (`geofeed_errors.…`) so the same
-/// fragment embeds in both the `SELECT COUNT` and the `DELETE` forms. The
-/// containment arm is served by the GiST `nro_ip_networks_net_gist` index,
-/// the registry arm by `geofeed_errors_registry_idx`.
+/// row both *contains* `rdap_result_address` and carries the *same* registry.
+/// Qualified against the bare table name so the same fragment embeds in both
+/// the `SELECT COUNT` and the `DELETE` forms.
 const STALE_CLAUSE: &str = "NOT EXISTS ( \
      SELECT 1 FROM nro_ip_networks n \
      WHERE n.registry = geofeed_errors.registry \
@@ -383,14 +303,7 @@ const STALE_CLAUSE: &str = "NOT EXISTS ( \
 /// Count `registry`'s errors that no same-registry delegation contains —
 /// the purge's candidate set.
 ///
-/// This is deliberately independent of `rdap_results`: a fetch-failure
-/// error has no result row beside it, but its address can still be
-/// undeligated, and the purge must retire it all the same.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
+/// Deliberately independent of `rdap_results` — see the README.
 pub async fn count_stale_errors_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -404,18 +317,13 @@ pub async fn count_stale_errors_tx(
     Ok(n as u64)
 }
 
-/// Delete up to `batch` of `registry`'s stale errors in `tx`, returning
-/// the number of rows deleted.
+/// Delete up to `batch` of `registry`'s stale errors in `tx`, returning the
+/// number of rows deleted.
 ///
-/// Callers loop until a call returns `0` to drain the whole candidate set
-/// in bounded batches, exactly like
-/// [`crate::results::delete_stale_results_tx`]. Runs under the same
-/// stale-purge advisory lock so the guard reads and the doomed sets agree.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database
-/// failure.
+/// Callers loop until a call returns `0` to drain the candidate set in bounded
+/// batches. Runs under the same stale-purge advisory lock as
+/// [`crate::results::delete_stale_results_tx`] so the guard reads and the
+/// doomed sets agree.
 pub async fn delete_stale_errors_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,

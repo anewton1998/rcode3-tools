@@ -1,9 +1,6 @@
 //! The [`Db`] handle: a thin, cloneable wrapper over a sqlx `PgPool`.
 //!
-//! `PgPool` is itself an `Arc`-backed, cheap-to-clone pool, so `Db` can be
-//! shared across axum handlers via `State` without further wrapping. Construction
-//! always runs migrations so a freshly connected database is at the current
-//! schema version.
+//! Commentary: `crates/db/src/README.md#pool-config-error`.
 
 use std::time::Duration;
 
@@ -14,10 +11,6 @@ use crate::config::DbConfig;
 use crate::error::Result;
 
 /// Migrations embedded at compile time from `./migrations`.
-///
-/// The `migrate!` macro reads the SQL files during the build (it does **not**
-/// need a live database), which keeps with the runtime-query design: nothing in
-/// this crate requires `DATABASE_URL` at compile time.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 /// A cloneable handle to a Postgres database.
@@ -28,14 +21,6 @@ pub struct Db {
 
 impl Db {
     /// Connect using an explicit [`DbConfig`] and apply pending migrations.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sql`](crate::error::DbError::Sql) if the pool cannot be
-    /// established, or [`DbError::Migrate`](crate::error::DbError::Migrate) if a
-    /// migration fails to apply.
-    ///
-    /// [`DbError::Sql`]: crate::error::DbError::Sql
     pub async fn connect(config: &DbConfig) -> Result<Self> {
         // Fail fast with a clear config error rather than a confusing low-level
         // connection failure when the url was never populated.
@@ -57,15 +42,10 @@ impl Db {
         Ok(db)
     }
 
-    /// Apply any pending migrations against the connected database.
+    /// Apply any pending migrations (idempotent: already-applied ones are skipped).
     ///
-    /// Idempotent: already-applied migrations are skipped, so calling this on an
-    /// up-to-date database is a no-op.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Migrate`](crate::error::DbError::Migrate) if a
-    /// migration fails (bad SQL, checksum mismatch, lock timeout).
+    /// A failed migration surfaces as [`DbError::Migrate`](crate::error::DbError::Migrate),
+    /// not `DbError::Sql` — see the README.
     pub async fn migrate(&self) -> Result<()> {
         MIGRATOR.run(&self.pool).await?;
         // `run` is a no-op when everything is already applied, so this is debug
@@ -75,15 +55,6 @@ impl Db {
     }
 
     /// The highest applied migration version, or `0` when none have been applied.
-    ///
-    /// Reads sqlx's own `_sqlx_migrations` bookkeeping table so a caller (e.g.
-    /// the `db-migrate` binary) can report the schema version without depending
-    /// on sqlx directly.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`DbError::Sql`](crate::error::DbError::Sql) if the table is
-    /// missing or the query fails.
     pub async fn latest_migration_version(&self) -> Result<i64> {
         let row: (i64,) = sqlx::query_as("SELECT COALESCE(MAX(version), 0) FROM _sqlx_migrations")
             .fetch_one(&self.pool)

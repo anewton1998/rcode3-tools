@@ -1,25 +1,7 @@
 //! RDAP result store (the `rdap_results` table).
 //!
-//! One row per queried IP address; the dequeue UPSERTs so this is the
-//! latest-known state per address. The public surface uses `std::net::IpAddr`;
-//! the `inet` column is bound/decoded through `ipnet::IpNet` internally (a bare
-//! address becomes a host route, `/32` for v4 and `/128` for v6).
-//!
-//! The RDAP body is stored as `jsonb` (bound as text with a `::jsonb` cast, read
-//! back as text via `response::text`) so this crate needs no `serde_json` in its
-//! API.
-//!
-//! Alongside the per-line claim axes on [`crate::geofeed`] there is a third,
-//! per-signature axis stored here:
-//! [`RdapResult::geofeed_sig_query_claim`] records how the feed's RPKI
-//! signature range relates to the RDAP query's own network. `claim` and
-//! `sig_claim` both take a *line* as their subject; this one takes the
-//! signature, which is what surfaces a feed whose RPKI coverage is broader than
-//! the resource that was queried. It is derived inside the upsert from the
-//! signature range and the caller's `query_network`, never supplied directly.
-//!
-//! Schema rationale (host-route normalisation, the stored signature bytes, and
-//! the per-signature overclaim axis): `crates/db/migrations/README.md#rdap_results`.
+//! Commentary: `crates/db/src/README.md#results`.
+//! Schema rationale: `crates/db/migrations/README.md#rdap_results`.
 
 use std::net::IpAddr;
 
@@ -34,12 +16,6 @@ use crate::pool::Db;
 
 /// A Regional Internet Registry that serves RDAP (the `rdap_results.registry`
 /// Postgres enum).
-///
-/// The `sqlx` mapping stores each variant as its lowercase RIR handle, matching
-/// the `rir_registry` enum in the migration. `strum`'s `EnumString` parses the
-/// handle as it appears in the NRO delegated-stats feed (note `ripencc`), and
-/// `AsRefStr` lets callers key rate-limit buckets by the handle without an
-/// allocation.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter, AsRefStr,
 )]
@@ -59,10 +35,6 @@ pub enum Registry {
 }
 
 /// Every RIR that serves RDAP, in a stable order.
-///
-/// Lets callers iterate the registry set (e.g. to spawn one worker per RIR or to
-/// gate on each RIR's worker) without depending on `strum::IntoEnumIterator`
-/// themselves.
 pub fn all_registries() -> Vec<Registry> {
     Registry::iter().collect()
 }
@@ -107,17 +79,11 @@ pub struct RdapResult {
     pub geofeed_sig_end: Option<IpAddr>,
     /// The feed's Base64 RPKI signature blob, if present.
     pub geofeed_sig_base64: Option<String>,
-    /// How the feed's signature range relates to the RDAP query's own network.
-    ///
-    /// The per-signature counterpart to the per-line `claim`/`sig_claim` on
-    /// [`crate::geofeed::GeofeedEntryRow`]: it says whether the RPKI coverage
-    /// stays inside the resource that was actually queried.
-    ///
-    /// Derived at write time by the upsert path (see [`upsert_rdap_result`])
-    /// from the signature range and the caller's `query_network`, so it always
-    /// agrees with `geofeed_sig_start`/`_end`. `NotApplicable` is doubly
-    /// sourced — the feed was unsigned, or it was signed but the response had no
-    /// comparable network; `geofeed_sig_start.is_none()` tells those apart.
+    /// How the feed's signature range relates to the RDAP query's own network —
+    /// the per-signature counterpart to the per-line `claim`/`sig_claim` on
+    /// [`crate::geofeed::GeofeedEntryRow`]. Derived at write time by the upsert
+    /// (see [`upsert_rdap_result`]); see the README for the `NotApplicable`
+    /// sourcing.
     pub geofeed_sig_query_claim: GeofeedClaim,
     /// When this row was last written.
     pub queried_at: DateTime<Utc>,
@@ -226,23 +192,11 @@ where
 
 /// Insert or update the result for `address` (latest wins).
 ///
-/// `query_network` is the referencing RDAP query's own network as a start/end
-/// pair (the dequeue's `query_network`). Combined with `signature` it drives
-/// [`RdapResult::geofeed_sig_query_claim`], computed here rather than supplied.
-/// Pass `None` when the response carried no comparable ip-network range.
-///
-/// Both ranges are assumed **ordered and same-family** (`start <= end`, v4 with
-/// v4). Through the task pipeline that is guaranteed upstream — the RFC 9632
-/// validator rejects an inverted or mixed-family signature, and
-/// `query_network` rejects the same for the query — but this is a public API:
-/// a caller that supplies an inverted or cross-family `signature` gets a
-/// silently misleading claim rather than `NotApplicable`, because
-/// [`crate::geofeed::classify_range`] does not re-check ordering.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
-/// (e.g. `response_json` not being valid JSON for the `jsonb` column).
+/// `query_network` (the referencing RDAP query's own network as a start/end
+/// pair) and `signature` drive [`RdapResult::geofeed_sig_query_claim`], computed
+/// here rather than supplied. Pass `None` when the response carried no comparable
+/// ip-network range. Both ranges are assumed **ordered and same-family** — see the
+/// README for what a violation costs.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_rdap_result(
     db: &Db,
@@ -272,12 +226,8 @@ pub async fn upsert_rdap_result(
 }
 
 /// [`upsert_rdap_result`] variant that runs inside a caller-supplied
-/// transaction, so the result upsert can be made atomic with related writes
+/// transaction, so the result upsert can be atomic with related writes
 /// (e.g. [`crate::geofeed::replace_entries`]).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 #[allow(clippy::too_many_arguments)]
 pub async fn upsert_rdap_result_tx(
     tx: &mut Transaction<'_, Postgres>,
@@ -308,10 +258,6 @@ pub async fn upsert_rdap_result_tx(
 
 /// Delete the stored result for `address` (and, via `ON DELETE CASCADE`, its
 /// geofeed entries). Returns the number of rows deleted (0 or 1).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn delete_rdap_result(db: &Db, address: IpAddr) -> Result<u64> {
     let addr = IpNet::from(address);
     let res = sqlx::query("DELETE FROM rdap_results WHERE address = $1")
@@ -332,27 +278,8 @@ pub const STALE_PURGE_ADVISORY_KEY: i64 = 0x5354_414C_4550_5552; // "STALEPUR"
 /// Try to take the stale purge's advisory lock for the lifetime of `tx`.
 ///
 /// Returns `true` if the lock was acquired, `false` if another purge already
-/// holds it. Transaction-scoped on purpose (the same discipline as
-/// [`crate::nro::lock_sweep_tx`]): a session-level lock would stay held when
-/// its connection returned to the pool. It serializes concurrent stale
-/// purges — the `nro-dequeue` drain-edge sweep and a `geofeed-purge` run —
-/// so two of them never interleave deletes against a shared guard read.
-///
-/// Deliberately the *try* form rather than the blocking
-/// `pg_advisory_xact_lock`: a contended purge has nothing to wait *for*.
-/// Whoever holds the lock is deleting the same doomed set, so standing down
-/// is the correct response — and it keeps the drain-edge sweep from parking
-/// an uninterruptible SQL wait that a SIGTERM could not break (the blocking
-/// form would hold the worker until the other purge finished, however long
-/// that took).
-///
-/// Callers should not open the transaction themselves — use
-/// [`begin_stale_purge_tx`], which pairs the lock with the isolation level
-/// the guards require.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// holds it (the caller should stand down). Transaction-scoped and deliberately
+/// the *try* form — see the README for why.
 pub async fn try_lock_stale_purge_tx(tx: &mut Transaction<'_, Postgres>) -> Result<bool> {
     let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
         .bind(STALE_PURGE_ADVISORY_KEY)
@@ -364,29 +291,12 @@ pub async fn try_lock_stale_purge_tx(tx: &mut Transaction<'_, Postgres>) -> Resu
 /// Open a `REPEATABLE READ` transaction and try to take the stale purge's
 /// advisory lock inside it.
 ///
-/// Bundles the two things every stale purge must get right, so neither can
-/// be forgotten by a caller:
+/// Bundles the two things every stale purge must get right (isolation level +
+/// advisory lock) so neither can be forgotten — see the README.
 ///
-/// - **`REPEATABLE READ`** pins one snapshot for every statement in the
-///   transaction, so the guard counts ([`count_stale_results_tx`],
-///   [`count_results_for_registry_tx`]) and the doomed sets the deletes
-///   ([`delete_stale_results_tx`]) select are computed against the *same*
-///   state. Under the default `READ COMMITTED` each statement takes a fresh
-///   snapshot, and a delegation-table commit landing between the guard and
-///   the deletes (the `nro-enqueue` sweep holds a *different* advisory key
-///   and does not block it) could let the deletes remove far more than the
-///   volume guard approved.
-/// - **The advisory lock** serializes purge-vs-purge (see
-///   [`try_lock_stale_purge_tx`]).
-///
-/// Returns `Ok(Some(tx))` when the lock was acquired — the caller owns the
-/// transaction and must commit or roll it back. Returns `Ok(None)` when
-/// another purge holds the lock (nothing was locked; the caller should stand
-/// down). On an error the transaction is rolled back before returning.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// Returns `Ok(Some(tx))` when the lock was acquired (the caller owns the
+/// transaction and must commit or roll it back), or `Ok(None)` when another
+/// purge holds the lock. On an error the transaction is rolled back.
 pub async fn begin_stale_purge_tx(db: &Db) -> Result<Option<Transaction<'static, Postgres>>> {
     let mut tx = db
         .pool()
@@ -410,14 +320,9 @@ pub async fn begin_stale_purge_tx(db: &Db) -> Result<Option<Transaction<'static,
 ///
 /// A result row is **stale** when the delegation table no longer vouches for
 /// it: no `nro_ip_networks` row both *contains* the result's address and
-/// carries the *same registry*. The registry arm is what catches a network
-/// re-delegated to a different RIR — under address-only containment the old
-/// row would survive underneath its new owner's block.
-///
-/// Qualified against the bare table name (`rdap_results.…`) so the same
-/// fragment embeds in both the `SELECT COUNT` and the `DELETE` forms. The
-/// containment arm is served by the GiST `nro_ip_networks_net_gist` index
-/// (`network >>= address`), the registry arm by `rdap_results_registry_idx`.
+/// carries the *same* registry. Qualified against the bare table name
+/// (`rdap_results.…`) so the same fragment embeds in both the `SELECT COUNT`
+/// and the `DELETE` forms. See the README for the registry-arm rationale.
 const STALE_CLAUSE: &str = "NOT EXISTS ( \
      SELECT 1 FROM nro_ip_networks n \
      WHERE n.registry = rdap_results.registry \
@@ -473,19 +378,11 @@ where
 /// The denominator of the purge's volume guard: the stale share is measured
 /// against this, not against the whole table, so one registry's churn is never
 /// diluted (or amplified) by another's size.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_results_for_registry(db: &Db, registry: Registry) -> Result<u64> {
     count_for_registry_exec(db.pool(), registry).await
 }
 
 /// [`count_results_for_registry`] evaluated inside `tx`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_results_for_registry_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -496,24 +393,14 @@ pub async fn count_results_for_registry_tx(
 /// Count `registry`'s results that no same-registry delegation contains —
 /// the purge's candidate set.
 ///
-/// `IS DISTINCT`-free by design: the predicate is pure containment, so a
-/// result whose delegation was deleted (or moved to another RIR) counts as
-/// stale. Results for a registry with *no* delegations at all are all stale;
-/// callers guard against that (a partial delegation load) before deleting —
-/// see `task_bin::stale::sweep_registries`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// Results for a registry with *no* delegations at all are all stale; callers
+/// guard against a partial delegation load before deleting — see
+/// `task_bin::stale::sweep_registries`.
 pub async fn count_stale_results(db: &Db, registry: Registry) -> Result<u64> {
     count_stale_exec(db.pool(), registry).await
 }
 
 /// [`count_stale_results`] evaluated inside `tx`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_stale_results_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -524,19 +411,11 @@ pub async fn count_stale_results_tx(
 /// Count the `geofeed_entries` rows that hang off `registry`'s stale
 /// results — i.e. the rows [`delete_stale_results_tx`] would remove by
 /// `ON DELETE CASCADE`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_stale_entries(db: &Db, registry: Registry) -> Result<u64> {
     count_stale_entries_exec(db.pool(), registry).await
 }
 
 /// [`count_stale_entries`] evaluated inside `tx`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_stale_entries_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -547,21 +426,12 @@ pub async fn count_stale_entries_tx(
 /// Delete up to `batch` of `registry`'s stale results in `tx`, returning
 /// `(results_deleted, entries_cascaded)`.
 ///
-/// One statement: the doomed addresses are selected (bounded by `batch`),
-/// their dependent `geofeed_entries` counted against the same snapshot, then
-/// the results are deleted — the cascade removing those entries. Because all
-/// CTEs share the statement's snapshot, the cascade count is taken *before*
-/// the delete's effects are visible, which is exactly the number of entry
-/// rows the delete is about to remove.
-///
-/// Callers loop until a call returns `(0, 0)` to drain the whole candidate
-/// set in bounded batches. The delete must run under [`lock_stale_purge_tx`]
-/// so a concurrent purge cannot make a guard read (stale count, volume
-/// ratio) disagree with what this statement actually deletes.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// One statement: the doomed addresses are selected (bounded by `batch`), their
+/// dependent `geofeed_entries` counted against the same snapshot, then the
+/// results are deleted — the cascade removing those entries. Callers loop until
+/// a call returns `(0, 0)`. Must run under the stale-purge advisory lock so a
+/// concurrent purge cannot make a guard read disagree with what this deletes —
+/// see the README.
 pub async fn delete_stale_results_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -596,10 +466,6 @@ pub async fn delete_stale_results_tx(
 }
 
 /// Fetch the stored result for `address`, if present.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn get_rdap_result(db: &Db, address: IpAddr) -> Result<Option<RdapResult>> {
     let addr = IpNet::from(address);
     let row = sqlx::query_as::<_, RdapRow>(

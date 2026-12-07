@@ -218,7 +218,10 @@ cloneable `PgPool` (cheap to share via axum `State`) and always applies its
 embedded migrations on connect. The schema itself, and the design rationale for
 every table and index, lives in
 [`crates/db/migrations/README.md`](crates/db/migrations/README.md) — not in the
-migration `.sql` files, which sqlx freezes once applied. Modules:
+migration `.sql` files, which sqlx freezes once applied. The Rust API's design
+commentary (query shapes, transaction discipline, caller invariants) lives in
+[`crates/db/src/README.md`](crates/db/src/README.md); the sources keep only
+field-level and short "what it does" comments. Modules:
 
 - `queue` — a generic, topic-partitioned durable job queue (at-least-once,
   `FOR UPDATE SKIP LOCKED`, leases + retry)

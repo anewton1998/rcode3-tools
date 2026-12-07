@@ -1,49 +1,7 @@
 //! Per-line geofeed entry store (the `geofeed_entries` table).
 //!
-//! Each valid RFC 8805 line of a downloaded geofeed is persisted as a row,
-//! mapped back to the `rdap_results` row that advertised the feed. The
-//! `prefix` column is `inet`, so [`find_containing`] answers "which rows'
-//! networks equal or contain this IP/CIDR" via `prefix >>= $1` (GiST
-//! `inet_ops`).
-//!
-//! Each row carries two [`GeofeedClaim`]s: `claim` against the IP network of the
-//! RDAP query that referenced the feed, and `sig_claim` against the range
-//! declared by the feed's RFC 9632 RPKI signature. [`classify_prefix`] computes
-//! both from a prefix and an optional reference range (a missing or malformed
-//! signature range is `NotApplicable`); the caller (the dequeue) extracts the
-//! ranges and assigns them before persisting. The third, per-*signature* axis
-//! lives on [`crate::results::RdapResult::geofeed_sig_query_claim`] and is
-//! computed by [`classify_range`], since neither side need be CIDR-aligned.
-//!
-//! Writes go through [`replace_entries`], which deletes an address's existing
-//! entries and inserts the new set inside the caller's transaction — so the
-//! dequeue can make the result upsert and the entry refresh atomic. The same
-//! prefix may legitimately appear under several `rdap_result_address` values
-//! (different feeds advertising the same network); that is intended
-//! provenance, not a bug.
-//!
-//! Because of that fan-out, the contained-listing reads ([`list_contained`],
-//! [`list_contained_for_registry`] and [`list_contained_for_country`]) collapse
-//! the duplication and return **one row per distinct prefix** rather than one
-//! row per referencing query. They also carry the owning [`Registry`], which
-//! lives on `rdap_results` and so is reached by joining back through
-//! `rdap_result_address`.
-//!
-//! Treat the country on a listing row as **representative, not authoritative**.
-//! Contained prefixes are disjoint across RIRs, so the registry is well-defined,
-//! but a prefix two feeds geolocate differently (one says `DE`, another `FR`)
-//! surfaces once in *each* country's listing — conflicting feeds stay visible
-//! per-country rather than being silently merged. Conversely the unfiltered
-//! [`list_contained`] can report `alpha2code = NULL` because the winning row
-//! happened not to declare a country.
-//!
-//! Country matching is case-insensitive at the API and canonical-uppercase in
-//! storage: [`replace_entries`] folds every code with [`str::to_ascii_uppercase`]
-//! before binding, and the schema's `CHECK` rejects anything that bypasses it.
-//!
-//! Schema rationale (the four-way claim partition, the `COLLATE "C"` country
-//! CHECK, and why each index exists):
-//! `crates/db/migrations/README.md#geofeed_entries`.
+//! Commentary: `crates/db/src/README.md#geofeed`.
+//! Schema rationale: `crates/db/migrations/README.md#geofeed_entries`.
 
 use std::net::IpAddr;
 
@@ -58,20 +16,7 @@ use crate::results::Registry;
 /// How a geofeed line's prefix relates to the IP network of the RDAP query
 /// that referenced the feed (the network object's start–end range).
 ///
-/// Mirrors the `geofeed_claim` Postgres enum. The four cases partition the
-/// relationship between the line's network `prefix` and the query network
-/// `[qs, qe]`:
-///
-/// - [`GeofeedClaim::Contained`]: `prefix` lies wholly inside the query
-///   network (`ps >= qs && pe <= qe`).
-/// - [`GeofeedClaim::PartiallyOverclaimed`]: `prefix` overlaps the query
-///   network but spills outside it.
-/// - [`GeofeedClaim::Overclaimed`]: `prefix` lies wholly outside the query
-///   network (disjoint). An address-family mismatch lands here, since a v4
-///   network never overlaps a v6 one.
-/// - [`GeofeedClaim::NotApplicable`]: the referencing query is not an
-///   ip-network query, or its network range is absent/undeterminable, so no
-///   containment comparison is possible.
+/// Mirrors the `geofeed_claim` Postgres enum.
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter, AsRefStr,
 )]
@@ -90,18 +35,9 @@ pub enum GeofeedClaim {
 
 /// Classify `prefix` against the RDAP query network `[qs, qe]`.
 ///
-/// `query` is the referencing RDAP query's network as a start/end address
-/// pair. `None` means the query is not an ip-network query (or its range is
-/// absent/undeterminable), yielding [`GeofeedClaim::NotApplicable`].
-///
-/// Thin wrapper over [`classify_range`]: the prefix contributes its network and
-/// broadcast addresses as the subject range, so the two reads share one
-/// implementation of the arithmetic.
-///
-/// Assumes `query` is ordered (`qs <= qe`); callers must enforce this (see the
-/// dequeue's `query_network`, which rejects inverted and mixed-family ranges).
-/// An inverted range is not re-checked here and would classify as overclaimed or
-/// partially-overclaimed rather than [`GeofeedClaim::NotApplicable`].
+/// `None` means the query is not an ip-network query (or its range is
+/// absent/undeterminable), yielding [`GeofeedClaim::NotApplicable`]. Assumes
+/// the query is ordered and same-family — see the README.
 #[must_use]
 pub fn classify_prefix(prefix: IpNet, query: Option<(IpAddr, IpAddr)>) -> GeofeedClaim {
     classify_range(Some((prefix.network(), prefix.broadcast())), query)
@@ -109,25 +45,10 @@ pub fn classify_prefix(prefix: IpNet, query: Option<(IpAddr, IpAddr)>) -> Geofee
 
 /// Classify a subject address range against a reference address range.
 ///
-/// Generalises [`classify_prefix`] to *two* arbitrary ranges, which is what the
-/// signature-vs-query axis needs: an `IpNet` cannot express either side. The
-/// RDAP query network is deliberately a non-CIDR pair (see `query_network`),
-/// and an RFC 9632 signature's `# RPKI Signature: <start> - <end>` markers are
-/// bare addresses that need not align to a prefix boundary either.
-///
-/// `None` on either side means that side is absent or undeterminable, yielding
-/// [`GeofeedClaim::NotApplicable`] — there is nothing to compare.
-///
-/// Pure address-range arithmetic, identical to [`classify_prefix`]'s:
-///
-/// - `subject` wholly inside `reference` → [`GeofeedClaim::Contained`]
-/// - overlapping but spilling outside → [`GeofeedClaim::PartiallyOverclaimed`]
-/// - disjoint → [`GeofeedClaim::Overclaimed`]
-///
-/// Cross-family pairs are disjoint and classify as
-/// [`GeofeedClaim::Overclaimed`] via `IpAddr`'s ordering (all v4 precede all
-/// v6). As with [`classify_prefix`], both pairs are assumed ordered and
-/// same-family; callers enforce that upstream.
+/// Generalises [`classify_prefix`] to *two* arbitrary ranges — what the
+/// signature-vs-query axis needs, since neither side need be CIDR-aligned.
+/// `None` on either side yields [`GeofeedClaim::NotApplicable`]. Assumes both
+/// pairs are ordered and same-family — see the README.
 #[must_use]
 pub fn classify_range(
     subject: Option<(IpAddr, IpAddr)>,
@@ -156,8 +77,8 @@ pub struct NewGeofeedEntry {
     /// (`NotApplicable` when the feed is unsigned).
     pub sig_claim: GeofeedClaim,
     /// ISO 3166-1 alpha-2 country code, if present. Stored in canonical
-    /// uppercase regardless of the case supplied here — see
-    /// [`replace_entries`], which applies the fold on the way in.
+    /// uppercase regardless of the case supplied here — see [`replace_entries`],
+    /// which applies the fold on the way in.
     pub alpha2code: Option<String>,
     /// ISO 3166-2 region, if present.
     pub region: Option<String>,
@@ -237,21 +158,10 @@ impl EntryRow {
 
 /// A distinct `contained` geofeed prefix, tagged with the RIR that claimed it.
 ///
-/// One row per **distinct prefix**, not one row per referencing RDAP query: the
-/// N-way duplication of a shared feed line is collapsed by `DISTINCT ON
-/// (prefix)`. Because `contained` attributes a prefix to at most one registry
-/// (NRO delegations are disjoint), the collapsed row's [`Self::registry`] is
-/// well-defined regardless of which duplicate the query happened to keep.
-///
-/// That disjointness is a domain invariant, not a database constraint. If it is
-/// ever violated — a prefix `contained` under two registries — `DISTINCT ON`
-/// silently attributes the row to whichever duplicate has the lowest `id`, with
-/// no signal that the prefix was ambiguous.
-///
-/// The provenance fields ([`Self::rdap_result_address`], [`Self::line_number`])
-/// identify the *winning* row (lowest `id`, i.e. the oldest insert) and should
-/// be treated as representative rather than authoritative — use
-/// [`find_containing`] when per-feed provenance matters.
+/// One row per **distinct prefix** — the N-way duplication of a shared feed
+/// line is collapsed by `DISTINCT ON (prefix)`. The provenance fields
+/// ([`Self::rdap_result_address`], [`Self::line_number`]) identify the
+/// *winning* row and are representative, not authoritative — see the README.
 #[derive(Debug, Clone)]
 pub struct ContainedEntryRow {
     /// The RIR of the RDAP query that claimed this prefix.
@@ -306,30 +216,8 @@ impl ContainedRow {
 ///
 /// `registry = None` means "any registry"; `after` is the last
 /// [`ContainedEntryRow::prefix`] from the previous page (`None` for the first).
-///
-/// # Why four SQL texts instead of `OR` guards
-///
-/// The tempting single query writes the optional predicates as
-/// `($1::rir_registry IS NULL OR r.registry = $1)` and
-/// `($2::inet IS NULL OR e.prefix > $2)`. That is a trap for the cursor
-/// predicate: under a *generic* plan Postgres cannot fold the guard, so the
-/// cursor degrades from an index seek to a post-filter over the whole partial
-/// index. Measured on a 10k-row contained set with the cursor near the end:
-///
-/// ```text
-/// OR-guard: Filter: (($1 IS NULL) OR (prefix > $1))  Rows Removed by Filter: 9961   0.549 ms
-/// clean:    Index Cond: (prefix > $1)                                              0.023 ms
-/// ```
-///
-/// `plan_cache_mode = auto` hides this by preferring custom plans, but sqlx caches
-/// prepared statements per connection and Postgres may promote to the generic plan
-/// — so the degradation is a matter of when, not if. Emitting a SQL text per
-/// `(registry?, cursor?)` combination keeps `e.prefix > $n` a clean
-/// `Index Cond` under both plan flavours.
-///
-/// `claim = 'contained'` stays a **literal** in every variant for the same
-/// reason: a bind parameter there would break the partial index's predicate
-/// matching under a generic plan.
+/// Four SQL texts rather than `OR` guards so the cursor stays an index seek
+/// under both plan flavours — see the README.
 async fn list_contained_exec(
     db: &Db,
     registry: Option<Registry>,
@@ -392,19 +280,14 @@ async fn list_contained_exec(
 ///
 /// Pass `after = None` for the first page, then the last
 /// [`ContainedEntryRow::prefix`] of each page for the next. The cursor is
-/// exclusive — it never re-yields the row it names — and a page shorter than
-/// `limit` means the end of the set has been reached.
-///
-/// Prefixes come back in Postgres `inet` order: all v4 before all v6, then by
-/// address, then by mask length **ascending** (so for one address, `/8` precedes
-/// `/16` precedes `/24`).
+/// exclusive; a page shorter than `limit` means the end. Ordering is Postgres
+/// `inet` order — see the README.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
-/// including `limit <= 0`, which Postgres rejects (`LIMIT must not be negative`).
-/// Note that `limit == 0` is accepted but returns an empty page, which is
-/// indistinguishable from end-of-set; pass a positive page size.
+/// `limit < 0` is rejected by Postgres (`LIMIT must not be negative`);
+/// `limit == 0` is accepted but returns an empty page indistinguishable from
+/// end-of-set — pass a positive page size.
 pub async fn list_contained(
     db: &Db,
     after: Option<IpNet>,
@@ -417,15 +300,7 @@ pub async fn list_contained(
 /// keyset paginated by prefix.
 ///
 /// The registry lives on `rdap_results`, so this joins back through
-/// `rdap_result_address`; the filter is applied after the join, which means the
-/// scan walks contained prefixes across all registries until `limit` survive.
-///
-/// Pagination semantics and ordering are as [`list_contained`].
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
-/// including `limit <= 0`; see [`list_contained`].
+/// `rdap_result_address`. Pagination and ordering are as [`list_contained`].
 pub async fn list_contained_for_registry(
     db: &Db,
     registry: Registry,
@@ -438,16 +313,10 @@ pub async fn list_contained_for_registry(
 /// Shared body of [`list_contained_for_country`].
 ///
 /// `country` must already be in canonical uppercase — the public wrapper folds
-/// it, so this stays a plain equality against the indexed column.
-///
-/// Two SQL texts rather than one with an `OR`-guarded cursor, for the reason
-/// spelled out on [`list_contained_exec`]: under a generic plan the guard turns
-/// `prefix > $n` from an index seek into a post-filter over the whole partial
-/// index. `claim = 'contained'` stays a literal for the same reason.
-///
-/// Unlike [`list_contained_exec`], the country predicate lands on the leading
-/// column of `geofeed_entries_country_contained_idx`, so the whole read is a
-/// seek on that index rather than a walk across the contained set.
+/// it, so this stays a plain equality against the indexed column. Two SQL texts
+/// rather than one `OR`-guarded cursor, as in [`list_contained_exec`]; here the
+/// country predicate lands on the leading column of the country index, so the
+/// whole read is a seek.
 async fn list_contained_for_country_exec(
     db: &Db,
     country: &str,
@@ -493,28 +362,16 @@ async fn list_contained_for_country_exec(
 /// Every distinct [`GeofeedClaim::Contained`] prefix geolocated to
 /// `alpha2code`, keyset paginated by prefix.
 ///
-/// The country is matched case-insensitively: the argument is folded to ASCII
-/// uppercase before binding, which is the case every stored row is written in,
-/// so `"us"` and `"US"` return the same set.
-///
-/// Pagination semantics and ordering are as [`list_contained`]: pass `after =
-/// None` for the first page then the last row's prefix for each next one, the
-/// cursor is exclusive, and a page shorter than `limit` means the end.
-///
+/// The country is matched case-insensitively (the argument is folded to ASCII
+/// uppercase before binding). Pagination and ordering are as [`list_contained`].
 /// A prefix that feeds disagree about appears once in each country's listing —
-/// see the module docs for why that is intended rather than a collapse failure.
+/// see the README.
 ///
 /// # Errors
 ///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
-/// including a negative `limit` (Postgres rejects `LIMIT must not be negative`);
-/// see [`list_contained`].
-///
-/// An empty or unknown country code is **not** an error: it yields an empty
-/// page. Every stored code is exactly two ASCII `A-Z` bytes (the column's
-/// `CHECK`), so a query code that is not one can simply never match — which
-/// also means "no such country" and "country with no stored prefixes" are
-/// indistinguishable here, and are left for the caller to tell apart.
+/// `limit < 0` is rejected by Postgres (`LIMIT must not be negative`). An empty
+/// or unknown country code is **not** an error: it yields an empty page (see
+/// the README).
 pub async fn list_contained_for_country(
     db: &Db,
     alpha2code: &str,
@@ -559,44 +416,12 @@ impl CountryRow {
 /// Every country that owns at least one [`GeofeedClaim::Contained`] prefix,
 /// with its distinct-prefix count, ordered by code.
 ///
-/// Intended for enumerating the choices a country-scoped query offers — the
-/// counts let a caller show "DE (412)" rather than a bare code list.
-///
-/// Scoped to `claim = 'contained'` so the set agrees exactly with
-/// [`list_contained_for_country`]: a country listed here always returns
-/// something, and nothing outside it returns anything.
-///
-/// Not paginated, deliberately: the column's `CHECK` admits only two-ASCII-
-/// letter codes, so the result is structurally bounded at 26×26 = 676 rows
-/// (and in practice by the ~250 ISO 3166-1 assignments), unlike the unbounded
-/// prefix listings.
-///
-/// Lines that declared no country are excluded — an undeclared country is not a
-/// country. Neither are the overclaimed classes.
-///
-/// # SQL shape
-///
-/// The distinct-prefix count is folded through a nested `SELECT DISTINCT`
-/// rather than `COUNT(DISTINCT prefix)`. The inner projection asks for exactly
-/// the leading columns of `geofeed_entries_country_contained_idx`, in exactly
-/// that order, so the planner satisfies the `DISTINCT` off the index order
-/// (a `Unique` over an index-only scan, no `Sort`) and the outer `GROUP BY`
-/// then folds an already-ordered stream into a `GroupAggregate`. Measured on a
-/// 12k-contained-row table:
-///
-/// ```text
-/// nested DISTINCT:  GroupAggregate -> Unique -> Index Only Scan  Heap Fetches: 0   1.27 ms
-/// COUNT(DISTINCT):  GroupAggregate -> Sort (853kB) -> Seq Scan                     5.44 ms
-/// ```
-///
-/// The index-only half of that depends on the visibility map being caught up
-/// (autovacuum normally keeps it there). On a freshly bulk-loaded, never-vacuumed
-/// table the planner falls back to a heap-reading `HashAggregate` — still the
-/// faster of the two shapes, but no longer index-only.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// Intended for enumerating the choices a country-scoped query offers (the
+/// counts let a caller show "DE (412)"). Scoped to `claim = 'contained'` so
+/// the set agrees exactly with [`list_contained_for_country`]. Not paginated:
+/// the column's `CHECK` bounds the result at 676 rows. Lines that declared no
+/// country are excluded. The nested-`DISTINCT` SQL shape is deliberate — see
+/// the README.
 pub async fn list_countries(db: &Db) -> Result<Vec<CountrySummary>> {
     let rows = sqlx::query_as::<_, CountryRow>(
         "SELECT d.alpha2code, COUNT(*) AS prefixes
@@ -620,26 +445,9 @@ pub async fn list_countries(db: &Db) -> Result<Vec<CountrySummary>> {
 /// `entries` slice clears the address's entries without inserting — used when a
 /// feed is absent or became invalid, so stale rows never linger.
 ///
-/// Every `alpha2code` is folded to ASCII uppercase before it is bound, so the
-/// stored rows are in the canonical case the country index and the country
-/// reads expect. The `NewGeofeedEntry` values the caller holds are left as
-/// supplied.
-///
-/// Returns the number of rows inserted.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure —
-/// e.g. the referenced `rdap_results` row not existing, or a country value
-/// that is not exactly two ASCII `A-Z` bytes tripping the column's `CHECK`
-/// after the fold.
-///
-/// Because the entries go in as one `UNNEST` statement, **one** bad country
-/// value fails the **whole** batch for that address, not just its row. The fold
-/// is ASCII-only, so a non-ASCII code arrives at the `CHECK` unchanged and is
-/// rejected. This is unreachable through the task pipeline, whose RFC 8805
-/// validator rejects a non-`alpha2` code long before it gets here; a direct
-/// caller of this function should validate its own codes first.
+/// Every `alpha2code` is folded to ASCII uppercase before it is bound (see the
+/// README for the invariant this keeps and the batch-failure behaviour). Returns
+/// the number of rows inserted.
 pub async fn replace_entries(
     tx: &mut Transaction<'_, Postgres>,
     rdap_address: IpAddr,
@@ -658,16 +466,12 @@ pub async fn replace_entries(
     let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
     let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
     let sig_claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.sig_claim).collect();
-    // Fold the country code to its canonical case on the way in. RFC 8805
-    // §2.1.1.2 accepts it case-insensitively, so `us` and `US` name the same
-    // country and must not index as two. Doing the fold here — the one write
-    // path into the table — keeps the invariant that
-    // `geofeed_entries_country_contained_idx` is keyed on, rather than leaving
-    // it to every caller to remember; the schema's CHECK is the backstop.
-    //
-    // Note the asymmetry this creates: the caller's own `NewGeofeedEntry` keeps
-    // the case it was handed, so compare against rows read back from the store
-    // rather than against the value passed in.
+    // Fold the country code to its canonical case on the way in (RFC 8805
+    // accepts it case-insensitively, so `us` and `US` must not index as two).
+    // Doing it here — the one write path — keeps the invariant the country index
+    // is keyed on rather than leaving it to every caller; the schema's CHECK is
+    // the backstop. Note the asymmetry: the caller's own `NewGeofeedEntry`
+    // keeps the case it was handed.
     let alpha2: Vec<Option<String>> = entries
         .iter()
         .map(|e| e.alpha2code.as_deref().map(str::to_ascii_uppercase))
@@ -703,10 +507,6 @@ pub async fn replace_entries(
 /// Find every entry whose network equals or contains `query` (`prefix >>= $1`):
 /// a bare address equal to the line, an address inside the line's network, or a
 /// CIDR contained within it. Backed by the GiST `inet_ops` index on `prefix`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRow>> {
     let rows = sqlx::query_as::<_, EntryRow>(
         "SELECT id, rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired
@@ -720,10 +520,6 @@ pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRo
 }
 
 /// Count the entries currently stored for `rdap_address`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_for_result(db: &Db, rdap_address: IpAddr) -> Result<i64> {
     let addr = IpNet::from(rdap_address);
     let n: i64 =

@@ -4,38 +4,23 @@
 //! requirement) and rustls TLS. The [`Db`] handle wraps a cloneable `PgPool`
 //! (cheap to share via axum `State`) and always applies migrations on connect.
 //!
+//! Design commentary for the Rust API lives in `crates/db/src/README.md`;
+//! schema rationale lives in `crates/db/migrations/README.md`.
+//!
 //! Modules:
 //! - [`error`] — the [`DbError`](error::DbError) enum and [`Result`](error::Result) alias.
-//! - [`config`] — [`DbConfig`](config::DbConfig) and env-var loading.
+//! - [`config`] — [`DbConfig`](config::DbConfig) (explicit settings; no env reading).
 //! - [`pool`] — the [`Db`](pool::Db) handle (connect + migrate).
-//! - [`queue`] — a generic, topic-partitioned durable job queue (at-least-once,
-//!   `FOR UPDATE SKIP LOCKED`, leases + retry).
+//! - [`queue`] — a generic, topic-partitioned durable job queue.
 //! - [`results`] — the RDAP result store (latest-per-address `inet` upsert).
-//! - [`geofeed`] — per-line geofeed entry store (each valid RFC 8805 line,
-//!   mapped back to its `rdap_results` row, queryable by `inet` containment,
-//!   by registry, and by country).
-//! - [`geofeed_errors`] — geofeed problem store (fetch failures, file-level
-//!   and per-line parse failures, repair warnings), keyed by the RDAP query
-//!   network so [`geofeed_errors::find_containing`](geofeed_errors::find_containing)
-//!   answers "what is wrong with the geofeed behind this IP", retired by
-//!   the same stale-purge sweep as the results.
-//! - [`rdap_errors`] — RDAP-query problem store (transport/bootstrap
-//!   failures, bad statuses including 404, unparseable bodies), keyed by the
-//!   *delegated* network so [`rdap_errors::find_containing`](rdap_errors::find_containing)
-//!   answers "what is wrong with the RDAP behind this IP" (the query only
-//!   touched the start address, but the block size is reconstructed from
-//!   the record), retired by the same stale-purge sweep.
-//! - [`psl`] — Public Suffix List (ICANN) store: each suffix line is a row keyed
-//!   by its reversed labels, so [`psl::resolve`](psl::resolve) answers whether a
-//!   domain is within the scope of a public suffix (and its eTLD / eTLD+1),
-//!   optionally restricted by RDAP coverage via [`psl::RdapScope`](psl::RdapScope).
-//! - [`nro`] — NRO extended delegated-stats store: IP networks and ASN ranges,
-//!   each tied to its holding organization by `(registry, reg_id)`, queryable by
-//!   `inet` containment and by organization (and across the two by organization).
-//! - [`task_runs`] — run-history / dashboard store: one row per run of a
-//!   named task, with live status + heartbeat so tasks can observe each other.
-//! - [`metrics`] — hourly dequeue-rate store: one additive row per UTC hour per
-//!   RIR, so the drain rate is observable mid-drain rather than only at the end.
+//! - [`geofeed`] — per-line geofeed entry store, queryable by `inet`
+//!   containment, registry, and country.
+//! - [`geofeed_errors`] — geofeed problem store (fetch/parse failures).
+//! - [`rdap_errors`] — RDAP-query problem store.
+//! - [`psl`] — Public Suffix List store + scope resolution.
+//! - [`nro`] — NRO extended delegated-stats store (IP networks + ASN ranges).
+//! - [`task_runs`] — run-history / dashboard store.
+//! - [`metrics`] — hourly dequeue-rate store.
 //! - [`testutil`] — testcontainers-backed `fresh_db()` (only with the
 //!   `testutil` feature).
 

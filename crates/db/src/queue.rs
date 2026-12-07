@@ -1,20 +1,7 @@
 //! A generic, durable job queue backed by the `queue_jobs` table.
 //!
-//! Delivery is **at-least-once**: [`claim_one_per_partition`] leases rows (sets
-//! `locked_until` and bumps `attempts`), so a worker that crashes mid-job lets the
-//! lease lapse and the row becomes claimable again. Concurrent workers are safe
-//! because claiming uses `FOR UPDATE SKIP LOCKED`.
-//!
-//! The queue is **topic-partitioned**: `topic` is the logical queue, and
-//! `partition_key` is a grouping used by the claim to interleave work (e.g. the
-//! RIR registry) so a single consumer round-robins across groups instead of
-//! stalling on one group's long run.
-//!
-//! Idempotent enqueue: supply a `dedup_key` and the partial unique index makes a
-//! repeat insert a no-op (see [`enqueue`] / [`enqueue_batch`]).
-//!
-//! Schema rationale (the column meanings and why each index exists):
-//! `crates/db/migrations/README.md#queue_jobs`.
+//! Commentary: `crates/db/src/README.md#queue`.
+//! Schema rationale: `crates/db/migrations/README.md#queue_jobs`.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -27,11 +14,6 @@ use crate::error::Result;
 use crate::pool::Db;
 
 /// Lifecycle status of a queued job (the `queue_jobs.status` Postgres enum).
-///
-/// The `sqlx` mapping stores each variant as its lowercase name, matching the
-/// `job_status` enum created in the migration; `strum` adds the string
-/// conversions (`Display` / `EnumString`) and `EnumIter` for exhaustive
-/// iteration (e.g. dashboards).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter)]
 #[sqlx(type_name = "job_status", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -96,10 +78,6 @@ pub enum JobOutcome {
 
 /// Insert a single job. Returns the new row id, or `None` if a matching
 /// `dedup_key` already existed (no-op).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn enqueue(
     db: &Db,
     topic: &str,
@@ -123,10 +101,6 @@ pub async fn enqueue(
 }
 
 /// Insert many jobs in one statement, skipping any whose `dedup_key` collides.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn enqueue_batch(
     db: &Db,
     topic: &str,
@@ -161,12 +135,8 @@ pub async fn enqueue_batch(
 }
 
 /// [`enqueue_batch`] variant that runs inside a caller-supplied transaction, so
-/// the queue insert can be made atomic with related writes (e.g. populating the
-/// NRO delegation tables in the same batch).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// the queue insert can be atomic with related writes (e.g. populating the NRO
+/// delegation tables in the same batch).
 pub async fn enqueue_batch_tx(
     tx: &mut Transaction<'_, Postgres>,
     topic: &str,
@@ -203,21 +173,9 @@ pub async fn enqueue_batch_tx(
 /// Claim up to `limit` jobs, **one per `partition_key`** (round-robin), taking a
 /// `lease`-long lock and incrementing `attempts`.
 ///
-/// A row is claimable when it is `pending` (with no unexpired retry-backoff lease)
-/// **or** `running` with an expired lease — so a crashed worker's in-flight jobs
-/// become reclaimable once their lease lapses. `FOR UPDATE SKIP LOCKED` makes this
-/// safe under concurrent consumers: rows a peer currently holds are skipped
-/// rather than blocking.
-///
 /// `start_after` rotates the partition ordering: partitions strictly greater than
-/// it are served first, so when `limit` is smaller than the number of busy
-/// partitions the cut-off advances each round instead of always starving the
-/// alphabetically-last ones. Pass `None` (or the last `partition_key` served in
-/// the previous round) to rotate.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// it are served first. Pass `None` (or the last `partition_key` served in the
+/// previous round) to rotate — see the README for why.
 pub async fn claim_one_per_partition(
     db: &Db,
     topic: &str,
@@ -274,17 +232,7 @@ pub async fn claim_one_per_partition(
 /// `lease`-long lock and incrementing `attempts`.
 ///
 /// Unlike [`claim_one_per_partition`] this makes no attempt to interleave
-/// partitions: it simply drains the oldest claimable rows of one topic. Use it
-/// when the topic itself is the unit of fairness (e.g. a per-registry queue where
-/// the consumer's rate limiter, not the claim, spaces the work).
-///
-/// A row is claimable when it is `pending` (with no unexpired retry-backoff lease)
-/// **or** `running` with an expired lease, and `FOR UPDATE SKIP LOCKED` keeps this
-/// safe under concurrent consumers.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// partitions: it simply drains the oldest claimable rows of one topic.
 pub async fn claim_many(db: &Db, topic: &str, limit: i64, lease: Duration) -> Result<Vec<Job>> {
     let lease_secs = lease.as_secs_f64();
     let jobs = sqlx::query_as::<_, Job>(
@@ -319,10 +267,6 @@ pub async fn claim_many(db: &Db, topic: &str, limit: i64, lease: Duration) -> Re
 
 /// Non-mutating counterpart of [`claim_one_per_partition`]: peek one pending job
 /// per partition without locking or changing status (for dry-run scheduling).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn peek_one_per_partition(db: &Db, topic: &str, limit: i64) -> Result<Vec<Job>> {
     let jobs = sqlx::query_as::<_, Job>(
         "SELECT q.id, q.topic, q.payload, q.partition_key, q.attempts,
@@ -354,10 +298,6 @@ pub async fn peek_one_per_partition(db: &Db, topic: &str, limit: i64) -> Result<
 }
 
 /// Mark a job successfully completed.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn mark_done(db: &Db, id: i64) -> Result<()> {
     sqlx::query(
         "UPDATE queue_jobs
@@ -370,15 +310,9 @@ pub async fn mark_done(db: &Db, id: i64) -> Result<()> {
     Ok(())
 }
 
-/// Record a failure for a claimed job.
-///
-/// If the job has reached `max_attempts` it becomes terminal `failed`; otherwise
-/// it returns to `pending` with a `retry_after` lease (backoff) so it is not
-/// immediately re-claimed.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// Record a failure for a claimed job: terminal `failed` once `max_attempts` is
+/// reached, otherwise back to `pending` with a `retry_after` lease (backoff) so
+/// it is not immediately re-claimed.
 pub async fn mark_failed(
     db: &Db,
     id: i64,
@@ -416,13 +350,8 @@ pub async fn mark_failed(
 /// Extend the lease on a still-`running` job to `now + lease`.
 ///
 /// Call this just before a long-running unit of work so the held time never
-/// exceeds one item's work — otherwise a slow batch (e.g. rate-limit sleeps +
-/// geofeed downloads) can outlive the lease taken at claim time and let a peer
-/// re-claim a row that is still being processed.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// exceeds one item's work — otherwise a slow batch can outlive the lease taken
+/// at claim time and let a peer re-claim a row still being processed.
 pub async fn renew_lease(db: &Db, id: i64, lease: Duration) -> Result<()> {
     sqlx::query(
         "UPDATE queue_jobs
@@ -440,12 +369,8 @@ pub async fn renew_lease(db: &Db, id: i64, lease: Duration) -> Result<()> {
 /// undoing the `attempts` bump the claim applied (so a row that was never really
 /// processed does not burn retry budget).
 ///
-/// Only rows still in `running` are touched, so this never clobbers a job that was
-/// already marked `done`/`failed`. Returns the number of rows released.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// Only rows still in `running` are touched, so this never clobbers a job that
+/// was already marked `done`/`failed`. Returns the number of rows released.
 pub async fn release(db: &Db, ids: &[i64]) -> Result<u64> {
     if ids.is_empty() {
         return Ok(0);
@@ -462,10 +387,6 @@ pub async fn release(db: &Db, ids: &[i64]) -> Result<u64> {
 }
 
 /// Count rows for `topic` grouped by status.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_by_status(db: &Db, topic: &str) -> Result<HashMap<JobStatus, i64>> {
     let rows: Vec<(JobStatus, i64)> =
         sqlx::query_as("SELECT status, COUNT(*) FROM queue_jobs WHERE topic = $1 GROUP BY status")
@@ -477,19 +398,7 @@ pub async fn count_by_status(db: &Db, topic: &str) -> Result<HashMap<JobStatus, 
 
 /// Count terminal (`done` / `failed`) jobs that reached their terminal state
 /// more than `older_than` ago, optionally restricted to one `topic`
-/// (`None` = every topic).
-///
-/// "Reached terminal" is measured by `updated_at`, which [`mark_done`] and
-/// [`mark_failed`] set at the terminal transition — so a job counts once it
-/// has *been* terminal for the whole window, not merely been enqueued that
-/// long ago. `pending` / `running` rows are active work and never counted.
-///
-/// This is the dry-run counterpart of [`purge_terminal`]: same predicate, no
-/// mutation.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// (`None` = every topic). Dry-run counterpart of [`purge_terminal`].
 pub async fn count_terminal(db: &Db, older_than: Duration, topic: Option<&str>) -> Result<u64> {
     let secs = older_than.as_secs_f64();
     let count: i64 = sqlx::query_scalar(
@@ -509,27 +418,10 @@ pub async fn count_terminal(db: &Db, older_than: Duration, topic: Option<&str>) 
 /// more than `older_than` ago, optionally restricted to one `topic`
 /// (`None` = every topic), and return the total rows removed.
 ///
-/// Only terminal rows are touched. `pending` and `running` rows are active
-/// work — including a `running` row whose lease has lapsed, which is still
-/// reclaimable — so they are never removed. Because workers never modify a
-/// terminal row, the delete never contends with the claim path, and
-/// concurrent purges are idempotent: a row one pass deletes is gone for the
-/// next (a concurrent delete racing for the same row blocks briefly on the
-/// row lock, then re-evaluates and finds nothing).
-///
-/// The delete runs as a loop of `batch_size`-bounded statements rather than
-/// one unbounded `DELETE`, so a large backlog cannot pin a long-running
-/// transaction or hold locks across the whole sweep. The inner `SELECT`
-/// carries no `ORDER BY` so the partial index
-/// `queue_jobs_terminal_age_idx (updated_at) WHERE status IN ('done','failed')`
-/// can satisfy the age filter and stop as soon as a batch is full; the loop
-/// stops as soon as a pass removes nothing.
-///
 /// # Errors
 ///
 /// Returns [`DbError::Config`](crate::error::DbError::Config) if `batch_size`
-/// is `0` or too large to bind as the `LIMIT` value, and
-/// [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// is `0` or too large to bind as the `LIMIT` value.
 pub async fn purge_terminal(
     db: &Db,
     older_than: Duration,

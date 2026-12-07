@@ -1,25 +1,7 @@
 //! Run-history / dashboard store (the `task_runs` table).
 //!
-//! One row per run of a named support task (`nro-enqueue`, `nro-dequeue`,
-//! `nro-extended-stats`, `psl-extract`, …) so the binaries can publish a
-//! machine-readable summary of what they did, and so one task can observe
-//! another's live state.
-//!
-//! Two run shapes share the table:
-//! - **One-shot tasks** (enqueue, download, extract) go
-//!   `running → completed | failed` around the work.
-//! - **Persistent workers** (`nro-dequeue` serve mode) keep a single live row
-//!   that flips between `running` (claimed work this round) and `idle` (an
-//!   empty round), bumping `heartbeat_at` every round. A crashed worker stops
-//!   heartbeating, so `idle` + a stale heartbeat is distinguishable from a
-//!   genuinely idle one — which is exactly what [`worker_is_idle`] checks.
-//!
-//! The `detail` column is `jsonb`, bound as text with a `::jsonb` cast and read
-//! back via `detail::text` (same convention as [`crate::results`]), so this
-//! crate keeps `serde_json` out of its API; callers serialize their own stats.
-//!
-//! Schema rationale (the run shapes, the heartbeat contract, and the index
-//! layout): `crates/db/migrations/README.md#task_runs`.
+//! Commentary: `crates/db/src/README.md#task_runs`.
+//! Schema rationale: `crates/db/migrations/README.md#task_runs`.
 
 use std::time::Duration;
 
@@ -31,19 +13,6 @@ use crate::error::Result;
 use crate::pool::Db;
 
 /// Run lifecycle status (the `task_runs.status` Postgres enum).
-///
-/// The `sqlx` mapping stores each variant as its lowercase name, matching the
-/// `task_run_status` enum in the migration; `strum` adds the string conversions
-/// (`Display` / `EnumString`) and `EnumIter` for exhaustive iteration.
-///
-/// Two run shapes share the table:
-/// - **One-shot tasks** (enqueue, download, extract) go
-///   `Running → Completed | Failed` around the work.
-/// - **Persistent workers** (`nro-dequeue` serve mode) keep a single live row
-///   that flips between `Running` (claimed work this round) and `Idle` (an
-///   empty round), bumping `heartbeat_at` every round. A crashed worker stops
-///   heartbeating, so `Idle` + a stale heartbeat is distinguishable from a
-///   genuinely idle one — which is exactly what [`worker_is_idle`] checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString, EnumIter)]
 #[sqlx(type_name = "task_run_status", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -100,15 +69,9 @@ pub async fn start_run(db: &Db, task: &str) -> Result<i64> {
 /// Bump `heartbeat_at` to `now()` and move the run to `status`.
 ///
 /// A persistent worker calls this every round with [`TaskRunStatus::Idle`] after
-/// an empty claim and [`TaskRunStatus::Running`] after a productive one; the
-/// heartbeat is what lets observers tell "idle" apart from "dead".
-///
-/// The update is guarded by `finished_at IS NULL`: a late or retried heartbeat
-/// can never resurrect a run that has already reached a terminal state.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// an empty claim and [`TaskRunStatus::Running`] after a productive one. The
+/// update is guarded by `finished_at IS NULL`: a late or retried heartbeat can
+/// never resurrect a run that has already reached a terminal state.
 pub async fn heartbeat(db: &Db, run_id: i64, status: TaskRunStatus) -> Result<()> {
     sqlx::query(
         "UPDATE task_runs
@@ -127,11 +90,6 @@ pub async fn heartbeat(db: &Db, run_id: i64, status: TaskRunStatus) -> Result<()
 ///
 /// `detail_json` must be valid JSON (it is cast to `jsonb`); pass `"{}"` when
 /// there is nothing to record.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
-/// (e.g. `detail_json` not being valid JSON for the `jsonb` column).
 pub async fn finish_run(
     db: &Db,
     run_id: i64,
@@ -155,10 +113,6 @@ pub async fn finish_run(
 }
 
 /// The most recent run of `task`, regardless of status.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn latest_run(db: &Db, task: &str) -> Result<Option<TaskRun>> {
     let row = sqlx::query_as::<_, TaskRun>(
         "SELECT id, task, status, started_at, heartbeat_at, finished_at,
@@ -175,10 +129,6 @@ pub async fn latest_run(db: &Db, task: &str) -> Result<Option<TaskRun>> {
 }
 
 /// The `limit` most recent runs of `task`, newest first (dashboard listing).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn recent_runs(db: &Db, task: &str, limit: i64) -> Result<Vec<TaskRun>> {
     let rows = sqlx::query_as::<_, TaskRun>(
         "SELECT id, task, status, started_at, heartbeat_at, finished_at,
@@ -202,10 +152,6 @@ pub async fn recent_runs(db: &Db, task: &str, limit: i64) -> Result<Vec<TaskRun>
 /// Postgres (status `idle` **and** heartbeat within `max_stale`), so the row
 /// and the verdict can never disagree — unlike calling [`latest_run`] and
 /// [`worker_is_idle`] separately, which can straddle a concurrent new run.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn latest_run_idle(
     db: &Db,
     task: &str,
@@ -271,10 +217,6 @@ impl IdleRow {
 /// Returns `false` when the task has never run, when its latest run is not
 /// `idle`, or when the heartbeat is stale — the last case meaning the worker
 /// died rather than went idle.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn worker_is_idle(db: &Db, task: &str, max_stale: Duration) -> Result<bool> {
     let stale_secs = max_stale.as_secs_f64();
     let is_idle: Option<bool> = sqlx::query_scalar(
@@ -297,10 +239,6 @@ pub async fn worker_is_idle(db: &Db, task: &str, max_stale: Duration) -> Result<
 ///
 /// Live rows (`running` / `idle`) are never touched, so pruning can never
 /// erase the state an observer is waiting on.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn prune_terminal(db: &Db, task: &str, older_than: Duration) -> Result<u64> {
     let secs = older_than.as_secs_f64();
     let res = sqlx::query(

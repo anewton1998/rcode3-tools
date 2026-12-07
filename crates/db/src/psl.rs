@@ -1,38 +1,7 @@
 //! Public Suffix List (ICANN) store + scope resolution (the `psl_entries` table).
 //!
-//! Each ICANN line of the Public Suffix List is persisted as a row. The list is
-//! a set of *public suffixes* — the registry-controlled tail of a domain name
-//! (`com`, `co.uk`, the wildcard `*.ck`, the exception `!www.ck`).
-//!
-//! The headline capability is [`resolve`]: given a domain name, decide whether it
-//! is **within the scope of a public suffix** and, if so, return the public
-//! suffix (eTLD), the registrable domain (eTLD+1) and the entry that matched.
-//! Matching works because every entry is stored with its labels *reversed*
-//! (`co.uk` -> `uk.co`), which turns suffix matching into a b-tree prefix
-//! equality: `WHERE reversed = ANY($1)` over the dot-prefixes of the reversed
-//! query domain returns every candidate in one round-trip.
-//!
-//! ## Normalisation
-//!
-//! Both the stored `suffix`/`reversed` and the query domain are normalised to
-//! punycode A-labels via [`idna`], so a Unicode entry (`com.рф`) and its
-//! `xn--` spelling collapse to one canonical form and match. [`NewPslEntry`]
-//! owns the normalisation on the write side and [`resolve`] mirrors it on the read
-//! side, guaranteeing the two sides agree.
-//!
-//! ## RDAP coverage
-//!
-//! Each row carries a `has_rdap` flag recording whether its TLD was covered by
-//! the IANA RDAP bootstrap at extraction time (the `db` crate only persists it;
-//! the `psl-extract` binary computes it). [`resolve`] and [`is_in_scope`] take
-//! an [`RdapScope`] so the caller chooses whether RDAP-covered TLDs, non-RDAP
-//! TLDs, or both participate in matching. Because the flag is TLD-level, a
-//! scope filter removes whole TLDs consistently and never splits a wildcard from
-//! its exception, so the match algorithm is unaffected.
-//!
-//! Schema rationale (why the reversal, why `ltree` is unusable, what the UNIQUE
-//! on `reversed` guarantees):
-//! `crates/db/migrations/README.md#psl_entries`.
+//! Commentary: `crates/db/src/README.md#psl`.
+//! Schema rationale: `crates/db/migrations/README.md#psl_entries`.
 
 use std::collections::HashMap;
 
@@ -43,9 +12,6 @@ use crate::error::Result;
 use crate::pool::Db;
 
 /// How a PSL line participates in matching (the `psl_entries.kind` enum).
-///
-/// Mirrors the `psl_entry_kind` Postgres enum (`#[sqlx(rename_all =
-/// "lowercase")]`); `strum` adds the lowercase string conversions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Type, Display, EnumString)]
 #[sqlx(type_name = "psl_entry_kind", rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
@@ -79,10 +45,9 @@ pub struct NewPslEntry {
     /// The top-level A-label of the suffix (provenance / filtering).
     pub tld: String,
     /// Whether the entry's TLD is covered by the IANA RDAP bootstrap at
-    /// extraction time. The caller (the `psl-extract` binary) computes this by
-    /// checking the entry's normalised [`tld`](Self::tld) against the bootstrap
-    /// set; the `db` crate only persists it and stays RDAP-agnostic. Defaults to
-    /// `false` from [`from_entry`](Self::from_entry).
+    /// extraction time. The caller (`psl-extract`) computes it; the `db` crate
+    /// only persists it and stays RDAP-agnostic. Defaults to `false` from
+    /// [`from_entry`](Self::from_entry).
     pub has_rdap: bool,
 }
 
@@ -148,11 +113,8 @@ pub struct PslScope {
 
 /// Which TLDs a resolution considers, by RDAP coverage.
 ///
-/// The coverage flag is **TLD-level**: every stored row under a given TLD
-/// carries the same `has_rdap` value. Filtering by scope therefore removes
-/// whole TLDs consistently — a wildcard base (`*.ck`) and its exception
-/// (`!www.ck`) share TLD `ck` and the same flag, so they are kept or dropped
-/// together and the longest-match / exception-override semantics stay intact.
+/// The coverage flag is **TLD-level**, so a scope filter removes whole TLDs
+/// consistently and never splits a wildcard from its exception — see the README.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RdapScope {
     /// Every stored suffix, regardless of RDAP coverage.
@@ -166,8 +128,7 @@ pub enum RdapScope {
 impl RdapScope {
     /// The SQL predicate appended to the candidate lookup for this scope.
     ///
-    /// `All` adds nothing; the others constrain on the `has_rdap` column. The
-    /// predicate is combined with the indexed `reversed = ANY($1)` match, so the
+    /// A compile-time constant (no user input reaches the SQL string), so the
     /// UNIQUE index on `reversed` still drives the lookup.
     fn sql_predicate(self) -> &'static str {
         match self {
@@ -191,17 +152,8 @@ struct MatchRow {
 /// A `DELETE` of every existing row followed by a bulk `INSERT` (one `UNNEST`
 /// statement), so the table always reflects exactly the supplied list — the PSL
 /// is a snapshot, not an append-only log. `list_version` / `list_commit` carry
-/// the source provenance onto every row, and each row's `has_rdap` flag records
-/// whether its TLD was RDAP-covered at extraction time (computed by the
-/// caller). An empty slice clears the table.
-///
+/// the source provenance onto every row. An empty slice clears the table.
 /// Returns the number of rows inserted.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure
-/// (e.g. a duplicate `reversed` key from a malformed list, which aborts the
-/// whole replace rather than storing an ambiguous suffix).
 pub async fn replace_all(
     db: &Db,
     entries: &[NewPslEntry],
@@ -253,20 +205,10 @@ pub async fn replace_all(
 ///
 /// Returns [`Some(PslScope)`] when the domain is within the scope of a public
 /// suffix (the eTLD, the registrable eTLD+1 if any, and the matched entry), or
-/// `None` when no stored suffix matches (an unknown TLD) or the domain cannot be
-/// normalised. Wildcard (`*.ck`) and exception (`!www.ck`) semantics are honoured
-/// per the PSL algorithm: the longest match wins, and an exception overrides the
-/// wildcard it sits under.
-///
-/// `scope` selects which TLDs participate by RDAP coverage: [`RdapScope::All`]
-/// considers every suffix, [`RdapScope::RdapOnly`] only RDAP-covered TLDs, and
-/// [`RdapScope::NonRdapOnly`] only non-RDAP TLDs. A domain under a TLD excluded
-/// by `scope` resolves to `None`. Because coverage is TLD-level, filtering never
-/// splits a wildcard from its exception, so match semantics are preserved.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// `None` when no stored suffix matches or the domain cannot be normalised.
+/// Wildcard and exception semantics are honoured per the PSL algorithm (longest
+/// match wins; an exception overrides the wildcard it sits under). `scope`
+/// selects which TLDs participate by RDAP coverage.
 pub async fn resolve(db: &Db, domain: &str, scope: RdapScope) -> Result<Option<PslScope>> {
     let Some(ascii) = normalize_ascii(domain) else {
         return Ok(None);
@@ -297,21 +239,13 @@ pub async fn resolve(db: &Db, domain: &str, scope: RdapScope) -> Result<Option<P
 
 /// Whether `domain` is within the scope of any stored public suffix.
 ///
-/// A thin wrapper over [`resolve`]; `true` whenever a public suffix matches
-/// under the given RDAP `scope` (see [`RdapScope`]).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// A thin wrapper over [`resolve`]: `true` whenever a public suffix matches
+/// under the given RDAP `scope`.
 pub async fn is_in_scope(db: &Db, domain: &str, scope: RdapScope) -> Result<bool> {
     Ok(resolve(db, domain, scope).await?.is_some())
 }
 
 /// Count the rows currently stored.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count(db: &Db) -> Result<i64> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM psl_entries")
         .fetch_one(db.pool())
@@ -373,13 +307,8 @@ fn original_order(rev: &[&str], k: usize) -> String {
 ///
 /// `rev` holds the query domain's reversed labels, `candidates[i-1]` is `c[i]`
 /// (the first `i` reversed labels joined), and `by_reversed` maps a reversed
-/// suffix to its stored row. Iterating `i` from longest to shortest returns the
-/// longest-matching rule:
-/// - exception at `c[i]` (needs `i >= 2`) -> eTLD = `c[i-1]` (the exception
-///   minus its leftmost label), registrable = the exception name itself;
-/// - normal at `c[i]` -> eTLD = `c[i]`;
-/// - wildcard at `c[i-1]` (needs `i >= 2`) -> eTLD = `c[i]` (base + one label).
-///
+/// suffix to its stored row. Iterating `i` longest→shortest returns the
+/// longest-matching rule (exception / normal / wildcard — see the README).
 /// Returns `None` when no rule matches.
 fn resolve_matches(
     rev: &[&str],

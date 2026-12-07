@@ -1,8 +1,6 @@
 //! Crate-wide error type.
 //!
-//! Mirrors the workspace convention (see `task-bin`'s `DequeueError`): a
-//! domain-specific `thiserror` enum that wraps the underlying sqlx failures with
-//! a contextual message rather than leaking `sqlx::Error` at every call site.
+//! Commentary: `crates/db/src/README.md#pool-config-error`.
 
 use thiserror::Error;
 

@@ -1,12 +1,6 @@
 //! Connection configuration.
 //!
-//! [`DbConfig`] is a plain settings struct: the Postgres connection string plus
-//! pool-sizing knobs, each with a default tuned for a small service. The library
-//! deliberately does **not** read the environment — callers build a `DbConfig`
-//! themselves (the `task-bin` binaries assemble one from clap flags + env) and
-//! hand it to [`Db::connect`](crate::pool::Db::connect). Keeping env-reading out
-//! of the library means a single, explicit source of truth for where a value came
-//! from, and lets the `db` crate stay free of `dotenvy`.
+//! Commentary: `crates/db/src/README.md#pool-config-error`.
 
 /// Pool + connection settings for [`Db`](crate::pool::Db).
 ///

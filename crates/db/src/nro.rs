@@ -1,29 +1,9 @@
 //! NRO extended delegated-stats store (the `nro_ip_networks` +
 //! `nro_asn_allocations` tables).
 //!
-//! Each RIR delegation record from the NRO extended report is persisted against
-//! its **organization**, identified by the `(registry, reg_id)` pair. Splitting
-//! IP networks and ASN ranges into two tables — each carrying the org key —
-//! preserves the relationship between an organization's ASNs and its IP
-//! networks while giving each resource type a natural index.
-//!
-//! The headline capabilities:
-//! - **Containment** — [`networks_contained_by`] (`network <<= $1`) returns the
-//!   delegated blocks inside a query CIDR; [`networks_containing`] (`network >>=
-//!   $1`) returns the blocks that equal or contain it. Both hit the GiST
-//!   `inet_ops` index.
-//! - **By organization** — [`networks_for_org`] / [`asns_for_org`] list a
-//!   holder's resources directly.
-//! - **Cross-resource by organization** — [`asns_for_ip`] resolves an IP/CIDR to
-//!   its holding organization and returns that org's ASNs; [`networks_for_asn`]
-//!   does the reverse.
-//!
-//! Writes go through the `_tx` upserts so the enqueue pipeline can make the
-//! queue insert and the table population atomic per batch. Latest-state
-//! semantics: UPSERT on the natural key (`network` / `(registry, asn_start)`).
-//!
-//! Schema rationale (the org-identity pair, non-CIDR decomposition, and sync
-//! semantics): `crates/db/migrations/README.md#nro_ip_networks--nro_asn_allocations`.
+//! Commentary: `crates/db/src/README.md#nro`.
+//! Schema rationale:
+//! `crates/db/migrations/README.md#nro_ip_networks--nro_asn_allocations`.
 
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -37,13 +17,8 @@ use crate::pool::Db;
 use crate::results::Registry;
 
 /// Collapse intra-batch duplicates on a conflict key, keeping the **last**
-/// occurrence and preserving input order.
-///
-/// `INSERT .. ON CONFLICT DO UPDATE` cannot affect the same row twice in one
-/// statement (Postgres raises `21000`), so a batch that contains two rows with
-/// the same conflict key — a repeated line, or two spellings that canonicalise
-/// to the same `network` / `(registry, asn_start)` — must be deduplicated
-/// before the `UNNEST`. Keep-last mirrors the queue's last-write-wins intent.
+/// occurrence and preserving input order — so an `ON CONFLICT DO UPDATE` never
+/// tries to affect the same row twice (Postgres raises `21000`).
 fn keep_last_by_key<T, K, F>(rows: &[T], key: F) -> Vec<&T>
 where
     F: Fn(&T) -> K,
@@ -233,14 +208,9 @@ impl AsnDbRow {
 
 /// UPSERT a batch of IP network rows on a caller-supplied transaction.
 ///
-/// One `INSERT .. SELECT UNNEST .. ON CONFLICT (network) DO UPDATE` statement: a
-/// repeat of the same network refreshes the org key, status, dates and provenance
-/// rather than erroring, so re-loading a snapshot is idempotent. Returns the
-/// number of rows passed (inserted or updated).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// One `INSERT .. SELECT UNNEST .. ON CONFLICT (network) DO UPDATE` statement:
+/// a repeat of the same network refreshes the row rather than erroring, so
+/// re-loading a snapshot is idempotent. Returns the number of rows passed.
 pub async fn upsert_ip_networks_tx(
     tx: &mut Transaction<'_, Postgres>,
     rows: &[NewIpNetwork],
@@ -300,11 +270,7 @@ pub async fn upsert_ip_networks_tx(
 /// UPSERT a batch of ASN allocation rows on a caller-supplied transaction.
 ///
 /// One `INSERT .. SELECT UNNEST .. ON CONFLICT (registry, asn_start) DO UPDATE`
-/// statement. Returns the number of rows passed (inserted or updated).
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// statement. Returns the number of rows passed.
 pub async fn upsert_asn_allocations_tx(
     tx: &mut Transaction<'_, Postgres>,
     rows: &[NewAsnAllocation],
@@ -357,10 +323,6 @@ pub async fn upsert_asn_allocations_tx(
 /// Every stored network contained by (or equal to) `query` (`network <<= $1`):
 /// the blocks that sit inside the query CIDR, including a row that equals it.
 /// Use [`networks_containing`] for the enclosing direction.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn networks_contained_by(db: &Db, query: IpNet) -> Result<Vec<IpNetworkRow>> {
     let rows = sqlx::query_as::<_, IpNetDbRow>(
         "SELECT id, registry, reg_id, network, family, cc, status, record_date, \
@@ -375,10 +337,6 @@ pub async fn networks_contained_by(db: &Db, query: IpNet) -> Result<Vec<IpNetwor
 
 /// Every stored network that equals or contains `query` (`network >>= $1`): the
 /// block(s) holding a bare address, or the enclosing blocks of a query CIDR.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn networks_containing(db: &Db, query: IpNet) -> Result<Vec<IpNetworkRow>> {
     let rows = sqlx::query_as::<_, IpNetDbRow>(
         "SELECT id, registry, reg_id, network, family, cc, status, record_date, \
@@ -392,10 +350,6 @@ pub async fn networks_containing(db: &Db, query: IpNet) -> Result<Vec<IpNetworkR
 }
 
 /// Every network held by the organization `(registry, reg_id)`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn networks_for_org(
     db: &Db,
     registry: Registry,
@@ -414,10 +368,6 @@ pub async fn networks_for_org(
 }
 
 /// Every ASN allocation held by the organization `(registry, reg_id)`.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn asns_for_org(
     db: &Db,
     registry: Registry,
@@ -441,10 +391,6 @@ pub async fn asns_for_org(
 /// Resolves the org(s) via the containing networks (`network >>= $1`), then
 /// returns each org's ASN allocations. Networks with no `reg-id` cannot resolve
 /// an organization and are skipped.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn asns_for_ip(db: &Db, query: IpNet) -> Result<Vec<AsnAllocationRow>> {
     let rows = sqlx::query_as::<_, AsnDbRow>(
         "SELECT id, registry, reg_id, asn_start, asn_end, cc, status, record_date, \
@@ -468,10 +414,6 @@ pub async fn asns_for_ip(db: &Db, query: IpNet) -> Result<Vec<AsnAllocationRow>>
 /// Resolves the org(s) via the ASN range (`$1 BETWEEN asn_start AND asn_end`),
 /// then returns each org's networks. Allocations with no `reg-id` cannot resolve
 /// an organization and are skipped.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn networks_for_asn(db: &Db, asn: i64) -> Result<Vec<IpNetworkRow>> {
     let rows = sqlx::query_as::<_, IpNetDbRow>(
         "SELECT id, registry, reg_id, network, family, cc, status, record_date, \
@@ -490,10 +432,6 @@ pub async fn networks_for_asn(db: &Db, asn: i64) -> Result<Vec<IpNetworkRow>> {
 }
 
 /// Count the stored IP network rows.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_ip_networks(db: &Db) -> Result<i64> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nro_ip_networks")
         .fetch_one(db.pool())
@@ -518,10 +456,6 @@ where
 /// The stale purge's `RegistryNotDelegated` guard: a registry with zero
 /// delegation rows would have *every* one of its stored results deleted by a
 /// sweep, which reads as a partial delegation load rather than churn.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_ip_networks_for_registry_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -530,10 +464,6 @@ pub async fn count_ip_networks_for_registry_tx(
 }
 
 /// Count the stored ASN allocation rows.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
 pub async fn count_asn_allocations(db: &Db) -> Result<i64> {
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM nro_asn_allocations")
         .fetch_one(db.pool())
@@ -551,8 +481,7 @@ pub const SWEEP_ADVISORY_KEY: i64 = 0x4e52_4f53_5441_5431; // "NROSTAT1"
 /// pooled and transactional readers below.
 ///
 /// The regex admits only digits and caps the width at 18 so the `::bigint`
-/// cast cannot overflow: without the width bound a long digit string would
-/// pass `^[0-9]+$` and *abort the query* rather than merely being ignored.
+/// cast cannot overflow (see the README).
 const MAX_SERIAL_SQL: &str = "SELECT greatest( \
    (SELECT max(snapshot_serial::bigint) FROM nro_ip_networks \
      WHERE snapshot_serial ~ '^[0-9]{1,18}$'), \
@@ -563,17 +492,9 @@ const MAX_SERIAL_SQL: &str = "SELECT greatest( \
 /// The highest numeric `snapshot_serial` currently stored across both
 /// delegation tables.
 ///
-/// Serials are stored as text, so the SQL casts only well-formed integers —
-/// a stray non-numeric value can neither poison the maximum nor make the cast
-/// abort the query. `None` when neither table holds a numeric serial (a fresh
-/// database, or serial-less loads only).
-///
-/// Callers use this to refuse a [`delete_stale_tx`] that would run
-/// *backwards* over newer data.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// `None` when neither table holds a numeric serial (a fresh database, or
+/// serial-less loads only). Callers use this to refuse a [`delete_stale_tx`]
+/// that would run *backwards* over newer data.
 pub async fn max_snapshot_serial(db: &Db) -> Result<Option<i64>> {
     let max: Option<i64> = sqlx::query_scalar(MAX_SERIAL_SQL)
         .fetch_one(db.pool())
@@ -583,15 +504,7 @@ pub async fn max_snapshot_serial(db: &Db) -> Result<Option<i64>> {
 
 /// [`max_snapshot_serial`] evaluated inside `tx` rather than on the pool.
 ///
-/// A sweep must re-read this *after* taking [`lock_sweep_tx`]: the value it
-/// read before the load is stale by however much another producer committed in
-/// the meantime, and the delete re-evaluates its `WHERE` clause at execution
-/// time, so the guard has to be re-checked under the same lock that serialises
-/// the delete.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// A sweep must re-read this *after* taking [`lock_sweep_tx`] — see the README.
 pub async fn max_snapshot_serial_tx(tx: &mut Transaction<'_, Postgres>) -> Result<Option<i64>> {
     let max: Option<i64> = sqlx::query_scalar(MAX_SERIAL_SQL)
         .fetch_one(&mut **tx)
@@ -602,14 +515,7 @@ pub async fn max_snapshot_serial_tx(tx: &mut Transaction<'_, Postgres>) -> Resul
 /// Take the sweep's advisory lock for the lifetime of `tx`.
 ///
 /// Blocks until no other transaction holds it, then releases automatically at
-/// commit or rollback — transaction-scoped on purpose, because a session-level
-/// `pg_advisory_lock` would *stay held* when its connection went back to the
-/// pool. A blocking wait is bounded by the other producer's delete, which is
-/// one statement over the delegation tables.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// commit or rollback. Transaction-scoped on purpose — see the README.
 pub async fn lock_sweep_tx(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(SWEEP_ADVISORY_KEY)
@@ -623,13 +529,7 @@ pub async fn lock_sweep_tx(tx: &mut Transaction<'_, Postgres>) -> Result<()> {
 /// candidate set. `(networks, asns)`.
 ///
 /// `IS DISTINCT FROM` is used deliberately so rows with a `NULL` serial count
-/// as stale: a row written by a serial-less load is not this snapshot's row.
-/// (Callers must still refuse to sweep when *their own* serial is `None`,
-/// where the same operator would match every serial-bearing row.)
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// as stale (see the README).
 pub async fn count_stale(db: &Db, serial: &str) -> Result<(i64, i64)> {
     let networks: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM nro_ip_networks WHERE snapshot_serial IS DISTINCT FROM $1",
@@ -650,19 +550,10 @@ pub async fn count_stale(db: &Db, serial: &str) -> Result<(i64, i64)> {
 /// one transaction so the two tables never disagree about which snapshot is
 /// current. Returns `(networks_deleted, asns_deleted)`.
 ///
-/// This is the pipeline's only destructive operation. Every guard (serial
-/// present, feed complete, not running backwards, deletion volume within
-/// tolerance) lives with the caller — see `task_bin::nro_store::sweep` —
-/// because a sweep run against a partial feed would delete a whole registry.
-///
-/// Callers must hold [`lock_sweep_tx`] for the whole guard-and-delete
-/// sequence, and must re-check the serial direction *after* acquiring it:
-/// `IS DISTINCT FROM $1` is re-evaluated at execution time, so rows another
-/// producer committed after the caller's own probes are squarely in scope.
-///
-/// # Errors
-///
-/// Returns [`DbError::Sql`](crate::error::DbError::Sql) on a database failure.
+/// This is the pipeline's only destructive operation. Every guard lives with
+/// the caller (`task_bin::nro_store::sweep`), and callers must hold
+/// [`lock_sweep_tx`] for the whole guard-and-delete sequence and re-check the
+/// serial direction *after* acquiring it — see the README.
 pub async fn delete_stale_tx(
     tx: &mut Transaction<'_, Postgres>,
     serial: &str,

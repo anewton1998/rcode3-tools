@@ -1,9 +1,6 @@
 //! Test-only helpers, exposed only with the `testutil` feature.
 //!
-//! Lets downstream crates (e.g. `task-bin`) reuse the same throwaway-Postgres
-//! setup as this crate's own integration tests, instead of duplicating the
-//! testcontainers boilerplate. Enable with `db = { ..., features = ["testutil"] }`
-//! in a `[dev-dependencies]` section.
+//! Commentary: `crates/db/src/README.md#testutil`.
 
 use crate::{Db, DbConfig};
 use testcontainers_modules::postgres::Postgres;
