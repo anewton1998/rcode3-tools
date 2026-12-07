@@ -1,32 +1,7 @@
-//! `nro-extended-stats` — download the NRO extended delegated-stats file into
-//! the work directory and load it into the NRO delegation tables.
+//! `nro-extended-stats` — download the NRO extended delegated-stats file
+//! into the work directory and load it into the NRO delegation tables.
 //!
-//! - **Atomic publish.** The body streams to a per-process `.part` file, is
-//!   validated and loaded into the tables, then renamed into place. The rename
-//!   is the commit point, so `nro-enqueue` never globs a snapshot whose
-//!   reference tables were not written. UPSERTs are idempotent: a re-run
-//!   converges.
-//! - **Producer-owned tables, enqueue-owned queue.** The delegation tables
-//!   advance with every snapshot even when every `nro-dequeue` worker is still
-//!   draining and the enqueue refuses.
-//! - **Loading also deletes.** The file is a complete snapshot, so rows the
-//!   snapshot left out are retired — the only destructive step here. The
-//!   outcome (performed, or withheld and why) is in the run detail under
-//!   `sweep`; the guards live in [`task_bin::nro_store`].
-//! - **A database is required.** The table write *is* the run's output, so a
-//!   missing `DATABASE_URL` fails before spending the ~57 MB download rather
-//!   than degrading to a silent no-op.
-//!
-//! The run detail carries the load's shape: flat counters, a `by_registry`
-//! breakdown (all five RIRs, zero-filled), and `unknown_unparsed` for lines
-//! naming no known RIR. Logic lives in `task_bin::nro` (URL, stamp, guard),
-//! `task_bin::nro_store` (loader) and `task_bin::cli` (download plumbing).
-//!
-//! Flags read from the environment too (clap `env`, after `.env` loads):
-//! CLI → real env → `.env` → default, and a blank value is a startup error,
-//! not a silent fallback. Producer vars are `NRO_EXTENDED_STATS_*`;
-//! `NRO_WORK_DIR`, `NRO_BASE_NAME` and `NRO_KEEP_DAYS` are shared with
-//! `nro-enqueue`.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

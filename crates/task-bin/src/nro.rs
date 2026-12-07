@@ -1,33 +1,10 @@
 //! Pure, offline-testable logic shared by the NRO support binaries
-//! (`nro-extended-stats` and `nro-enqueue`).
+//! (`nro-extended-stats` and `nro-enqueue`): the canonical source URL, the
+//! timestamped-filename builder, the payload sanity guard, the per-line
+//! record classifiers, and the latest-file picker.
 //!
-//! The Number Resource Organization (NRO) publishes a combined **extended
-//! statistics** file — the five RIR registries' delegated-resource records
-//! merged into one pipe-delimited stream. Unlike the plain delegated-stats
-//! format, the *extended* variant carries per-record integrity hashes and an
-//! `e-stats` marker, and opens with an NRO serial record of the form
-//! `2|nro|<date>|<serial>|<start-asn>|<date>|+0000`.
-//!
-//! This module holds only the pure pieces the binaries need: the canonical
-//! source URL, the timestamped-filename builder, the payload sanity guard,
-//! the per-line record classifiers, and the latest-file picker. All network,
-//! filesystem and queue work lives in [`crate::cli`] and [`crate::nro_queue`];
-//! keeping the logic here means it is testable without touching the network,
-//! disk or a queue.
-//!
-//! Design notes:
-//! - The download timestamp is rendered in a **compact, filesystem-safe**
-//!   RFC 3339 / ISO 8601 basic form (`%Y%m%dT%H%M%SZ`, e.g.
-//!   `20261108T120500Z`). Full RFC 3339 with `:` colons is legal on Linux
-//!   but breaks on Windows and trips a few tools, so the colon-free spelling is
-//!   used for the on-disk name while still being unambiguously UTC (`Z`).
-//! - The sanity guard checks only the *first* line (the NRO serial record)
-//!   rather than parsing the whole ~57 MB stream, mirroring the PSL module's
-//!   "refuse a malformed payload" philosophy at O(1) cost.
-//! - The record classifiers key off the pipe-delimited fields: the serial
-//!   record starts with `2|nro|`, aggregate summary records end with the
-//!   `summary` marker, IANA reserved records lead with the `iana` registry,
-//!   and AS-number records carry `asn`/`autnum` in the type field.
+//! File-format details and design rationale live in
+//! `crates/task-bin/src/README.md#nro`.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -136,14 +113,8 @@ fn type_is_asn(type_field: &str) -> bool {
 }
 
 /// Whether `line` is an AS-number delegation record (type field `asn` or the
-/// RIPE `autnum` spelling).
-///
-/// AS numbers are not IP resources, so the RDAP dequeue pipeline has nothing to
-/// query for them: [`crate::nro_queue`] uses this to keep them out of the queue
-/// entirely. The records themselves are not lost — `nro-extended-stats` stores
-/// every one of them in `nro_asn_allocations` via [`parse_delegation_line`].
-///
-/// A line with fewer than three fields is not an ASN record.
+/// RIPE `autnum` spelling). A line with fewer than three fields is not an
+/// ASN record.
 pub fn is_asn_line(line: &str) -> bool {
     line.split('|').nth(2).is_some_and(type_is_asn)
 }
@@ -182,13 +153,9 @@ pub fn serial_of(line: &str) -> Option<&str> {
     }
 }
 
-/// A parsed delegation record from the extended-stats stream, ready to persist.
-///
-/// An IP record carries one or more **exact CIDR blocks** (`nets`): a CIDR-aligned
-/// IPv4 record yields one, a non-CIDR IPv4 record is decomposed into its canonical
-/// blocks (all sharing the original `record_count`), and an IPv6 record yields one
-/// block from its prefix length. An ASN record carries an inclusive
-/// `[start, end]` range.
+/// A parsed delegation record from the extended-stats stream, ready to
+/// persist. IP records carry exact CIDR block(s); ASN records an inclusive
+/// `[start, end]` range (see `README.md#nro`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DelegationRecord {
     /// An IPv4 or IPv6 delegation.
@@ -313,13 +280,10 @@ pub fn parse_delegation_line(line: &str) -> Option<DelegationRecord> {
 }
 
 /// Decompose an IPv4 `[start, start + count - 1]` range into canonical CIDR
-/// blocks.
+/// blocks (greedy largest-aligned-block split, see `README.md#nro`).
 ///
-/// A non-CIDR range (count not a power of two, or start not aligned to it) is
-/// split greedily: at each cursor take the largest power-of-two block that is
-/// both address-aligned and fits the remaining span. CIDR-aligned input yields a
-/// single block. Returns an empty `Vec` if the range would spill past the end of
-/// the IPv4 space (a malformed record).
+/// Returns an empty `Vec` if the range would spill past the end of the
+/// IPv4 space (a malformed record).
 fn decompose_v4(start: Ipv4Addr, count: u32) -> Vec<IpNet> {
     // A zero-count range is empty; guard so the `end` subtraction below is safe.
     if count == 0 {

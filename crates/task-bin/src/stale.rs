@@ -1,76 +1,9 @@
 //! Stale-result sweep shared by `nro-dequeue`'s drain-edge purge and the
-//! `geofeed-purge` binary.
+//! `geofeed-purge` binary. A stored `rdap_results` row is **stale** when
+//! no same-registry NRO delegation contains its address.
 //!
-//! A stored `rdap_results` row is **stale** when the NRO delegation table no
-//! longer vouches for it: no `nro_ip_networks` row both *contains* the
-//! result's address and carries the *same registry* (see
-//! [`db::results::count_stale_results`] for the predicate). The registry arm
-//! is what catches a network re-delegated to a different RIR — under
-//! address-only containment the old row would survive underneath its new
-//! owner's block.
-//!
-//! `geofeed_entries` are never selected directly: they hang off their
-//! `rdap_results` row via `ON DELETE CASCADE`, so a deleted result takes its
-//! advertised feed's lines with it. Deliberately *not* swept on their own
-//! `prefix` — the overclaimed lines are the interesting data the `claim` /
-//! `sig_claim` columns exist to surface, not staleness.
-//!
-//! `geofeed_errors` and `rdap_errors` rows are swept in the same pass but
-//! on their *own* staleness predicate — the same "no same-registry
-//! delegation contains the address" rule, evaluated against the error's
-//! `rdap_result_address` instead of a result row (they have no FK to
-//! cascade from: a geofeed fetch failure or an RDAP-query failure records
-//! an error without ever storing a result). The error sweeps run even when
-//! the registry's result set holds nothing stale, so orphaned failure
-//! errors are retired too.
-//!
-//! Like [`crate::nro_store::sweep`], the sweep is modelled as an *outcome*
-//! rather than a bare count, so "deleted nothing" and "refused to delete"
-//! never look alike. Four guards stand between a bad delegation-table state
-//! and a mass delete:
-//!
-//! - [`SweepSkipReason::LockHeld`] — another purge already holds the advisory
-//!   lock and is deleting the same doomed set; the sweep stands down instead
-//!   of waiting on it.
-//! - [`SweepSkipReason::NoDelegations`] — `nro_ip_networks` is empty
-//!   entirely, so every stored result would read as stale.
-//! - [`SweepSkipReason::RegistryNotDelegated`] — the registry has no
-//!   delegation rows at all: a partial load (a registry missing from the
-//!   snapshot) would delete that registry's whole result set.
-//! - [`SweepSkipReason::VolumeTolerance`] — the stale share of the
-//!   registry's stored rows exceeds the configured tolerance, which reads
-//!   as a truncated feed rather than a day of churn. The ratio folds both
-//!   error tables into `rdap_results` (stale results + stale geofeed
-//!   errors + stale rdap errors over the matching totals), because a
-//!   fetch-failure or RDAP-query-failure error lives in a block that
-//!   stores no result row and so is invisible to a results-only ratio —
-//!   exactly the rows a truncated load could otherwise wipe with no
-//!   signal.
-//!
-//! The whole per-registry sequence (guards + deletes) runs inside one
-//! `REPEATABLE READ` transaction holding
-//! [`db::results::try_lock_stale_purge_tx`] (opened by
-//! [`db::results::begin_stale_purge_tx`]). Both halves matter, and for
-//! different races:
-//!
-//! - The advisory lock serializes *purge-vs-purge* (a drain-edge sweep and a
-//!   `geofeed-purge` run) so two of them never interleave deletes against a
-//!   shared guard read.
-//! - `REPEATABLE READ` pins *one snapshot* for every statement in the
-//!   transaction, so the volume guard's stale/total counts and the doomed
-//!   set the deletes actually remove are computed against the *same* state.
-//!   Under the default `READ COMMITTED` each statement takes a fresh
-//!   snapshot, and a delegation-table commit landing between the guard and
-//!   the deletes (the `nro-enqueue` sweep holds a *different* advisory key
-//!   and does not block us) could let the deletes remove far more than the
-//!   guard approved — bypassing the very mass-retirement case the guard
-//!   exists to police.
-//!
-//! The purge only *reads* the delegation tables, so `REPEATABLE READ`
-//! cannot hit a write-write conflict there; a concurrent update to a
-//! `rdap_results` row we are about to delete raises a serialization
-//! failure, which surfaces as a sweep error and is counted as a skip rather
-//! than corrupting anything.
+//! The staleness predicate, cascade policy, the four guards and the
+//! lock/isolation rationale live in `crates/task-bin/src/README.md#stale`.
 
 use db::{Db, geofeed_errors, nro, rdap_errors, results, results::Registry};
 
@@ -159,18 +92,11 @@ pub enum SweepOutcome {
         entries_cascaded: u64,
         /// `geofeed_errors` rows deleted by the mirrored staleness
         /// predicate (see [`db::geofeed_errors::delete_stale_errors_tx`]).
-        ///
-        /// These rows are covered by the volume-tolerance guard: the
-        /// guard's stale/total ratio folds the error tables into the
-        /// results table, so a truncated delegation load cannot wipe a
-        /// registry's whole error set while the results-only ratio stays
-        /// blind to it.
+        /// Covered by the volume-tolerance guard (see `README.md#stale`).
         geofeed_errors_deleted: u64,
         /// `rdap_errors` rows deleted by the mirrored staleness predicate
         /// (see [`db::rdap_errors::delete_stale_errors_tx`]). Covered by
-        /// the volume-tolerance guard for the same reason as the geofeed
-        /// errors: an RDAP-query failure stores no result row, so a
-        /// results-only ratio cannot see it.
+        /// the volume-tolerance guard like the geofeed errors.
         rdap_errors_deleted: u64,
     },
     /// The sweep stood down; [`SweepSkipReason`] says why.
@@ -282,11 +208,7 @@ impl SweepReport {
 /// The global [`SweepSkipReason::NoDelegations`] check runs once up front
 /// (an empty delegation table skips every registry without per-registry
 /// queries); the per-registry guards run inside each sweep's transaction.
-///
-/// # Errors
-///
-/// Returns [`db::DbError::Sql`] if any count, lock, or delete fails. A
-/// guard-triggered skip is a reported outcome, not an error.
+/// A guard-triggered skip is a reported outcome, not an error.
 pub async fn sweep_registries(
     db: &Db,
     registries: &[Registry],
@@ -337,22 +259,10 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
 
     let stale = results::count_stale_results_tx(&mut tx, registry).await?;
     let total = results::count_results_for_registry_tx(&mut tx, registry).await?;
-    // The guard weighs both error tables alongside the results table so a
-    // fetch-failure or RDAP-query-failure error is not invisible to it:
-    // such an error lives in a block that stores no result row, so a
-    // results-only ratio cannot see it going stale. Folding all three
-    // tables into one combined stale-share keeps the guard's purpose — "a
-    // large share means a truncated feed, not a day of churn" — honest
-    // for the rows the results table alone would hide.
-    //
-    // The protection is *proportional*, not per-table: the guard trips when
-    // the error tables are a material share of the registry's combined
-    // rows. A small error table that is entirely stale can be diluted by a
-    // large fresh-results denominator and still be swept. That is
-    // deliberate — a per-table share check was considered and rejected:
-    // these error tables are small and high-variance (only failures land
-    // there), so 2 stale of 10 would read as 20% and block the whole
-    // sweep on ordinary churn. The combined ratio is the stable shape.
+    // Combined stale share across results + both error tables: the guard
+    // weighs the error tables too so a fetch/query-failure error (which
+    // stores no result row) is not invisible to it. Why combined rather
+    // than per-table is settled in README.md#stale.
     let stale_geofeed_errors = geofeed_errors::count_stale_errors_tx(&mut tx, registry).await?;
     let total_geofeed_errors = geofeed_errors::count_for_registry_tx(&mut tx, registry).await?;
     let stale_rdap_errors = rdap_errors::count_stale_errors_tx(&mut tx, registry).await?;

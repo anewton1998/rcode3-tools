@@ -268,6 +268,11 @@ variable to use the default.
   result purge*)
 - `db-migrate` — apply pending sqlx migrations and exit (the deploy's schema step)
 
+The pipeline design notes and operational invariants (claim/lease model, staleness
+guards, rate limiting, run recording) live in
+[`crates/task-bin/src/README.md`](crates/task-bin/src/README.md); the sources
+keep only field-level and short "what it does" comments.
+
 ## Building and running
 
 Prerequisites: a Rust toolchain with the `wasm32-unknown-unknown` target

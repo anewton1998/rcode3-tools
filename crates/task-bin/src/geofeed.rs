@@ -1,75 +1,10 @@
 //! RFC 8805 geofeed validation.
 //!
-//! A *geofeed* (RFC 8805) is a UTF-8, line-oriented CSV file that maps IP
-//! prefixes to coarse geolocation. This module validates the **bytes** of a
-//! downloaded feed and reports, per line, which fields failed so the caller can
-//! log the offending field name and value.
-//!
-//! The validation follows the reference validator in RFC 8805 Appendix A but is
-//! deliberately **lenient** (no full ISO 3166 lookup, private space not
-//! rejected):
-//!
-//! - Encoding: the whole file MUST be UTF-8 (a hard failure). A leading UTF-8
-//!   BOM is stripped so it cannot poison the first entry.
-//! - Comments / blanks: a line whose first non-whitespace character is `#` is a
-//!   comment; blank lines are ignored (RFC 8805 §2.1). A `#` appearing *inside*
-//!   a line (e.g. in a quoted city) is **not** a comment and is preserved.
-//! - RPKI signature: comment lines are additionally scanned for the RFC 9632 §5
-//!   authenticator block (`# RPKI Signature:` … `# End Signature:`). A
-//!   well-formed block is captured on [`GeofeedReport::signature`] and never
-//!   affects the entry counts.
-//! - Each remaining line is RFC 4180 CSV of the form
-//!   `ip_prefix,alpha2code,region,city,postal_code`.
-//!   - Every field is trimmed of leading and trailing whitespace before it is
-//!     validated or stored, so the rule and the persisted value see the same
-//!     bytes. The trim is Unicode `str::trim`, so a stray non-breaking space
-//!     reads as absent too. It runs after CSV unquoting, so a quoted
-//!     `"  City  "` is trimmed as well — quoting cannot preserve edge
-//!     whitespace.
-//!   - `ip_prefix` (field 0) is REQUIRED: a bare IPv4/IPv6 address, or a CIDR
-//!     network when it contains `/`. Unlike Appendix A, a non-canonical CIDR
-//!     (host bits set, e.g. `192.0.2.5/24`) is **accepted** — canonicality is
-//!     not required by the format.
-//!   - `alpha2code` (field 1), if non-empty, must be exactly two ASCII letters.
-//!   - `region` (field 2), if non-empty, must contain `-` with a valid alpha2
-//!     first segment.
-//!   - `city` / `postal_code` and any extra fields are not validated.
-//!
-//! A line is a *valid entry* only when every validated field passes. The file
-//! is a geofeed iff it has at least one valid entry ([`GeofeedReport::is_geofeed`]).
-//!
-//! ## Recoverable errors
-//!
-//! Many feeds fail the strict rules on typos whose intent is unambiguous. A
-//! line that fails strict validation gets one **repair pass** ([`recover_fields`]);
-//! if the repaired line then passes the *same* strict rules, it is accepted as
-//! a **recovered** entry — counted in [`GeofeedReport::recovered_entries`]
-//! (a subset of `valid_entries`) and recorded in
-//! [`GeofeedReport::recoveries`] rather than in `failures`. The repaired
-//! values are what get stored; the raw feed bytes stay on the result row for
-//! audit. The repairs, in pipeline order:
-//!
-//! - **Whole-line dequote**: the row was wrapped in quotes as one CSV field
-//!   (a spreadsheet-export artifact); the unescaped row string is re-parsed
-//!   as CSV, recovering the individual fields.
-//! - **Region `_` for `-`**: `US_CA` → `US-CA`.
-//! - **Bare subdivision region**: a two-letter region with a present, valid
-//!   country is prefixed with it: `CA` under `US` → `US-CA`.
-//! - **Region duplicates the country**: `US` under `US` is dropped (empty
-//!   region) rather than fabricating the nonexistent `US-US` subdivision.
-//!
-//! Repairs compose (a dequoted line can also get its region fixed), but a
-//! partial repair is never reported: if any unrecoverable failure remains
-//! (e.g. a bad prefix), the line is dropped with its **original** failures,
-//! exactly as if no repair had been tried.
-//!
-//! Design notes:
-//! - The module is pure: it never logs. It returns [`FieldFailure`] records so
-//!   the caller decides how loudly to complain, keeping this offline-testable.
-//! - Offending values are truncated ([`VALUE_SAMPLE_LIMIT`]) so untrusted feed
-//!   content cannot balloon a log line.
-//! - Valid lines are also parsed into [`GeofeedReport::entries`] so the caller
-//!   can persist each one as a queryable row without re-parsing the feed.
+//! Validates the **bytes** of a downloaded feed and reports, per line, which
+//! fields failed so the caller can log the offending field name and value.
+//! Validation is deliberately lenient; the rule list lives at the field checks
+//! in `check_strict`, and the repair policy and design rationale live in
+//! `crates/task-bin/src/README.md#geofeed`.
 
 use std::net::IpAddr;
 
@@ -186,14 +121,12 @@ pub struct ValidEntry {
 }
 
 /// The RFC 9632 §5 RPKI authenticator extracted from a geofeed's trailing
-/// comment block.
+/// comment block, bracketed by `# RPKI Signature: <start> - <end>` and
+/// `# End Signature: <start> - <end>`.
 ///
-/// The block is bracketed by `# RPKI Signature: <start> - <end>` and
-/// `# End Signature: <start> - <end>`, with the Base64 CMS blob wrapped across
-/// the `#`-comment lines in between. Only a block whose declared range is
-/// same-family and ordered (`start <= end`) and whose blob is non-empty is
-/// captured; anything else is treated as absent. The closing marker's range is
-/// not cross-checked against the opening range (extraction-only scope).
+/// Captured only when well-formed (see `README.md#geofeed`). The closing
+/// marker's range is not cross-checked against the opening range
+/// (extraction-only scope).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RpkiSignature {
     /// Declared start of the signed address range (from the opening marker).
@@ -325,14 +258,10 @@ pub fn validate_geofeed(bytes: &[u8]) -> Result<GeofeedReport, GeofeedError> {
     Ok(report)
 }
 
-/// Accumulates the RFC 9632 RPKI signature block across comment lines.
-///
-/// A block is opened by a `# RPKI Signature:` marker, accumulates the following
-/// `#`-comment lines as Base64, and is closed by a `# End Signature:` marker.
-/// The block is captured only when it is well-formed: the opening range parses to
-/// a same-family, ordered pair and at least one Base64 chunk was seen before the
-/// closing marker. A second opening marker, a malformed range, an empty blob, or
-/// an unclosed block all poison the state so nothing is reported.
+/// Accumulates the RFC 9632 RPKI signature block across comment lines:
+/// opened by a `# RPKI Signature:` marker, accumulating the following
+/// `#`-comment lines as Base64, closed by a `# End Signature:` marker.
+/// Captured only when well-formed — see `README.md#geofeed`.
 #[derive(Default)]
 struct SigState {
     /// `true` between the opening and closing markers.
@@ -422,12 +351,9 @@ pub(crate) fn same_family_ordered(start: IpAddr, end: IpAddr) -> bool {
 
 /// Validate one CSV record, folding the result into `report`.
 ///
-/// Strict first; on failure a repair pass tries the known recoverable errors
-/// (see [`recover_fields`]). A repaired line is accepted only when it passes
-/// the *same* strict rules, and is counted in
-/// [`GeofeedReport::recovered_entries`] with its repairs recorded. A line
-/// that cannot be fully repaired is recorded with its **original** failures
-/// — a partial repair is never reported, since the line is dropped anyway.
+/// Strict first; on failure one repair pass tries the known recoverable
+/// errors (see [`recover_fields`]). A line that cannot be fully repaired is
+/// recorded with its **original** failures.
 fn validate_entry(line: usize, content: &str, fields: &[String], report: &mut GeofeedReport) {
     match check_strict(line, fields) {
         Ok(entry) => {
@@ -515,13 +441,10 @@ fn check_strict(line: usize, fields: &[String]) -> Result<ValidEntry, Vec<FieldF
 /// Attempt the known recoverable repairs on a line that failed strict
 /// validation.
 ///
-/// Repairs are applied in order — whole-line dequote first (a parse-level
-/// repair that can expose the fields the field-level repairs need), then the
-/// region repairs — and compose: a dequoted line may also get its region
-/// fixed. Returns the repaired fields and the repairs applied, or `None` if
-/// no rule fired. The caller re-validates; a repair is honoured only when
-/// the repaired line passes the strict rules, so a speculative repair can
-/// never smuggle a bad line in.
+/// Repairs are applied in order (whole-line dequote first, then the region
+/// repairs) and compose. Returns the repaired fields and the repairs
+/// applied, or `None` if no rule fired. The caller re-validates, so a
+/// speculative repair can never smuggle a bad line in.
 fn recover_fields(
     line: usize,
     content: &str,
@@ -574,15 +497,12 @@ fn recover_fields(
 
 /// Try to repair a malformed region against the line's country code.
 ///
-/// Rules (each producing a distinct [`RecoveryKind`]):
-/// - `_` used for `-`: `US_CA` → `US-CA` (all underscores replaced).
-/// - Bare two-letter subdivision with a present, valid country: `CA` under
-///   `US` → `US-CA`. The manufactured country segment is folded to the
-///   canonical uppercase the store applies to `alpha2code`; the subdivision
-///   stays as written.
-/// - Region equal to the country — directly (`US` under `US`) or after the
-///   underscore normalisation (`US_US` under `US`) — is dropped (empty)
-///   rather than fabricating the nonexistent `US-US` subdivision.
+/// Rules (each producing a distinct [`RecoveryKind`]): `_` used for `-`
+/// (`US_CA` → `US-CA`); a bare two-letter subdivision with a present,
+/// valid country is prefixed with it — the manufactured country segment is
+/// folded to canonical uppercase, the subdivision stays as written; a
+/// region equal to the country (directly or after `_` normalisation) is
+/// dropped rather than fabricating the nonexistent `US-US` subdivision.
 ///
 /// Returns `None` when the region is empty or already valid, or when no
 /// rule applies.
@@ -652,24 +572,9 @@ fn is_valid_region(s: &str) -> bool {
 }
 
 /// Parse a single CSV line into its fields (RFC 4180 quoting), with every
-/// field's leading and trailing Unicode whitespace removed.
-///
-/// The trim belongs here rather than at each field's own validation site so the
-/// value a rule is checked against is the value that gets stored. Without it,
-/// `US-CA ` passes the region rule (its pre-dash segment is still a clean
-/// `US`) yet lands in the database as a value distinct from `US-CA`, and a
-/// leading space turns an otherwise valid `US-CA` into a three-byte prefix
-/// that fails. Trimming at the field boundary removes both failure modes at
-/// once.
-///
-/// It also makes a whitespace-only optional field read as absent, which is
-/// what a publisher who types a space instead of leaving the field blank
-/// means — rather than rejecting the whole line over it.
-///
-/// "Whitespace" is Unicode `str::trim`, not ASCII-only: this is the
-/// `StringRecord` path, where a non-breaking space or an ideographic space is
-/// whitespace too. csv's narrower ASCII-only `ByteRecord::trim` would be the
-/// inconsistent alternative here.
+/// field's leading and trailing Unicode whitespace removed — the trim lives
+/// here so the value a rule is checked against is the value that gets
+/// stored (see `README.md#geofeed`).
 ///
 /// `None` if the line cannot be parsed as CSV (e.g. an unbalanced quote).
 fn parse_csv_line(line: &str) -> Option<Vec<String>> {

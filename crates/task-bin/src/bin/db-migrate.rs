@@ -1,20 +1,7 @@
-//! `db-migrate` — one-shot: connect to Postgres, apply pending sqlx migrations,
-//! then exit.
+//! `db-migrate` — one-shot: connect to Postgres, apply pending sqlx
+//! migrations, then exit. The deploy's schema entry point.
 //!
-//! The `db` crate embeds its migrations at compile time (`sqlx::migrate!`) and
-//! applies them inside [`Db::connect`], so this binary is a thin CLI that just
-//! resolves the connection settings and triggers that path. It is the entry
-//! point the rcode3-pyinfra deploy uses to bring the shared `rcode3` database
-//! to the current schema version before the task/cron workloads run.
-//!
-//! Forward-only: there are no down-migrations, so this never reverts. Re-running
-//! against an up-to-date database is a no-op (sqlx skips applied versions).
-//!
-//! Connection settings come from the shared [`DbArgs`] (clap flag → real env →
-//! `.env` file → built-in default), exactly like the other task binaries. This
-//! binary requires a database: a missing `DATABASE_URL` is a fatal error. The
-//! connection string is supplied by the deploy via a `--env-file`, so the
-//! password never appears on a command line.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::process::ExitCode;
 

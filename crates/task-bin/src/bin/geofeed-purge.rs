@@ -1,37 +1,9 @@
 //! `geofeed-purge` — one-shot: delete stored RDAP results (and their
-//! cascaded geofeed entries) that the NRO delegation table no longer
-//! vouches for, then exit.
+//! cascaded geofeed entries and error rows) that the NRO delegation table
+//! no longer vouches for, then exit. The standalone, cron-schedulable form
+//! of `nro-dequeue`'s drain-edge sweep.
 //!
-//! A `rdap_results` row is **stale** when no `nro_ip_networks` row both
-//! *contains* its address and carries the *same registry* — the delegation
-//! was removed, or moved to another RIR. `geofeed_entries` are never
-//! selected directly: they hang off their result via `ON DELETE CASCADE`,
-//! so a deleted result takes its advertised feed's lines with it.
-//! `geofeed_errors` and `rdap_errors` rows are swept in the same pass on
-//! the same rule applied to the error's own queried address — they have no
-//! FK to cascade from, because a geofeed fetch failure or an RDAP-query
-//! failure records its error without ever storing a result row.
-//!
-//! The same sweep runs inside `nro-dequeue` at every drain edge (see
-//! [`task_bin::stale`]); this binary is the standalone, cron-schedulable
-//! form of that job — run it whenever the delegation tables have been
-//! reloaded and you want the result store reconciled without waiting for a
-//! worker's next drain.
-//!
-//! The guards in [`task_bin::stale`] stand the sweep down — reporting the
-//! reason, never silently deleting nothing — when the delegation tables are
-//! empty, when a swept registry has no delegations at all (a partial
-//! snapshot), or when the stale share of a registry's stored results
-//! exceeds `--max-delete-ratio` (a truncated feed, not a day of churn).
-//!
-//! A database is required: the delete *is* the run's output, so a missing
-//! `DATABASE_URL` fails rather than silently doing nothing. Connection
-//! settings come from the shared [`DbArgs`] (clap flag → real env → `.env`
-//! file → built-in default), exactly like the other task binaries.
-//!
-//! Flags read from the environment too (clap `env`, after `.env` loads):
-//! CLI → real env → `.env` → default, and a blank value is a startup error,
-//! not a silent fallback. Producer vars are `GEOFEED_PURGE_*`.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::process::ExitCode;
 

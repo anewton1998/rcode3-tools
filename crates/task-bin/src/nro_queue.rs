@@ -1,35 +1,10 @@
 //! Enqueue pipeline for the `nro-enqueue` binary: reads the pipe-delimited NRO
 //! extended-stats stream and pushes every per-RIR **IP** delegation entry into
 //! the durable Postgres queue (the `db` crate's [`queue`]), one registry-scoped
-//! topic at a time. Serial, aggregate-summary and IANA-reserved records are
-//! skipped via the pure classifiers in [`crate::nro`], as are AS-number
-//! records. This pipeline only queues — the producer `nro-extended-stats`
-//! populates the reference tables.
+//! topic at a time.
 //!
-//! Design notes:
-//! - **Transactional batches.** Each flush is one `INSERT .. ON CONFLICT DO
-//!   NOTHING` transaction per topic, so a mid-batch failure leaves nothing half
-//!   inserted.
-//! - **Content-addressed dedup.** By default a row's `dedup_key` is the record
-//!   line itself (which carries a per-record hash), so a byte-identical
-//!   delegation is enqueued once ever; a changed record re-enqueues.
-//! - **Refresh mode.** `dedup_salt = Some(salt)` (the NRO serial) prefixes the
-//!   key, re-queueing every IP delegation line of the snapshot; the same salt
-//!   twice is a no-op. Skipped record kinds (serial / summary / iana / ASN)
-//!   never re-queue — they never queue at all.
-//! - **AS numbers are never queued.** An `asn`/`autnum` record is not an IP
-//!   resource, so the RDAP dequeue worker has nothing to query for it and
-//!   discards it on arrival — ~118k rows per snapshot of pure churn. Skipping
-//!   them here keeps them out of the queue at the source. Nothing is lost: the
-//!   producer already stores every ASN in `nro_asn_allocations`.
-//! - **Queue per registry.** Records go to `nro-delegations/<registry>` (see
-//!   [`topic_for`]), each drained and rate-limited by its own worker.
-//! - **Idle gate.** The caller passes an `allowed` set of idle registries;
-//!   records outside it are skipped (`skipped_busy`) so a draining RIR never
-//!   gets a second snapshot piled on.
-//! - [`run`] orchestrates it all — file resolution, the gate, and
-//!   [`enqueue_stats`] — so the binary stays a thin clap wrapper over
-//!   [`EnqueueConfig`].
+//! Design notes — transactional batches, content-addressed dedup, refresh
+//! mode, the idle gate — live in `crates/task-bin/src/README.md#nro-queue`.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -117,11 +92,6 @@ pub struct EnqueueStats {
 /// row by its line (unchanged records never re-enqueue across snapshots),
 /// while `Some(salt)` prefixes the key so a full-refresh run re-queues every
 /// IP delegation line of the snapshot.
-///
-/// # Errors
-///
-/// Returns [`NroError::Read`] if the stream cannot be read and
-/// [`NroError::Queue`] if a batch transaction fails.
 pub async fn enqueue_stats<R: BufRead>(
     db: &Db,
     reader: R,
@@ -362,22 +332,10 @@ pub enum EnqueueError {
 /// Resolve the input file, run the per-registry idle gate, and enqueue the
 /// snapshot into the durable queue.
 ///
-/// This is the orchestration the `nro-enqueue` binary used to do inline: it
-/// resolves the stats file from `config`, validates the payload, derives the
-/// snapshot serial and (for `refresh`) the dedup salt, reads each RIR dequeue
-/// worker's live state to build the `allowed` set, and streams the records
-/// through [`enqueue_stats`].
-///
 /// A gate refusal (no registry idle and `force` not set) is **not** an error: it
 /// returns `Ok(EnqueueReport { refused: true, .. })` so the caller can still
 /// record the observed states and decide the exit code. Only IO / DB / format
 /// failures return `Err`.
-///
-/// # Errors
-///
-/// [`EnqueueError::Nro`] for a stats-format or queue-insert failure,
-/// [`EnqueueError::Db`] for an idle-gate read failure, [`EnqueueError::Io`] when
-/// the file cannot be opened or its first line read.
 pub async fn run(db: &Db, config: &EnqueueConfig) -> Result<EnqueueReport, EnqueueError> {
     let stats_path = resolve_stats_file(config)?;
 

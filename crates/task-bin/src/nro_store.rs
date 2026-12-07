@@ -1,44 +1,10 @@
 //! Producer-side loader for the NRO delegation tables
 //! (`nro_ip_networks` / `nro_asn_allocations`, see [`db::nro`]).
 //!
-//! The half of the old `nro-enqueue` pipeline that populates the reference
-//! tables, split out so the **producer** binary (`nro-extended-stats`) owns
-//! it: every snapshot is UPSERTed in the same run, whether or not a dequeue
-//! worker is idle. `nro-enqueue` keeps only the queue.
-//!
-//! Design notes:
-//! - **Latest-state UPSERT.** Rows key on `network` / `(registry,
-//!   asn_start)`, so a load is idempotent and a failed run can be re-run
-//!   against the same artifact. `snapshot_serial` records which snapshot last
-//!   wrote each row.
-//! - **Per-batch atomicity only.** Records are buffered and flushed every
-//!   `batch_size` in one transaction — short transactions keep write locks
-//!   off the gateway's readers — so a full feed is ~800 independent commits
-//!   and a mid-load reader sees a mix of snapshot *N* and *N-1*. Each row is
-//!   whole; there is no whole-load atomicity, and retiring is a separate step
-//!   (below).
-//! - **Nothing is silently dropped.** Unparseable lines are counted in
-//!   [`StoreStats::unparsed`], and every write and rejection is also kept per
-//!   RIR in [`StoreStats::by_registry`], so one registry's format break
-//!   shows as its own count rather than diluting the global one.
-//! - **No idle gate.** The reference tables are cheap latest-state data, not
-//!   the rate-limited resource, so they always advance to the newest
-//!   snapshot.
-//! - **Staleness sweep, with guards.** The file is a *complete* snapshot, so
-//!   rows this load did not touch have left the delegation set and [`sweep`]
-//!   retires them — what stops a de-allocated network, or an ASN that moved
-//!   between RIRs, lingering under its old holder. Being the only destructive
-//!   step, it withholds on any doubt: no serial, a RIR missing from the feed,
-//!   a serial older than what is stored, or a deletion over tolerance
-//!   ([`MAX_STALE_DELETION_RATIO`], settable via the producer's
-//!   `--max-stale-deletion-ratio`). The outcome is reported either way in
-//!   [`StoreStats::sweep`].
-//! - **A wrong sweep is survivable.** The tables are a pure projection of the
-//!   feed, so an over-eager sweep is corrected by the next successful load —
-//!   the net under residual cases the guards cannot see, such as a file
-//!   truncated *after* its serial record.
-//! - **One producer at a time.** The sweep takes a transaction-scoped
-//!   advisory lock; the load as a whole assumes exclusive write access.
+//! The **producer** binary (`nro-extended-stats`) UPSERTs every snapshot in
+//! the same run whether or not a dequeue worker is idle; `nro-enqueue` keeps
+//! only the queue. Design notes and the sweep-guard rationale live in
+//! `crates/task-bin/src/README.md#nro-store`.
 
 use std::collections::{HashMap, HashSet};
 use std::io::BufRead;
@@ -55,11 +21,7 @@ use crate::nro::{
 };
 
 /// Default share of a delegation table one [`sweep`] may delete before the
-/// load is treated as suspect. A complete daily snapshot only drops rows
-/// that genuinely left the delegation set — a few tenths of a percent a
-/// day — so a larger share means a truncated or partial feed, and the sweep
-/// stands down instead.
-///
+/// load is treated as suspect (rationale in `README.md#sweep-guards`).
 /// Only the default: `nro-extended-stats` exposes it as
 /// `--max-stale-deletion-ratio` so a known bulk deallocation can load
 /// without recompiling the tolerance.
@@ -88,14 +50,9 @@ pub struct StoreStats {
     /// visible without grepping the feed. A registry appears as soon as any
     /// line names it; the run-detail JSON renders all five, zero-filled.
     ///
-    /// Row counts are rows **pushed**, not rows held: they can exceed the
-    /// flat [`Self::networks_upserted`] / [`Self::asns_upserted`] when a
-    /// batch carries duplicate conflict keys, which the DB collapses before
-    /// the `UNNEST` — on `network` for networks, on `(registry, asn_start)`
-    /// for ASNs. The network key is global, so a cross-registry collision
-    /// (impossible in a well-formed feed) would also leave a registry's count
-    /// claiming a row that now belongs to another RIR. The flat counters stay
-    /// authoritative.
+    /// Row counts are rows **pushed**, not rows held — the flat
+    /// [`Self::networks_upserted`] / [`Self::asns_upserted`] stay
+    /// authoritative (see `README.md#nro-store`).
     pub by_registry: HashMap<Registry, RegistryStats>,
     /// Unparsed lines whose first field names no known RIR, kept apart from
     /// the per-registry split so "we could not attribute this" never hides
@@ -123,11 +80,9 @@ pub struct RegistryStats {
     pub unparsed: usize,
 }
 
-/// What the post-load staleness sweep ([`sweep`]) decided.
-///
-/// Modelled as an outcome rather than a bare count so a withheld sweep is as
-/// visible in the run detail as a performed one: "deleted nothing" and
-/// "refused to delete" must never look alike.
+/// What the post-load staleness sweep ([`sweep`]) decided. Modelled as an
+/// outcome rather than a bare count so a withheld sweep is as visible in
+/// the run detail as a performed one.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SweepOutcome {
     /// The pass never reached the sweep (it aborted earlier).
@@ -194,9 +149,6 @@ pub enum StoreError {
 }
 
 /// What a single stream line contributes to the load.
-///
-/// Splitting the classification out keeps [`store_stats`] a thin accumulate-
-/// and-flush loop and makes the line routing testable without a database.
 #[derive(Debug, PartialEq, Eq)]
 enum LineKind {
     /// Blank or whitespace-only: contributes nothing.
@@ -255,11 +207,6 @@ fn registry_of(line: &str) -> Option<Registry> {
 /// `max_stale_deletion_ratio` (expected `0.0..=1.0`) bounds what the sweep
 /// may delete per pass; out of range, or `NaN`, it fails safe by refusing to
 /// delete rather than by disabling itself.
-///
-/// # Errors
-///
-/// [`StoreError::Read`] when the stream cannot be read, [`StoreError::Db`]
-/// when a batch transaction or the sweep fails.
 pub async fn store_stats<R: BufRead>(
     db: &Db,
     reader: R,
@@ -400,14 +347,8 @@ pub async fn store_stats<R: BufRead>(
 }
 
 /// Delete the rows this snapshot did not write, unless a guard says the feed
-/// is too unreliable to trust that inference.
-///
-/// The premise is that the NRO file is a complete snapshot: a row whose
-/// `snapshot_serial` is not `serial` was not described by this feed, so the
-/// delegation is gone. Each guard exists because that premise fails in a way
-/// that would delete good data — see [`SkipReason`]. They run cheapest-first,
-/// and direction comes before volume because a backwards replay would trip
-/// the volume guard too; reporting the cause beats reporting the symptom.
+/// is too unreliable to trust that inference — premise, guard ordering and
+/// the concurrency discipline live in `README.md#sweep-guards`.
 ///
 /// * `serial` — the snapshot being loaded, from the file's opening record.
 /// * `touched` — the registries this load wrote rows for.
@@ -417,24 +358,6 @@ pub async fn store_stats<R: BufRead>(
 /// * `max_stale_deletion_ratio` — the largest share of either table the
 ///   sweep may delete (`0.0..=1.0`): `0.0` trips on any stale row, `1.0`
 ///   makes the guard untrippable.
-///
-/// # Concurrency
-///
-/// The pre-transaction guards are advisory — a second producer may commit
-/// between a probe and the delete — so the direction check is repeated
-/// *inside* the delete transaction, after [`nro::lock_sweep_tx`] has
-/// excluded every other sweep. That re-check is what makes the guard set
-/// actually hold: the delete re-evaluates `IS DISTINCT FROM $1` at execution
-/// time, with the other producer's rows in scope. The volume guard
-/// deliberately stays outside the lock — its job is telling a truncated feed
-/// from a day of churn, not arbitrating between producers.
-///
-/// # Errors
-///
-/// [`StoreError::Db`] when a probe query or the delete transaction fails. A
-/// failure here aborts the whole pass: the upserts are already committed and
-/// will be re-converged by the next run, but a database that cannot answer
-/// the guards is not one to run a destructive statement against.
 async fn sweep(
     db: &Db,
     serial: Option<&str>,

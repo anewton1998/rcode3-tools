@@ -1,25 +1,8 @@
-//! `nro-enqueue` — read the latest NRO extended-stats snapshot (or an explicit
-//! `--stats-file`) and enqueue each per-RIR IP delegation record into the
-//! durable queue (`nro-delegations/<registry>`); serial, summary, IANA-reserved
-//! and AS-number lines are skipped. Queue only: the producer
-//! `nro-extended-stats` populates the reference tables.
+//! `nro-enqueue` — read the latest NRO extended-stats snapshot and enqueue
+//! each per-RIR IP delegation record into the durable queue, gated on each
+//! registry's dequeue worker being idle.
 //!
-//! AS-number (`asn`/`autnum`) records are never queued: they are not IP
-//! resources, so the dequeue worker has no RDAP query to make for them. They
-//! are still persisted — by the producer, into `nro_asn_allocations`.
-//!
-//! Dedup is content-addressed (unchanged records never re-queue); `--refresh`
-//! salts the key with the file's NRO serial to re-queue every IP delegation of
-//! the snapshot, idempotent per serial.
-//!
-//! Idle gate: enqueue only to registries whose `nro-dequeue` worker reports
-//! `idle` (heartbeat within `--dequeue-idle-max-secs`); skip busy ones, refuse
-//! (non-zero) only if none is idle. `--force` enqueues everywhere.
-//!
-//! Every flag is env-readable (CLI → env → `.env` → default); a blank value is a
-//! startup error. `--dequeue-idle-max-secs` must exceed the dequeue
-//! `--idle-poll-secs`. The gate is check-then-insert (single enqueuer).
-//! Pipeline: `task_bin::nro_queue`; classifiers: `task_bin::nro`.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;

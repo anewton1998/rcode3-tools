@@ -1,10 +1,7 @@
-//! Shared plumbing for the `task-bin` CLI binaries.
+//! Shared plumbing for the `task-bin` CLI binaries: HTTP helpers, capped file
+//! reads, clap value parsers, and the shared database connection flags.
 //!
-//! Each binary in `src/bin/` stays thin by leaning on these helpers instead of
-//! re-implementing them: a blocking HTTP client builder, a one-shot text fetcher
-//! that maps non-success statuses to errors, and an exit-code wrapper that prints
-//! `<name>: <error>` on failure. The library already depends on
-//! `reqwest`'s `blocking` feature, so nothing new is pulled in here.
+//! See `crates/task-bin/src/README.md#cli`.
 
 use std::error::Error;
 use std::io::{BufRead, BufReader, Read};
@@ -16,8 +13,7 @@ use clap::Args;
 use db::DbConfig;
 
 /// Upper bound on the bytes [`read_first_line`] will pull from a file, so a
-/// newline-less or huge payload can't drive an unbounded allocation. 4 KiB is
-/// far beyond any real first record in the payloads these binaries inspect.
+/// newline-less or huge payload can't drive an unbounded allocation.
 const FIRST_LINE_READ_LIMIT: u64 = 4096;
 
 /// Build a blocking HTTP client with the given request timeout.
@@ -40,10 +36,8 @@ pub fn fetch_text(client: &reqwest::blocking::Client, url: &str) -> Result<Strin
 /// GET a URL and stream its body to `path`, creating parent directories as
 /// needed, and return the number of bytes written.
 ///
-/// Used for large payloads (the NRO extended stats file is ~57 MB of
-/// `application/octet-stream`) where buffering the whole body as a `String`
-/// via [`fetch_text`] would be wasteful. The response body is copied straight
-/// to disk, so peak memory stays flat regardless of file size.
+/// Used for large payloads where buffering the whole body as a `String` via
+/// [`fetch_text`] would be wasteful.
 pub fn download_to_file(
     client: &reqwest::blocking::Client,
     url: &str,
@@ -82,9 +76,6 @@ pub fn read_first_line(path: &Path) -> Result<String, std::io::Error> {
 
 /// Run a fallible closure, returning [`ExitCode::SUCCESS`] on `Ok` and printing
 /// `<name>: <error>` to stderr and returning [`ExitCode::FAILURE`] on `Err`.
-///
-/// Lets each binary's `main` stay a one-liner while still attributing failures to
-/// the binary that produced them.
 pub fn run_or_exit(name: &str, f: impl FnOnce() -> Result<(), Box<dyn Error>>) -> ExitCode {
     match f() {
         Ok(()) => ExitCode::SUCCESS,
@@ -135,12 +126,8 @@ where
 }
 
 /// clap value parser for a fraction in `0.0..=1.0` (a delete tolerance or a
-/// similar ratio).
-///
-/// Hand-written rather than routed through [`parse_bounded`] because a ratio
-/// has values that parse as `f64` yet must be rejected: `NaN` compares false
-/// against everything, which would silently *disable* the guard the value
-/// feeds. A blank value is a startup error, not a silent fallback.
+/// similar ratio). Checks finiteness explicitly — [`parse_bounded`] can't
+/// (see its NaN caveat). A blank value is a startup error, not a fallback.
 pub fn parse_ratio(raw: &str) -> Result<f64, String> {
     if raw.trim().is_empty() {
         return Err("empty value (unset the variable or provide a fraction)".into());
@@ -174,13 +161,6 @@ pub fn parse_nonempty(raw: &str) -> Result<String, String> {
 
 /// Shared database connection flags, flattened into every `task-bin` binary with
 /// `#[command(flatten)]`.
-///
-/// These replace the `db` crate's former `from_env`: the CLI now owns reading
-/// `DATABASE_URL` and the `DB_*` pool knobs (through clap's `env` feature, after
-/// a local `.env` is loaded via `dotenvy`), so precedence is
-/// CLI flag → real env → `.env` file → built-in default. Every value trims
-/// surrounding whitespace and rejects a blank — a forgotten value must surface
-/// as a startup error, never a silent default.
 ///
 /// [`to_db_config`](Self::to_db_config) turns the parsed flags into a
 /// [`db::DbConfig`], or `None` when no connection string was supplied. The

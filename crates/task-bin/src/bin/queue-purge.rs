@@ -1,26 +1,7 @@
-//! `queue-purge` — one-shot: delete queue jobs that are no longer active,
-//! then exit.
+//! `queue-purge` — one-shot: delete terminal (done/failed) queue jobs older
+//! than a retention window, then exit. Run daily via cron.
 //!
-//! The `queue_jobs` table keeps every job through its whole lifecycle.
-//! `pending` and `running` rows are **active** work — a `running` row whose
-//! lease has lapsed is still reclaimable — so they are never touched. Only
-//! terminal rows, `done` and `failed`, are "no longer active" and eligible
-//! for removal, and only once they have been terminal for at least
-//! `--keep-days` (measured by `updated_at`, set at the terminal
-//! transition).
-//!
-//! Run periodically (the default crontab runs it daily) so the queue table
-//! does not grow without bound. The delete is batched, so a large backlog
-//! never pins a long transaction.
-//!
-//! A database is required: the delete *is* the run's output, so a missing
-//! `DATABASE_URL` fails rather than silently doing nothing. Connection
-//! settings come from the shared [`DbArgs`] (clap flag → real env → `.env`
-//! file → built-in default), exactly like the other task binaries.
-//!
-//! Flags read from the environment too (clap `env`, after `.env` loads):
-//! CLI → real env → `.env` → default, and a blank value is a startup error,
-//! not a silent fallback. Producer vars are `QUEUE_PURGE_*`.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::process::ExitCode;
 use std::time::Duration;

@@ -1,15 +1,9 @@
-//! Pure, offline-testable logic behind the `psl-extract` support binary.
+//! Pure, offline-testable logic behind the `psl-extract` support binary:
+//! reads the raw PSL `.dat` payload, isolates the **ICANN** section, and
+//! reduces it to a sorted, de-duplicated list of suffixes.
 //!
-//! The Public Suffix List (PSL) is a flat text file of *public suffixes* — the
-//! registry-controlled tail of a domain name (e.g. `com`, `co.uk`). This module
-//! reads the raw `.dat` payload, isolates the **ICANN** section (private domains
-//! excluded by construction), and reduces it to a sorted, de-duplicated list of
-//! suffixes with at least `min_labels` labels.
-//!
-//! The ICANN section is delimited by the literal markers
-//! `// ===BEGIN ICANN DOMAINS===` / `// ===END ICANN DOMAINS===`; entries are
-//! stored as UTF-8 exactly as in the source (no punycode conversion), so IDN
-//! suffixes round-trip unchanged.
+//! Section-marker and provenance details live in
+//! `crates/task-bin/src/README.md#psl`.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -171,12 +165,8 @@ pub fn tld_of(entry: &str) -> &str {
     entry.rsplit('.').next().unwrap_or(entry)
 }
 
-/// Collect the set of TLDs covered by the IANA RDAP bootstrap file.
-///
-/// The file maps RDAP base URLs to the TLDs they serve (`services[i][0]` is
-/// the TLD list for `services[i][1]`); this returns the union of every TLD
-/// list, normalized to punycode A-labels so Unicode and `xn--` spellings
-/// collapse to one canonical form.
+/// Collect the set of TLDs covered by the IANA RDAP bootstrap file,
+/// normalized to punycode A-labels (bootstrap shape in `README.md#psl`).
 pub fn rdap_tlds(json: &str) -> Result<HashSet<String>, RdapError> {
     let value: serde_json::Value = serde_json::from_str(json)?;
     let services = value

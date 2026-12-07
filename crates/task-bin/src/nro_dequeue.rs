@@ -6,98 +6,9 @@
 //! [`db::results`], and — when the response advertises an RFC 9877 *geofeed*
 //! link — downloads that geofeed and stores it alongside.
 //!
-//! Design notes:
-//! - **DB-backed, at-least-once.** Work is claimed with
-//!   [`queue::claim_one_per_partition`], which takes a lease and uses
-//!   `FOR UPDATE SKIP LOCKED`. A crashed worker's in-flight rows become
-//!   reclaimable once their lease lapses, and multiple consumers can run safely.
-//! - **AS-number records are a defensive backstop, not a normal path.**
-//!   `nro-enqueue` filters `asn`/`autnum` records out at the source, so a
-//!   queued AS number should not exist. This pipeline still drops any it meets
-//!   (counted as `discarded_asn`) rather than stalling on it: rows queued by an
-//!   older binary, or replayed by hand, still land here. Only `ipv4`/`ipv6`
-//!   records are queried.
-//! - **Geofeed claims are classified against the query network.** Each stored
-//!   line records a [`db::geofeed::GeofeedClaim`] for its prefix vs. the IP
-//!   network of the RDAP query that referenced the feed (via [`query_network`]),
-//!   and each *signed* feed records the same four-way claim for the RFC 9632
-//!   signature's declared range (`geofeed_sig_query_claim`, tallied as the
-//!   `sig_query_*` counters). The signature axis catches what per-line claims
-//!   cannot: a signature broader than the queried resource leaves every line
-//!   `contained` while the authenticator itself overclaims.
-//! - **Geofeed problems are recorded, not just logged.** Every fetch
-//!   failure and every validation report (dropped lines as errors, repairs
-//!   as warnings) is persisted to [`db::geofeed_errors`], keyed by the
-//!   RDAP query network so a later lookup can answer "what is wrong with
-//!   the geofeed behind this IP" by containment. The write is
-//!   replace-per-address: the table always shows the latest verdict per
-//!   address, and a clean re-run clears it. Fetch failures record on
-//!   their own transaction (the item never reaches the result store);
-//!   parse-level problems ride the result transaction. The drain-edge
-//!   sweep retires them with the results.
-//! - **Per-registry queue + rate limiting.** Each worker drains one
-//!   registry-scoped topic (`nro-delegations/<registry>`) with
-//!   [`queue::claim_many`], and its in-memory [`HostRateLimiter`] applies a
-//!   per-host token bucket (`requests_per_min` sustained rate, `burst`
-//!   capacity) keyed on the host — the registry name maps 1:1 to the RDAP host
-//!   in practice (the geofeed host is tracked under its own key).
-//! - **Dry-run restores the queue.** It claims (to exercise scheduling), counts,
-//!   and then releases every claimed row back to `pending` with its `attempts`
-//!   restored — no network, no stores.
-//! - **Errors are per-item and name the URL.** A failed query/store is logged
-//!   with the RDAP query URL and persisted to `queue_jobs.last_error`, counted
-//!   as `failed`, and the row is retried with backoff until `max_attempts`; the
-//!   run continues so a long drain is not aborted by one bad record. A failure
-//!   raised before any request was issued (a bootstrap error) has no URL to
-//!   name and logs `url=unknown` beside the address.
-//! - **Failures are attributed to a stage.** Each failure records which stage
-//!   raised it — `rdap` (the request itself), `rdap_status` (an answer that is
-//!   not a storable status), `geofeed` (an advertised feed that could not be
-//!   downloaded) or `store` (serializing or persisting the result) — tallied in
-//!   its own counter and emitted as a `stage` field on the log line. `failed`
-//!   remains the total of the four, so "did anything fail" still reads from one
-//!   field while "what is failing" needs no log scraping. The stage is a log and
-//!   stats field only; `last_error` keeps its URL-leading format.
-//! - **Non-2xx RDAP responses are not successes.** `icann-rdap-client` hands
-//!   back any status as an ordinary `Ok` response, so the status is classified
-//!   here: a 404 means the object is permanently absent, finishing the job with
-//!   nothing stored (counted as `not_found`, never retried), while any other
-//!   non-2xx is a retryable per-item failure. The classification reads the
-//!   status of a response the client accepted as RDAP; a 404 whose body is not
-//!   valid RDAP JSON (a captive portal, a broken proxy) surfaces instead as a
-//!   parse failure and is retried — deliberately, since such a body is not a
-//!   trustworthy "this object is absent" signal. A 404 deletes nothing: a row
-//!   an earlier successful query left for the same address stays in
-//!   `rdap_results`, because retiring stored results is out of this pipeline's
-//!   scope (`db::results::delete_rdap_result` exists for callers that want it).
-//! - **Serve mode + idle reporting.** With `idle_poll` set, an empty round
-//!   sleeps and re-checks instead of exiting, so the worker stays resident, and
-//!   each round heartbeats the `task_runs` row named by `config.run_id`
-//!   `idle`/`running` so `nro-enqueue` can gate on the drain (see
-//!   [`crate::taskrun`] and [`db::task_runs::latest_run_idle`]); heartbeat
-//!   failures are logged, never fatal. On [`Shutdown`], the loop stops claiming
-//!   at safe points, releases claimed-but-unstarted rows to `pending`, and
-//!   lets the one in-flight item finish.
-//! - **Drain-edge stale sweep.** When a productive round is followed by an
-//!   empty one — the moment the queue has drained — the worker sweeps its own
-//!   registry's stale `rdap_results` (rows no same-registry NRO delegation
-//!   contains) before parking idle, via [`crate::stale`]; `geofeed_entries`
-//!   follow by cascade. The sweep runs before the idle heartbeat so
-//!   `nro-enqueue` never starts the next cycle against a not-yet-swept
-//!   table. It fires once per drain episode (not per idle poll), is
-//!   suppressed by `dry_run` and by a triggered shutdown, and its counts
-//!   land in the `stale_*` stats fields. A sweep failure is logged and
-//!   counted as a skip — it never aborts the drain.
-//! - **Hourly rate measurement.** With `config.metrics` set, the worker closes
-//!   one [`db::metrics`] row per UTC hour for its registry — at the loop top,
-//!   at its existing heartbeat points, and on exit — carrying the hour's
-//!   counter deltas, the seconds it spent busy versus parked idle, and the
-//!   rate it had *configured*. That makes the drain rate observable while a
-//!   multi-day drain is still running, and the gap between non-idle
-//!   throughput and the configured rate is what shows a registry throttling
-//!   below the limit. `busy_secs` is non-idle wall clock rather than pure
-//!   query time (see [`db::metrics`]), so the figure is diluted by drain-edge
-//!   sweeps. Suppressed by `dry_run`; write failures are logged, never fatal.
+//! The design notes — claim/lease model, geofeed claim axes, per-stage error
+//! attribution, serve mode, drain-edge sweep and hourly metrics — live in
+//! `crates/task-bin/src/README.md#nro-dequeue`.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -411,21 +322,15 @@ pub fn classify_line(line: &str) -> ItemKind {
 
 /// The delegated network a payload record describes, as a start/end pair.
 ///
-/// The dequeue queries only the record's start address (field 3), but the
-/// record also carries the block size: a **count** for `ipv4` (field 4), a
-/// **prefix length** for `ipv6`. This reconstructs the full delegated
-/// block's `[start, end]` so an RDAP-query failure can be attributed to
-/// the whole network rather than just the one address that was queried —
-/// giving the public lookup the same network-wide containment it has for
-/// geofeed errors (which hang under the RDAP *response* network).
+/// The record carries the block size alongside the start address (a
+/// **count** for `ipv4`, a **prefix length** for `ipv6`); this
+/// reconstructs the full `[start, end]` so a query failure can be keyed
+/// to the whole network (see `record_rdap_failure`).
 ///
 /// Returns `None` when the record is not an IP record, field 4 is
 /// unparseable, or the computed end would overflow the address family —
-/// the caller then falls back to the degenerate one-address range.
-///
-/// The returned pair is always same-family and ordered (`start <= end`):
-/// the delegated block is one family, and `end` is `start` plus a
-/// non-negative span (or the CIDR broadcast, which is `>=` the network).
+/// the caller then falls back to the degenerate one-address range. The
+/// returned pair is always same-family and ordered (`start <= end`).
 fn delegated_range(line: &str) -> Option<(IpAddr, IpAddr)> {
     let f: Vec<&str> = line.split('|').collect();
     if f.len() < 5 {
@@ -560,10 +465,6 @@ pub struct HostRateLimiter {
 
 impl HostRateLimiter {
     /// Create a limiter with the given sustained rate and burst capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RateLimitError`] if the rate or burst is zero.
     pub fn new(requests_per_min: u32, burst: u32) -> Result<Self, RateLimitError> {
         Ok(Self {
             limiter: RateLimiter::keyed(quota_for(requests_per_min, burst)?),
@@ -688,25 +589,17 @@ pub struct MetricsConfig {
     pub keep_days: u64,
 }
 
-/// Drain one per-registry `topic` and process every IP record.
-///
-/// See the module docs for the claim / rate-limiting / dry-run model. When
+/// Drain one per-registry `topic` and process every IP record. When
 /// `config.idle_poll` is `Some`, an empty round sleeps for that interval and
-/// re-checks instead of returning, so the call runs until `shutdown` fires.
+/// re-checks instead of returning, so the call runs until `shutdown` fires;
+/// the shutdown path releases claimed-but-unstarted rows back to `pending`
+/// and lets the one in-flight item finish, so no row is left stuck `running`.
 ///
-/// On shutdown the loop stops claiming new rounds, releases every
-/// claimed-but-unstarted row back to `pending`, and lets the single in-flight
-/// item finish before returning — so no row is left stuck `running`.
-///
-/// # Errors
-///
-/// Returns [`DequeueError::Db`] if a queue read/claim/mark fails, or
-/// [`DequeueError::RateLimit`] if the limiter tunables are zero. Per-item
-/// RDAP or store failures do **not** abort the run; they are logged with the
-/// RDAP query URL and the failing [`FailureStage`], counted in
-/// [`DequeueStats::failed`] and its stage counter, persisted to
-/// `queue_jobs.last_error` (URL included) and retried with backoff. A 404 is
-/// not a failure: it ends the job immediately, counted in
+/// Per-item RDAP or store failures do **not** abort the run: they are
+/// logged with the RDAP query URL and the failing [`FailureStage`], counted
+/// in [`DequeueStats::failed`] and its stage counter, persisted to
+/// `queue_jobs.last_error` (URL included) and retried with backoff. A 404
+/// is not a failure: it ends the job immediately, counted in
 /// [`DequeueStats::not_found`].
 pub async fn dequeue_all(
     db: &Db,
@@ -1030,12 +923,7 @@ struct ClosedHour {
 /// The worker calls [`HourlyRollup::close_if_needed`] at the points it already
 /// heartbeats. When the wall clock has moved into a new hour, the accumulated
 /// window is handed back as a [`ClosedHour`] to persist and the window resets.
-///
-/// **Attribution rule:** the whole window is booked to the *closing* bucket, so
-/// work done in the first moments of a new hour lands in the hour it started
-/// from. The error is bounded by one heartbeat interval (≤69 s at 14/min,
-/// ≤160 s at the 6/min default) and keeps every count integral — no fractional
-/// splitting and no per-item hour lookup.
+/// The closing-bucket attribution rule is documented in `README.md#hourly-rollup-attribution`.
 struct HourlyRollup {
     /// Hour-truncated start of the bucket currently being accumulated.
     bucket: DateTime<Utc>,
@@ -1340,15 +1228,9 @@ fn url_from_client_error(err: &RdapClientError) -> Option<String> {
 }
 
 /// Classify an RDAP client error into the persisted [`RdapErrorKind`] and a
-/// stable snake_case `code` sub-classification.
-///
-/// The split is by *where* the failure happened, not by which enum variant it
-/// is: a body that came back but is not a valid RDAP document is a `Parse`
-/// failure, not a `Transport` one — the request reached the server and
-/// returned, but the document could not be understood. `RdapClientError::Response`
-/// (raised by `icann-rdap-common` after the JSON parsed) and a bare
-/// `RdapClientError::Json` both belong to `Parse`, so they must not fall into
-/// the transport catch-all.
+/// stable snake_case `code` sub-classification. The split is by *where* the
+/// failure happened, not by which enum variant it is (see the arm comments:
+/// a body that came back but is not valid RDAP is `Parse`, not `Transport`).
 ///
 /// `code` sub-classifies the parse problem so triage can tell a missing or
 /// unknown `objectClassName` (`unknown_response`) from a raw serde error
@@ -1818,19 +1700,8 @@ fn tally_claim(stats: &mut DequeueStats, claim: geofeed::GeofeedClaim, sig: bool
 }
 
 /// Record one signed feed: bump the signed total and tally its per-signature
-/// claim (signature range vs. query network) in the same step.
-///
-/// **This is the single place the sum invariant lives** — exactly one
-/// `geofeeds_signed` increment paired with exactly one `sig_query_*` tally, so
-/// the four `sig_query_*` counters always sum to
-/// [`DequeueStats::geofeeds_signed`]. Keeping the two writes together is what
-/// makes the invariant testable without network access: the test drives this
-/// function rather than a hand-simulated copy of it.
-///
-/// `db` re-derives the same claim on the way into `rdap_results`; these
-/// counters are its observability twin. Note they record feeds that were
-/// *classified*, not feeds that were *committed* — see [`tally_claim`] for the
-/// same convention on the per-line axes.
+/// claim (signature range vs. query network) in the same step — the single
+/// place the sum invariant lives (see `README.md#signed-feed-sum-invariant`).
 fn tally_signed_feed(
     stats: &mut DequeueStats,
     sig_range: Option<(IpAddr, IpAddr)>,
@@ -1841,11 +1712,8 @@ fn tally_signed_feed(
 }
 
 /// Tally a signed feed's per-signature [`GeofeedClaim`] (signature range vs.
-/// query network) into the matching [`DequeueStats`] counter.
-///
-/// The third axis, complementing [`tally_claim`]'s two per-line ones. Called
-/// once per signed feed, so the four counters sum to
-/// [`DequeueStats::geofeeds_signed`].
+/// query network) into the matching [`DequeueStats`] counter — the third axis,
+/// complementing [`tally_claim`]'s two per-line ones.
 fn tally_sig_query_claim(stats: &mut DequeueStats, claim: geofeed::GeofeedClaim) {
     use geofeed::GeofeedClaim::*;
     match claim {

@@ -1,26 +1,8 @@
-//! `nro-dequeue` — drain the per-registry NRO queues and query RDAP.
+//! `nro-dequeue` — persistent worker set: drain the per-registry NRO queues
+//! and query RDAP, storing results and geofeeds. One process, one worker
+//! per RIR.
 //!
-//! For every IP delegation record in the queue this binary issues an RDAP
-//! query through `icann-rdap-client` (resolved via the IANA bootstrap), UPSERTs
-//! the JSON response into the `rdap_results` table, and downloads any RFC 9877
-//! geofeed file the response advertises. AS-number (`asn`/`autnum`) records are
-//! discarded — a backstop only, since `nro-enqueue` no longer queues them.
-//!
-//! **One process, one worker per RIR** (all five by default, or the
-//! `--registry` subset). Each worker drains its own registry-scoped topic
-//! (`nro-delegations/<registry>`) with its own per-host token bucket, and
-//! heartbeats its own `task_runs` row (`nro-dequeue/<registry>`) idle/running
-//! — the signal `nro-enqueue` gates on per RIR.
-//!
-//! The process is a persistent worker set: an empty queue sleeps
-//! `--idle-poll-secs` and re-checks rather than exiting; `--once` drains and
-//! exits instead. A single SIGTERM (or Ctrl-C) shuts all workers down
-//! gracefully — each stops claiming, releases claimed-but-unstarted rows to
-//! `pending`, and lets its one in-flight item finish. The effective
-//! `--claim-batch` is capped to the rate × lease window (see the cap site).
-//!
-//! The pipeline itself lives in [`task_bin::nro_dequeue`]; this binary is a
-//! thin CLI that wires up the clients, database, fan-out, shutdown and tracing.
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};

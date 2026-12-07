@@ -1,9 +1,9 @@
-//! `psl-extract` — download the Public Suffix List and the IANA RDAP bootstrap
-//! and emit three committed artifacts (for `include_str!` by a consuming crate):
-//! the RDAP-gated `>= --min-labels` suffix list (`psl_2plus.txt`), the full
-//! ICANN public suffix list (`icann_psl.txt`, authoritative for eTLD+1), and
-//! the RDAP-covered TLD set (`rdap_tlds.txt`). The extract/filter/render logic
-//! lives in `task_bin::psl`; this binary is a thin CLI over it.
+//! `psl-extract` — download the Public Suffix List and the IANA RDAP
+//! bootstrap and emit three committed artifacts (for `include_str!` by a
+//! consuming crate): the RDAP-gated `>= --min-labels` suffix list, the full
+//! ICANN public suffix list, and the RDAP-covered TLD set.
+//!
+//! Commentary: `crates/task-bin/src/README.md#binaries`.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};

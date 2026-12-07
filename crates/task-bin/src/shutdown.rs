@@ -71,11 +71,8 @@ impl Shutdown {
 ///
 /// Intended to be spawned as a background task by a long-running binary. On
 /// Unix it listens for both SIGTERM (container / systemd stop) and SIGINT
-/// (Ctrl-C); on other platforms it falls back to Ctrl-C only.
-///
-/// # Errors
-///
-/// Returns an [`io::Error`] if a signal handler cannot be registered.
+/// (Ctrl-C); on other platforms it falls back to Ctrl-C only. Fails if a
+/// signal handler cannot be registered.
 pub async fn wait_for_termination(shutdown: &Shutdown) -> io::Result<()> {
     #[cfg(unix)]
     {
