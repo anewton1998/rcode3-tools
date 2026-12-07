@@ -113,6 +113,7 @@ use icann_rdap_client::RdapClientError;
 use icann_rdap_client::http::Client as RdapClient;
 use icann_rdap_client::prelude::{MemoryBootstrapStore, QueryType, rdap_bootstrapped_request};
 use icann_rdap_common::prelude::RdapResponse;
+use icann_rdap_common::response::RdapResponseError;
 use ipnet::IpNet;
 use thiserror::Error;
 
@@ -1338,6 +1339,42 @@ fn url_from_client_error(err: &RdapClientError) -> Option<String> {
     }
 }
 
+/// Classify an RDAP client error into the persisted [`RdapErrorKind`] and a
+/// stable snake_case `code` sub-classification.
+///
+/// The split is by *where* the failure happened, not by which enum variant it
+/// is: a body that came back but is not a valid RDAP document is a `Parse`
+/// failure, not a `Transport` one — the request reached the server and
+/// returned, but the document could not be understood. `RdapClientError::Response`
+/// (raised by `icann-rdap-common` after the JSON parsed) and a bare
+/// `RdapClientError::Json` both belong to `Parse`, so they must not fall into
+/// the transport catch-all.
+///
+/// `code` sub-classifies the parse problem so triage can tell a missing or
+/// unknown `objectClassName` (`unknown_response`) from a raw serde error
+/// (`serde`) or a bad address field (`addr_parse`). The set is documented in
+/// the `rdap_errors` migration header and [`NewRdapError::code`].
+fn classify_client_error(err: &RdapClientError) -> (RdapErrorKind, &'static str) {
+    match err {
+        // Body came back but could not be understood as RDAP → Parse.
+        RdapClientError::ParsingError(_) => (RdapErrorKind::Parse, "parse"),
+        RdapClientError::Json(_) => (RdapErrorKind::Parse, "serde"),
+        RdapClientError::Response(resp) => match resp {
+            RdapResponseError::UnknownRdapResponse => (RdapErrorKind::Parse, "unknown_response"),
+            RdapResponseError::WrongJsonType(_) => (RdapErrorKind::Parse, "wrong_json_type"),
+            RdapResponseError::SerdeJson(_) => (RdapErrorKind::Parse, "serde"),
+            RdapResponseError::AddrParse(_) => (RdapErrorKind::Parse, "addr_parse"),
+            RdapResponseError::CidrParse(_) => (RdapErrorKind::Parse, "cidr_parse"),
+            RdapResponseError::InvalidNetworkType => (RdapErrorKind::Parse, "invalid_network_type"),
+        },
+        // Bootstrap-stage failure: no server to ask.
+        RdapClientError::BootstrapUnavailable => (RdapErrorKind::Transport, "bootstrap"),
+        // Everything else is a request that could not be completed (or a
+        // pre-request client fault with no better bucket): transport.
+        _ => (RdapErrorKind::Transport, "transport"),
+    }
+}
+
 /// A per-item failure that carries the RDAP query URL when one is known, so
 /// both the worker's log line and the `queue_jobs.last_error` column name the
 /// exact request that failed and can be replayed by hand.
@@ -1481,17 +1518,12 @@ async fn process_item(
     let response = match rdap_bootstrapped_request(&query, client, store, |_| {}).await {
         Ok(response) => response,
         Err(err) => {
-            // A client error is a transport/bootstrap failure, except a
-            // `ParsingError` (the body came back but is not a valid RDAP
-            // document). Record the RDAP-query failure before returning,
-            // keyed to the delegated block. The `code` separates a
-            // bootstrap miss from a generic request failure; both are the
-            // `transport` kind.
-            let (kind, code) = match err {
-                RdapClientError::ParsingError(_) => (RdapErrorKind::Parse, "parse"),
-                RdapClientError::BootstrapUnavailable => (RdapErrorKind::Transport, "bootstrap"),
-                _ => (RdapErrorKind::Transport, "transport"),
-            };
+            // Classify the client error by where it happened: a body that
+            // came back but is not a valid RDAP document (a missing or
+            // unknown `objectClassName`, a bad field) is a `Parse` failure,
+            // not a transport one. Record the RDAP-query failure before
+            // returning, keyed to the delegated block.
+            let (kind, code) = classify_client_error(&err);
             record_rdap_failure(
                 stats,
                 db,
@@ -2063,7 +2095,6 @@ mod tests {
     use governor::state::keyed::DashMapStateStore;
     use icann_rdap_client::ParsingErrorInfo;
     use icann_rdap_common::httpdata::HttpData;
-    use icann_rdap_common::response::RdapResponseError;
     use std::time::Instant;
 
     #[test]
@@ -2623,6 +2654,101 @@ mod tests {
         // THEN nothing is available, and the log will show `url=unknown`
         assert_eq!(url_from_client_error(&err), None);
         assert_eq!(ItemFailure::from_client_error(err).url_field(), "unknown");
+    }
+
+    #[test]
+    fn classify_client_error_splits_parse_from_transport() {
+        // A fresh `serde_json::Error` per use (the type is not `Clone`).
+        let serde_err = || {
+            serde_json::from_str::<serde_json::Value>("{ not json")
+                .expect_err("fixture must not parse as JSON")
+        };
+        let http_data = HttpData::now()
+            .scheme("https".to_string())
+            .host("rdap.example".to_string())
+            .request_uri("https://rdap.example/ip/192.0.2.1".to_string())
+            .build();
+
+        // GIVEN a body that is not valid JSON at all
+        // WHEN classified
+        // THEN it is a `parse` failure
+        let parsing = RdapClientError::ParsingError(Box::new(ParsingErrorInfo {
+            text: "<html>not rdap</html>".to_string(),
+            http_data,
+            error: serde_err(),
+        }));
+        assert_eq!(
+            classify_client_error(&parsing),
+            (RdapErrorKind::Parse, "parse")
+        );
+
+        // GIVEN a bare serde error decoding an RDAP object
+        // THEN it is `serde` under Parse
+        assert_eq!(
+            classify_client_error(&RdapClientError::Json(serde_err())),
+            (RdapErrorKind::Parse, "serde")
+        );
+
+        // GIVEN a body with a missing/unknown `objectClassName`
+        // WHEN classified
+        // THEN it is a Parse failure, NOT transport — the body came back, it
+        // just is not a valid RDAP document (the bug this guards against).
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(
+                RdapResponseError::UnknownRdapResponse
+            )),
+            (RdapErrorKind::Parse, "unknown_response")
+        );
+
+        // GIVEN the remaining `RdapResponseError` sub-codes
+        // THEN each maps to its own Parse code
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(
+                RdapResponseError::WrongJsonType("'objectClassName' is not a string".to_string())
+            )),
+            (RdapErrorKind::Parse, "wrong_json_type")
+        );
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(RdapResponseError::SerdeJson(
+                serde_err()
+            ))),
+            (RdapErrorKind::Parse, "serde")
+        );
+        let addr_err = "not-an-ip".parse::<std::net::IpAddr>().unwrap_err();
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(RdapResponseError::AddrParse(
+                addr_err
+            ))),
+            (RdapErrorKind::Parse, "addr_parse")
+        );
+        let cidr_err = "nope".parse::<cidr::IpCidr>().unwrap_err();
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(RdapResponseError::CidrParse(
+                cidr_err
+            ))),
+            (RdapErrorKind::Parse, "cidr_parse")
+        );
+        assert_eq!(
+            classify_client_error(&RdapClientError::Response(
+                RdapResponseError::InvalidNetworkType
+            )),
+            (RdapErrorKind::Parse, "invalid_network_type")
+        );
+
+        // GIVEN a bootstrap miss (no server to ask)
+        // THEN it is Transport/bootstrap
+        assert_eq!(
+            classify_client_error(&RdapClientError::BootstrapUnavailable),
+            (RdapErrorKind::Transport, "bootstrap")
+        );
+
+        // GIVEN an unrelated request error
+        // THEN it falls to the transport catch-all
+        let io = RdapClientError::IoError(std::io::Error::other("connection reset"));
+        assert_eq!(
+            classify_client_error(&io),
+            (RdapErrorKind::Transport, "transport")
+        );
     }
 
     #[test]

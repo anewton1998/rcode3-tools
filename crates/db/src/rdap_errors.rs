@@ -101,8 +101,10 @@ pub struct NewRdapError {
     pub kind: RdapErrorKind,
     /// How it should read.
     pub severity: RdapErrorSeverity,
-    /// Stable snake_case sub-classification (e.g. `transport`,
-    /// `http_status`, `not_found`, `parse`).
+    /// Stable snake_case sub-classification: `transport`, `bootstrap`,
+    /// `parse`, `serde`, `unknown_response`, `wrong_json_type`,
+    /// `addr_parse`, `cidr_parse`, `invalid_network_type`, `http_status`,
+    /// `not_found`.
     pub code: String,
     /// Human-readable message. Display text, not a stable token.
     pub detail: String,

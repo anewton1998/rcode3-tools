@@ -55,3 +55,6 @@ sqlx.workspace = true
 # The dequeue CLI env-var tests mutate the process environment (clap's `env`
 # feature reads it at parse time); `serial` keeps those tests from racing.
 serial_test = "3"
+# `classify_client_error` maps `RdapResponseError::CidrParse`; constructing that
+# variant in a test needs the `cidr` crate (not otherwise a direct dependency).
+cidr = "0.3"

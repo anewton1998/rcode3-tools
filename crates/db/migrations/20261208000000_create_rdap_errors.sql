@@ -59,11 +59,17 @@
 -- `code` is the stable snake_case sub-classification, free text by design
 -- so new codes need no schema change. The set produced by the task
 -- pipeline:
---   transport      transport: request error (DNS, refused, timeout)
---   bootstrap      transport: no bootstrap server for the address
---   parse          parse: the RDAP body failed to parse
---   http_status    status: a retryable non-2xx (detail names the status)
---   not_found      status: a 404 for a delegated block (detail names it)
+--   transport             transport: request error (DNS, refused, timeout)
+--   bootstrap             transport: no bootstrap server for the address
+--   parse                 parse: the RDAP body was not valid JSON
+--   serde                 parse: a serde error decoding an RDAP object
+--   unknown_response      parse: no recognizable objectClassName (missing/unknown)
+--   wrong_json_type       parse: a required RDAP field had the wrong JSON type
+--   addr_parse            parse: an IP address field failed to parse
+--   cidr_parse            parse: a CIDR/network field failed to parse
+--   invalid_network_type  parse: network type was neither 'v4' nor 'v6'
+--   http_status           status: a retryable non-2xx (detail names the status)
+--   not_found             status: a 404 for a delegated block (detail names it)
 --
 -- Rows are replaced per queried address on every check (see
 -- `db::rdap_errors::replace_errors_tx`), so the table always shows the
