@@ -47,21 +47,11 @@ label {
 	opacity: 1;
 }
 
-.theme_green_on_black {
-	--theme-background-color: #222;
-	--theme-placeholder-color: #4a8a4a;
-	--theme-alt-background-color: #312f2f;
-	--theme-sub-section-background-color: #201e1e;
-	--theme-site-name-background-color: rgb(0, 204, 0);
-	--theme-site-name-color: #222;
-	--theme-site-name-action-color: whitesmoke;
-
-	--theme-primary-color: rgb(0, 204, 0);
-	--theme-accent-color: rgb(0, 204, 0);
-	--theme-info-color: rgb(52, 151, 251);
-	--theme-action-color: whitesmoke;
+/* Shared theme defaults. Theme classes are applied to <html> (the same
+   element as :root) with equal specificity, so the theme blocks below win
+   by source order. Themes only declare their actual deltas. */
+:root {
 	--theme-disabled-color: gray;
-	--theme-warn-color: yellow;
 	--theme-danger-color: red;
 
 	--theme-primary-font-family: 'Poppins', sans-serif;
@@ -79,8 +69,22 @@ label {
 	--theme-monospace-font-family: 'Inconsolata', monospace;
 	--theme-monospace-font-weight: 500;
 	--theme-monospace-font-size: 1rem;
+}
 
-	--theme-a-text-decoration: underline;
+.theme_green_on_black {
+	--theme-background-color: #222;
+	--theme-placeholder-color: #4a8a4a;
+	--theme-alt-background-color: #312f2f;
+	--theme-sub-section-background-color: #201e1e;
+	--theme-site-name-background-color: rgb(0, 204, 0);
+	--theme-site-name-color: #222;
+	--theme-site-name-action-color: whitesmoke;
+
+	--theme-primary-color: rgb(0, 204, 0);
+	--theme-accent-color: rgb(0, 204, 0);
+	--theme-info-color: rgb(52, 151, 251);
+	--theme-action-color: whitesmoke;
+	--theme-warn-color: yellow;
 }
 
 .theme_green_on_black_with_amber {
@@ -96,27 +100,7 @@ label {
 	--theme-accent-color: rgb(204, 167, 0);
 	--theme-info-color: rgb(52, 151, 251);
 	--theme-action-color: whitesmoke;
-	--theme-disabled-color: gray;
 	--theme-warn-color: yellow;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_black_on_light_gray {
@@ -132,27 +116,7 @@ label {
 	--theme-accent-color: black;
 	--theme-info-color: darkgreen;
 	--theme-action-color: blue;
-	--theme-disabled-color: gray;
 	--theme-warn-color: orange;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_black_on_white {
@@ -168,27 +132,7 @@ label {
 	--theme-accent-color: black;
 	--theme-info-color: darkgreen;
 	--theme-action-color: blue;
-	--theme-disabled-color: gray;
 	--theme-warn-color: orange;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_black_on_white_with_red {
@@ -204,27 +148,7 @@ label {
 	--theme-accent-color: #7f0101;
 	--theme-info-color: darkgreen;
 	--theme-action-color: blue;
-	--theme-disabled-color: gray;
 	--theme-warn-color: orange;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_black_on_white_with_green {
@@ -240,27 +164,7 @@ label {
 	--theme-accent-color: rgb(22, 181, 22);
 	--theme-info-color: darkgreen;
 	--theme-action-color: blue;
-	--theme-disabled-color: gray;
 	--theme-warn-color: orange;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_white_on_blue {
@@ -276,34 +180,13 @@ label {
 	--theme-accent-color: white;
 	--theme-info-color: rgb(14, 201, 235);
 	--theme-action-color: rgb(0, 250, 33);
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(244, 248, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_white_on_blue_with_green {
 	--theme-background-color: #012b65;
 	--theme-placeholder-color: #8ea6cf;
 	--theme-alt-background-color: #081979;
-	--theme-sub-section-background-color: #03105c;
 	--theme-sub-section-background-color: #041a3b;
 	--theme-site-name-background-color: #8B8B00;
 	--theme-site-name-color: darkblue;
@@ -313,27 +196,7 @@ label {
 	--theme-accent-color: #8B8B00;
 	--theme-info-color: rgb(14, 201, 235);
 	--theme-action-color: rgb(0, 250, 33);
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(244, 248, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_amber_on_black {
@@ -349,27 +212,7 @@ label {
 	--theme-accent-color: rgb(204, 167, 0);
 	--theme-info-color: rgb(52, 151, 251);
 	--theme-action-color: whitesmoke;
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(238, 255, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_amber_on_black_with_blue {
@@ -385,27 +228,7 @@ label {
 	--theme-accent-color: #002DF7;
 	--theme-info-color: rgb(52, 151, 251);
 	--theme-action-color: whitesmoke;
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(238, 255, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_blue_on_white {
@@ -421,27 +244,7 @@ label {
 	--theme-accent-color: blue;
 	--theme-info-color: darkgreen;
 	--theme-action-color: black;
-	--theme-disabled-color: gray;
 	--theme-warn-color: #ff8c00;
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_blue_on_black {
@@ -457,27 +260,7 @@ label {
 	--theme-accent-color: rgb(52, 151, 251);
 	--theme-info-color: rgb(204, 167, 0);
 	--theme-action-color: whitesmoke;
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(238, 255, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_blue_on_black_with_indigo {
@@ -493,27 +276,7 @@ label {
 	--theme-accent-color: rgb(129, 140, 248);
 	--theme-info-color: rgb(204, 167, 0);
 	--theme-action-color: whitesmoke;
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(238, 255, 0);
-	--theme-danger-color: red;
-
-	--theme-primary-font-family: 'Poppins', sans-serif;
-	--theme-primary-font-weight: 400;
-	--theme-primary-font-size: 1rem;
-
-	--theme-site-name-font-family: 'Goldman', cursive;
-	--theme-site-name-font-weight: 400;
-	--theme-site-name-font-size: 2rem;
-
-	--theme-panel-header-font-family: 'Goldman', cursive;
-	--theme-panel-header-font-weight: 400;
-	--theme-panel-header-font-size: 1.2rem;
-
-	--theme-monospace-font-family: 'Inconsolata', monospace;
-	--theme-monospace-font-weight: 500;
-	--theme-monospace-font-size: 1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_tandy_400 {
@@ -529,27 +292,21 @@ label {
 	--theme-accent-color: rgb(0, 107, 182);
 	--theme-info-color: rgb(18, 181, 22);
 	--theme-action-color: rgb(122, 167, 251);
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(238, 255, 0);
 	--theme-danger-color: #610486;
 
-	--theme-primary-font-family: 'Poppins', sans-serif;
 	--theme-primary-font-weight: 700;
 	--theme-primary-font-size: 1.2rem;
 
-	--theme-site-name-font-family: 'Goldman', cursive;
 	--theme-site-name-font-weight: 700;
 	--theme-site-name-font-size: 2.5rem;
 
-	--theme-panel-header-font-family: 'Goldman', cursive;
 	--theme-panel-header-font-weight: 700;
 	--theme-panel-header-font-size: 1.6rem;
 
 	--theme-monospace-font-family: 'Roboto', monospace;
 	--theme-monospace-font-weight: 700;
 	--theme-monospace-font-size: 1.2rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .theme_botho {
@@ -565,27 +322,18 @@ label {
 	--theme-accent-color: #2C001E;
 	--theme-info-color: #678e11;
 	--theme-action-color: #5c8ece;
-	--theme-disabled-color: gray;
 	--theme-warn-color: rgb(244, 248, 0);
-	--theme-danger-color: red;
 
 	--theme-primary-font-family: 'Ubuntu', sans-serif;
-	--theme-primary-font-weight: 400;
 	--theme-primary-font-size: 1.1rem;
 
-	--theme-site-name-font-family: 'Goldman', cursive;
 	--theme-site-name-font-weight: 700;
-	--theme-site-name-font-size: 2rem;
 
-	--theme-panel-header-font-family: 'Goldman', cursive;
 	--theme-panel-header-font-weight: 700;
-	--theme-panel-header-font-size: 1.2rem;
 
 	--theme-monospace-font-family: 'Ubuntu Mono', monospace;
 	--theme-monospace-font-weight: 400;
 	--theme-monospace-font-size: 1.1rem;
-
-	--theme-a-text-decoration: underline;
 }
 
 .main_panel {
@@ -598,10 +346,7 @@ label {
 	border-width: thin;
 	border-style: solid;
 	margin: 1em;
-	padding-top: 1em;
-	padding-left: 1em;
-	padding-right: 1em;
-	padding-bottom: 1em;
+	padding: 1em;
 	border-radius: .20em;
 }
 
@@ -692,7 +437,10 @@ label {
 	color: var(--theme-primary-color);
 }
 
-.in_page_action {
+/* Shared treatment for in-page and off-site action links; the off-site
+   variant adds the ⤀ marker. */
+.in_page_action,
+.off_site_link {
 	color: var(--theme-action-color);
 	text-decoration: underline;
 	font-family: var(--theme-monospace-font-family);
@@ -729,10 +477,7 @@ label {
 	fill: var(--theme-primary-color);
 }
 
-.titled_panel {
-	margin: 1em;
-}
-
+.titled_panel,
 .unadorned_panel {
 	margin: 1em;
 }
@@ -772,14 +517,6 @@ label {
 	margin-top: 0;
 }
 
-.off_site_link {
-	color: var(--theme-action-color);
-	text-decoration: underline;
-	font-family: var(--theme-monospace-font-family);
-	font-weight: var(--theme-monospace-font-weight);
-	cursor: pointer;
-}
-
 .off_site_link::after {
 	content: "\2B00";
 }
@@ -809,12 +546,9 @@ rcode3-main-layout {
 	padding-left: 1rem;
 }
 
-.site_nav_bar {
-	color: var(--theme-primary-color);
-	background-color: var(--theme-sub-section-background-color);
-	font-size: 0.9rem;
-	border-bottom-style: solid;
-	border-bottom-width: thin;
+/* Shared nav-row layout; the site bar adds its themed chrome. */
+.site_nav_bar,
+.link_nav {
 	padding-right: 1rem;
 	padding-left: 1rem;
 	display: flex;
@@ -823,9 +557,18 @@ rcode3-main-layout {
 	flex-wrap: wrap;
 }
 
-.site_nav_bar div {
+.site_nav_bar div,
+.link_nav div {
 	margin-left: 3rem;
 	margin-right: 3rem;
+}
+
+.site_nav_bar {
+	color: var(--theme-primary-color);
+	background-color: var(--theme-sub-section-background-color);
+	font-size: 0.9rem;
+	border-bottom-style: solid;
+	border-bottom-width: thin;
 }
 
 rcode3-site-logo {
@@ -1014,20 +757,6 @@ rcode3_status_text {
 	}
 }
 
-.link_nav {
-	padding-right: 1rem;
-	padding-left: 1rem;
-	display: flex;
-	flex-direction: row;
-	justify-content: space-evenly;
-	flex-wrap: wrap;
-}
-
-.link_nav div {
-	margin-left: 3rem;
-	margin-right: 3rem;
-}
-
 .centered_col_container {
 	display: flex;
 	align-items: center;
@@ -1083,17 +812,7 @@ rcode3_status_text {
 	overflow: hidden;
 }
 
-.actor_placard img {
-	width: 2.5em;
-	min-width: 1em;
-	height: 2.5em;
-	min-height: 1em;
-	border-style: solid;
-	border-width: thin;
-	border-radius: .25em;
-	border-color: var(--theme-primary-color);
-}
-
+.actor_placard img,
 .actor_placard svg {
 	width: 2.5em;
 	min-width: 1em;
@@ -1128,7 +847,7 @@ rcode3_status_text {
 	display: flex;
 	flex-direction: column;
 	align-content: center;
-	justify-content: space-evenly;	
+	justify-content: space-evenly;
 	margin: .5em;
 }
 
@@ -1234,13 +953,8 @@ rcode3_status_text {
 	}
 
 	.normal_panel {
-		border-width: thin;
-		border-style: solid;
 		margin: .25em;
-		padding-top: .25em;
-		padding-left: .25em;
-		padding-right: .25em;
-		padding-bottom: .25em;
+		padding: .25em;
 		border-radius: .25em;
 	}
 
@@ -1249,20 +963,13 @@ rcode3_status_text {
 	}
 
 	.site_header_bar {
-		display: flex;
-		flex-direction: row;
-		align-items: center;
 		justify-content: center;
-		background-color: var(--theme-site-name-background-color);
 		padding-right: .25rem;
 		padding-left: .25rem;
 	}
 
 	rcode3-main-layout {
-		display: grid;
 		grid-template-rows: 3rem min-content auto;
-		grid-auto-flow: row;
-		height: 100%;
 	}
 
 	.rcode3_short_site_name {
@@ -1273,10 +980,7 @@ rcode3_status_text {
 		display: none;
 	}
 
-	.titled_panel {
-		margin: .25em;
-	}
-
+	.titled_panel,
 	.unadorned_panel {
 		margin: .25em;
 	}
@@ -1291,17 +995,8 @@ rcode3_status_text {
 	}
 
 	.site_nav_bar {
-		color: var(--theme-primary-color);
-		background-color: var(--theme-sub-section-background-color);
-		font-size: 0.9rem;
-		border-bottom-style: solid;
-		border-bottom-width: thin;
 		padding-right: .25rem;
 		padding-left: .25rem;
-		display: flex;
-		flex-direction: row;
-		justify-content: space-evenly;
-		flex-wrap: wrap;
 	}
 
 	.site_nav_bar div {
@@ -1310,7 +1005,6 @@ rcode3_status_text {
 	}
 
 	.asymmetrical_col_right {
-		background-color: var(--theme-sub-section-background-color);
 		border-left-width: 0;
 		border-left-style: none;
 		border-top-width: thin;
@@ -1326,9 +1020,6 @@ rcode3_status_text {
 
 	.bordered_panel {
 		margin: .5em;
-		border-style: solid;
-		border-width: thin;
-		border-radius: .20em;
 	}
 
 	.vertical_header_table .collapsed_row {
@@ -1377,15 +1068,15 @@ rcode3_status_text {
 		max-width: 375px;
 	}
 
-  .horiz_table_align_center_text {
-  	text-align: left;
-  }
-  
-  .horiz_table_align_right_text {
-  	text-align: left;
-  }
-  
-  .horiz_table_align_left_text {
-  	text-align: left;
-  }
+	.horiz_table_align_center_text {
+		text-align: left;
+	}
+
+	.horiz_table_align_right_text {
+		text-align: left;
+	}
+
+	.horiz_table_align_left_text {
+		text-align: left;
+	}
 }

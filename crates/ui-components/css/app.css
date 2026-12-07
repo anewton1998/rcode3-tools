@@ -9,6 +9,32 @@
 	pointer-events: none;
 }
 
+/* Shared hover color for every in-page action link. The base color/cursor
+   for each link lives with its own class; the hover accent is uniform. */
+.example_link:hover,
+.reverse_dns_link:hover,
+.rdap_query_link:hover,
+.ns_query_link:hover,
+.format_link:hover,
+.requery_link:hover,
+.share_link:hover,
+.tree_link:hover,
+.tree_summary:hover,
+.history_clear_btn:hover,
+.copy_btn:hover {
+	color: var(--theme-accent-color);
+}
+
+/* Shared inline-icon sizing (copy, check, share, RIR-scope icons). */
+.share-icon,
+.copy-icon,
+.check-icon,
+.rdap-icon {
+	width: 1em;
+	height: 1em;
+	vertical-align: -0.125em;
+}
+
 /* RDAP Explorer layout */
 .explorer_body {
 	display: flex;
@@ -87,7 +113,9 @@
 	cursor: pointer;
 }
 
-.query_type_row {
+/* Query-type row and base-URL row share the same layout. */
+.query_type_row,
+.base_url_row {
 	display: flex;
 	flex-direction: row;
 	align-items: center;
@@ -95,7 +123,8 @@
 	margin-top: .6em;
 }
 
-.query_type_label {
+.query_type_label,
+.base_url_label {
 	font-weight: var(--theme-primary-font-weight);
 	white-space: nowrap;
 }
@@ -108,19 +137,6 @@
 /* base-URL row: a bootstrap-server dropdown, plus a custom text box that
    appears only when "Custom" is selected. Disabled (with a note) for the
    Explicit URL query type, which ignores the base URL. */
-.base_url_row {
-	display: flex;
-	flex-direction: row;
-	align-items: center;
-	gap: .5em;
-	margin-top: .6em;
-}
-
-.base_url_label {
-	font-weight: var(--theme-primary-font-weight);
-	white-space: nowrap;
-}
-
 .base_url_controls {
 	display: flex;
 	flex-direction: row;
@@ -171,35 +187,22 @@
 	margin-bottom: .35em;
 }
 
-/* Clickable example queries in the How-to-use panel: run the query on click. */
-.example_link {
-	color: var(--theme-action-color);
-	cursor: pointer;
-	text-decoration: underline;
-}
-
-.example_link:hover {
-	color: var(--theme-accent-color);
-}
-
-/* Reverse-DNS query links rendered from A/AAAA address values. Mirrors the
-   example/requery action-link treatment: underlined action color, accent on
-   hover, while the address itself stays monospace via `.mono_text`. */
+/* Clickable example queries in the How-to-use panel, and the reverse-DNS
+   query links built from A/AAAA address values: underlined action color,
+   accent on hover (hover handled by the shared rule above). */
+.example_link,
 .reverse_dns_link {
 	color: var(--theme-action-color);
 	cursor: pointer;
 	text-decoration: underline;
 }
 
-.reverse_dns_link:hover {
-	color: var(--theme-accent-color);
-}
-
 /* RDAP query suffix rendered after A/AAAA address values. The whole
    magnifier-plus-label is clickable, but only the RDAP word is underlined.
    The magnifier stays primary-colored so the action color belongs to the
    RDAP label itself. */
-.rdap_query_suffix {
+.rdap_query_suffix,
+.ns_query_suffix {
 	color: var(--theme-primary-color);
 	white-space: nowrap;
 }
@@ -210,15 +213,12 @@
 	cursor: pointer;
 }
 
-.rdap_query_link:hover {
-	color: var(--theme-accent-color);
-}
-
 .rdap_query_text {
 	text-decoration: underline;
 }
 
-.rdap_query_glyph {
+.rdap_query_glyph,
+.ns_query_glyph {
 	color: var(--theme-primary-color);
 	margin-right: .15em;
 }
@@ -230,38 +230,21 @@
 /* Nameserver (⌕ A AAAA) query suffix in NS record rows. Mirrors the RDAP
    query treatment: the magnifier stays primary-colored so the action
    color belongs to the A/AAAA labels, which underline on hover. */
-.ns_query_suffix {
-	color: var(--theme-primary-color);
-	white-space: nowrap;
-}
-
-.ns_query_glyph {
-	color: var(--theme-primary-color);
-	margin-right: .15em;
-}
-
 .ns_query_link {
 	color: var(--theme-action-color);
 	text-decoration: underline;
 	cursor: pointer;
 }
 
-.ns_query_link:hover {
-	color: var(--theme-accent-color);
-}
-
-/* "Other Formats" download links (RPSL / JSON) in the result banner.
-   In-page actions, so no underline (unlike the example links); the
+/* "Other Formats" download links (RPSL / JSON) in the result banner, and
+   the result-tree node links. In-page actions with no underline; the
    download itself is wired in the explorer template via event delegation
    on the result container. */
-.format_link {
+.format_link,
+.tree_link {
 	color: var(--theme-action-color);
-	cursor: pointer;
 	text-decoration: none;
-}
-
-.format_link:hover {
-	color: var(--theme-accent-color);
+	cursor: pointer;
 }
 
 .format_sep {
@@ -273,18 +256,11 @@
 	margin-top: .75em;
 }
 
-/* Color-only error text, consistent with `.info_text` / `.warning_text`, so
-   it can be used inline (table cells, list items) without shifting or
-   blinking. The standalone lookup-error line uses `.error_line` for the
-   block layout and attention animation. */
-.error_text {
-	color: var(--theme-danger-color);
-}
-
-/* The standalone error line under the query input: a block element with top
-   spacing and a pulsing attention animation. Kept separate from the
-   color-only `.error_text` so inline error text is neither shifted nor made
-   to blink. */
+/* Color-only error text lives in rcode3.css (`.error_text`), consistent
+   with `.info_text` / `.warning_text`, so it can be used inline (table
+   cells, list items) without shifting or blinking. The standalone
+   lookup-error line uses `.error_line` for the block layout and attention
+   animation. */
 .error_line {
 	display: block;
 	margin-top: .75em;
@@ -315,10 +291,6 @@
 	cursor: pointer;
 	font-size: .85em;
 	color: var(--theme-action-color);
-}
-
-.history_clear_btn:hover {
-	color: var(--theme-accent-color);
 }
 
 .history_empty {
@@ -368,10 +340,6 @@
 	cursor: pointer;
 }
 
-.requery_link:hover {
-	color: var(--theme-accent-color);
-}
-
 .requery_link_disabled {
 	opacity: .5;
 	pointer-events: none;
@@ -399,18 +367,8 @@
 	line-height: 1;
 }
 
-.share_link:hover {
-	color: var(--theme-accent-color);
-}
-
 .share_copied {
 	color: var(--theme-accent-color);
-}
-
-.share-icon {
-	width: 1em;
-	height: 1em;
-	vertical-align: -0.125em;
 }
 
 .history_meta {
@@ -449,10 +407,6 @@
 	color: var(--theme-action-color);
 }
 
-.tree_summary:hover {
-	color: var(--theme-accent-color);
-}
-
 /* Monospace is load-bearing: the box-drawing connectors only align when
    every glyph is the same width. No max-height/overflow here — the tree
    grows with its content and the surrounding results panel scrolls as one,
@@ -480,16 +434,8 @@
 
 /* In-page link on a tree node's value: action color, no underline. Clicking
    scrolls the result pane to the element the node's data is rendered into
-   (the matching `id` emitted by the body renderers). */
-.tree_link {
-	color: var(--theme-action-color);
-	text-decoration: none;
-	cursor: pointer;
-}
-
-.tree_link:hover {
-	color: var(--theme-accent-color);
-}
+   (the matching `id` emitted by the body renderers). Hover is handled by
+   the shared action-link rule. */
 
 .tree_error .tree_kind,
 .tree_error .tree_label,
@@ -645,9 +591,6 @@
    The small left margin is the only gap between the ⌕ glyph and the
    icons, and between adjacent icons. */
 .rdap-icon {
-	width: 1em;
-	height: 1em;
-	vertical-align: -0.125em;
 	margin-left: .05em;
 }
 
@@ -672,17 +615,6 @@
 	color: var(--theme-action-color);
 	vertical-align: middle;
 	line-height: 1;
-}
-
-.copy_btn:hover {
-	color: var(--theme-accent-color);
-}
-
-.copy-icon,
-.check-icon {
-	width: 1em;
-	height: 1em;
-	vertical-align: -0.125em;
 }
 
 .check-icon {
