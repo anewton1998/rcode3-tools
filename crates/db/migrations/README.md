@@ -357,13 +357,24 @@ stale row under incremental UPSERT; a full sync truncates and reloads.
 
 **Index layout.** `nro_ip_networks_net_gist` serves the containment operators
 `<<`, `<<=`, `>>`, `>>=`, `&&` — the UNIQUE constraint on `network` is a b-tree
-and covers only `=`. The `*_org_idx` indexes serve "all networks (or ASNs) for an
-organization" and the org-resolution sub-joins behind "given an IP/CIDR (or ASN),
-the org's other resource type". `nro_asn_allocations_range_idx` serves
-"given an ASN, find its allocation" via `$1 BETWEEN asn_start AND asn_end`: the
-composite b-tree bounds the scan by the start and the end predicate filters the
-remainder. A GiST `int8range` index would make that O(log n) if `btree_gist` were
-enabled; the b-tree is ample at ~120k rows.
+and covers only `=`. `nro_ip_networks_registry_net_gist` is a composite GiST on
+`(registry, network inet_ops)` that serves the stale-purge anti-join
+(`registry = $1 AND network >>= addr`): with `registry` as the leading key, the
+registry arm resolves inside the index instead of rechecking every containing
+block from all five RIRs against the heap, which is what made the registry-free
+GiST expensive for that query. It needs `btree_gist` for the `rir_registry` enum
+(`gist_enum_ops`); the `network` column keeps the built-in `inet_ops`, never
+`btree_gist`'s deprecated `gist_inet_ops` (its approximations can miss rows).
+The two GiST indexes coexist: the composite cannot answer the explorer's
+registry-free containment (`network <<= $1` / `network >>= $1`), because a GiST
+multi-column index cannot drop its leading dimension. The `*_org_idx` indexes
+serve "all networks (or ASNs) for an organization" and the org-resolution
+sub-joins behind "given an IP/CIDR (or ASN), the org's other resource type".
+`nro_asn_allocations_range_idx` serves "given an ASN, find its allocation" via
+`$1 BETWEEN asn_start AND asn_end`: the composite b-tree bounds the scan by the
+start and the end predicate filters the remainder. A GiST `int8range` index would
+make that O(log n) now that `btree_gist` is enabled; the b-tree is ample at
+~120k rows.
 
 Owned by [`db::nro`](../src/nro.rs); written by `nro-extended-stats`.
 

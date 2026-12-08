@@ -27,6 +27,15 @@ CREATE TABLE nro_ip_networks (
 -- b-tree and covers only `=`.
 CREATE INDEX nro_ip_networks_net_gist ON nro_ip_networks USING gist (network inet_ops);
 
+-- Registry-scoped containment (the stale-purge anti-join: registry = $1 AND
+-- network >>= addr). btree_gist supplies the GiST opclass for the rir_registry
+-- enum so the registry arm resolves inside the index rather than by per-row
+-- heap recheck. Rationale: README.md#nro_ip_networks--nro_asn_allocations
+CREATE EXTENSION btree_gist;
+
+CREATE INDEX nro_ip_networks_registry_net_gist
+    ON nro_ip_networks USING gist (registry, network inet_ops);
+
 -- Org-scoped lookups: "all networks for an organization", and the org-resolution
 -- sub-joins behind "given an IP/CIDR, the org's ASNs".
 CREATE INDEX nro_ip_networks_org_idx ON nro_ip_networks (registry, reg_id);

@@ -293,38 +293,53 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
         });
     }
 
+    // Each delete loop is gated on its *own* pre-computed stale count, so a
+    // clean table skips its expensive doomed-set scan instead of running the
+    // loop once as an exit probe. The gates are per-table, never a single
+    // `stale > 0` early return: a fetch-failure or RDAP-query-failure error
+    // has no result row to hang off, so the error tables must still be swept
+    // when only they hold stale rows — which is why the old `stale == 0`
+    // early return is gone. Under the snapshot + purge lock the count and the
+    // doomed set share one predicate, so `count == 0` means the loop would
+    // delete nothing anyway.
     let mut deleted = 0u64;
     let mut cascaded = 0u64;
-    loop {
-        let (d, c) = results::delete_stale_results_tx(&mut tx, registry, config.batch_size).await?;
-        deleted += d;
-        cascaded += c;
-        if d == 0 {
-            break;
+    if stale > 0 {
+        loop {
+            let (d, c) =
+                results::delete_stale_results_tx(&mut tx, registry, config.batch_size).await?;
+            deleted += d;
+            cascaded += c;
+            if d == 0 {
+                break;
+            }
         }
     }
-    // Error rows are swept on their own staleness predicate, not by
-    // cascade: a fetch-failure or RDAP-query-failure error has no result
-    // row to hang off, so it must be retired even when the registry's
-    // result set held nothing stale. This is why the old `stale == 0`
-    // early return is gone — it would have skipped those orphans.
+
     let mut geofeed_errors_deleted = 0u64;
-    loop {
-        let e =
-            geofeed_errors::delete_stale_errors_tx(&mut tx, registry, config.batch_size).await?;
-        geofeed_errors_deleted += e;
-        if e == 0 {
-            break;
+    if stale_geofeed_errors > 0 {
+        loop {
+            let e = geofeed_errors::delete_stale_errors_tx(&mut tx, registry, config.batch_size)
+                .await?;
+            geofeed_errors_deleted += e;
+            if e == 0 {
+                break;
+            }
         }
     }
+
     let mut rdap_errors_deleted = 0u64;
-    loop {
-        let e = rdap_errors::delete_stale_errors_tx(&mut tx, registry, config.batch_size).await?;
-        rdap_errors_deleted += e;
-        if e == 0 {
-            break;
+    if stale_rdap_errors > 0 {
+        loop {
+            let e =
+                rdap_errors::delete_stale_errors_tx(&mut tx, registry, config.batch_size).await?;
+            rdap_errors_deleted += e;
+            if e == 0 {
+                break;
+            }
         }
     }
+
     tx.commit().await?;
     Ok(RegistrySweep {
         registry,
