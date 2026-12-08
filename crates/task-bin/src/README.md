@@ -251,6 +251,12 @@ producer `nro-extended-stats` populates the reference tables.
   discards it on arrival — ~118k rows per snapshot of pure churn.
   Skipping them at the source keeps the queue clean; nothing is lost, the
   producer already stores every ASN in `nro_asn_allocations`.
+- **Status gate.** Only `assigned` (and `allocated`) IP delegations are
+  queued; `available` / `reserved` blocks are skipped (`skipped_status`)
+  and never RDAP-queried. The gate runs after the ASN skip and before the
+  idle gate, so it applies only to the IP records that would otherwise
+  reach the queue. (`allocated` is a forward-looking no-op — the current
+  NRO extended-stats file carries only `assigned`/`available`/`reserved`.)
 - **Idle gate.** The caller passes an `allowed` set of idle registries;
   records outside it are skipped (`skipped_busy`) so a draining RIR
   never gets a second snapshot piled on.

@@ -195,6 +195,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         "skipped_summary": report.stats.skipped_summary,
         "skipped_iana": report.stats.skipped_iana,
         "skipped_asn": report.stats.skipped_asn,
+        "skipped_status": report.stats.skipped_status,
         "skipped_busy": report.stats.skipped_busy,
         "snapshot_serial": report.snapshot_serial,
         "mode": report.mode,
@@ -214,7 +215,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await?;
 
     println!(
-        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} asn + {} busy; {} registries idle)",
+        "enqueued {} entries from {} [{}] (deduped {}, skipped {} serial + {} summary + {} iana + {} asn + {} status + {} busy; {} registries idle)",
         report.stats.enqueued,
         report.source.display(),
         report.mode,
@@ -223,6 +224,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         report.stats.skipped_summary,
         report.stats.skipped_iana,
         report.stats.skipped_asn,
+        report.stats.skipped_status,
         report.stats.skipped_busy,
         report.allowed.len(),
     );

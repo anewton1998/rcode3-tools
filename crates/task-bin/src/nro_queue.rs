@@ -21,8 +21,8 @@ use db::{
 
 use crate::cli::read_first_line;
 use crate::nro::{
-    NroError, is_asn_line, is_iana_line, is_serial_line, is_summary_line, latest_stats_file,
-    serial_of, validate_first_line,
+    NroError, is_asn_line, is_enqueuable_status, is_iana_line, is_serial_line, is_summary_line,
+    latest_stats_file, serial_of, validate_first_line,
 };
 use crate::taskrun::{self, WorkerState};
 
@@ -62,6 +62,9 @@ pub struct EnqueueStats {
     /// AS-number (`asn`/`autnum`) records skipped — never queued, because the
     /// RDAP dequeue worker has no IP to query for them.
     pub skipped_asn: usize,
+    /// Delegation records NOT enqueued because their `status` field is not in
+    /// [`crate::nro::ENQUEUABLE_STATUSES`] (e.g. `available` / `reserved`).
+    pub skipped_status: usize,
     /// Delegation records NOT enqueued because their registry's dequeue worker
     /// was not idle (the per-registry idle gate).
     pub skipped_busy: usize,
@@ -149,6 +152,15 @@ pub async fn enqueue_stats<R: BufRead>(
         // is where a feed-format change actually matters.
         if is_asn_line(&line) {
             stats.skipped_asn += 1;
+            continue;
+        }
+
+        // Status gate: only `assigned` (and `allocated`) delegations are
+        // queued; `available` / `reserved` blocks are not RDAP-queried. Runs
+        // after the ASN skip and before the registry routing, so it applies
+        // only to the IP records that would otherwise reach the queue.
+        if !is_enqueuable_status(&line) {
+            stats.skipped_status += 1;
             continue;
         }
 

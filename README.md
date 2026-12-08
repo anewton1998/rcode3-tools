@@ -486,9 +486,13 @@ The NRO serial, aggregate-summary and IANA-reserved lines are skipped, and so
 are AS-number (`asn`/`autnum`) records: they are not IP resources, so the
 dequeue worker has no RDAP query to make for them, and ~118k rows per
 snapshot were being claimed only to be thrown away. Nothing is lost — the
-producer already stores every AS number in `nro_asn_allocations`. The run
-detail reports the split as `skipped_serial` / `skipped_summary` /
-`skipped_iana` / `skipped_asn` / `skipped_busy`.
+producer already stores every AS number in `nro_asn_allocations`. Surviving IP
+records are then gated on `status`: only `assigned` (and `allocated`) blocks
+are queued, so `available` / `reserved` blocks are never RDAP-queried. (The
+current NRO extended-stats file carries only `assigned`/`available`/`reserved`,
+so `allocated` is a forward-looking no-op.) The run detail reports the split as
+`skipped_serial` / `skipped_summary` / `skipped_iana` / `skipped_asn` /
+`skipped_status` / `skipped_busy`.
 
 **Enqueue gating.** `nro-enqueue` enqueues only to registries whose dequeue
 worker is idle, skipping still-draining ones; it refuses (exits non-zero) only

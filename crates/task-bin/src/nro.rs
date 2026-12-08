@@ -119,6 +119,24 @@ pub fn is_asn_line(line: &str) -> bool {
     line.split('|').nth(2).is_some_and(type_is_asn)
 }
 
+/// The delegation `status` tokens (field 6) that qualify a record for queuing.
+///
+/// `allocated` is a forward-looking no-op: the current NRO extended-stats file
+/// only ever carries `assigned` / `available` / `reserved`, so today only
+/// `assigned` matches. It is kept so a future source that introduces `allocated`
+/// is already covered.
+pub const ENQUEUABLE_STATUSES: [&str; 2] = ["assigned", "allocated"];
+
+/// Whether a delegation line's status field (index 6) is enqueuable.
+///
+/// A line with no status field is **not** enqueuable. Matching is exact
+/// (case-sensitive), consistent with the store keeping `status` verbatim.
+pub fn is_enqueuable_status(line: &str) -> bool {
+    line.split('|')
+        .nth(6)
+        .is_some_and(|s| ENQUEUABLE_STATUSES.contains(&s))
+}
+
 /// Whether a line is not a per-RIR delegation entry: the serial record, the
 /// aggregate summary records, or the IANA reserved records. Everything else
 /// is a delegation record.
@@ -482,6 +500,40 @@ mod tests {
         ));
         assert!(!is_asn_line(
             "arin|asn|ipv4|1.0.0.0|256|20110811|assigned|x|e-stats"
+        ));
+    }
+
+    #[test]
+    fn is_enqueuable_status_matches_only_qualifying_statuses() {
+        // GIVEN delegation lines carrying each status token
+        // WHEN checked for enqueue eligibility
+        // THEN `assigned` and `allocated` qualify; `available`/`reserved` do not
+        assert!(is_enqueuable_status(
+            "arin|US|ipv4|1.0.0.0|256|20110811|assigned|A91872ED|e-stats"
+        ));
+        assert!(is_enqueuable_status(
+            "arin|US|ipv4|1.0.0.0|256|20110811|allocated|A91872ED|e-stats"
+        ));
+        assert!(!is_enqueuable_status(
+            "arin|US|ipv4|1.0.0.0|256|20110811|available|A91872ED|e-stats"
+        ));
+        assert!(!is_enqueuable_status(
+            "arin|US|ipv4|1.0.0.0|256|20110811|reserved|A91872ED|e-stats"
+        ));
+    }
+
+    #[test]
+    fn is_enqueuable_status_is_exact_and_field_bound() {
+        // GIVEN a missing status field, a case-mismatched token, and the token
+        // sitting in the wrong field
+        // WHEN checked
+        // THEN none qualifies (exact, case-sensitive match on field 6 only)
+        assert!(!is_enqueuable_status("arin|US|ipv4|1.0.0.0|256|20110811"));
+        assert!(!is_enqueuable_status(
+            "arin|US|ipv4|1.0.0.0|256|20110811|Assigned|x|e-stats"
+        ));
+        assert!(!is_enqueuable_status(
+            "assigned|US|ipv4|1.0.0.0|256|20110811|available|x|e-stats"
         ));
     }
 

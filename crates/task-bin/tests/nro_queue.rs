@@ -63,6 +63,7 @@ async fn enqueue_counts_skips_and_inserts() {
             skipped_summary: 3,
             skipped_iana: 1,
             skipped_asn: 2,
+            skipped_status: 0,
             skipped_busy: 0,
         }
     );
@@ -93,10 +94,13 @@ async fn new_snapshot_with_one_changed_record_inserts_only_the_change() {
     nro_queue::enqueue_stats(&ctx.db, FIXTURE.as_bytes(), None, 4, &all_allowed())
         .await
         .expect("enqueue first snapshot");
-    // WHEN a newer snapshot arrives with one record changed (status + hash)
+    // WHEN a newer snapshot arrives with one record changed (its integrity
+    // hash; the status stays `assigned` so the record still passes the status
+    // gate — a change to a non-qualifying status is skipped rather than
+    // deduped, which is covered by the status-gate tests below)
     let new_snapshot = FIXTURE.replace(
         "arin|US|ipv4|198.51.100.0|256|20010920|assigned|e5e3b9c13678dfc483fb1f819d70883c",
-        "arin|US|ipv4|198.51.100.0|256|20010920|available|9f8e7d6c5b4a39281706f5e4d3c2b1a0",
+        "arin|US|ipv4|198.51.100.0|256|20010920|assigned|9f8e7d6c5b4a39281706f5e4d3c2b1a0",
     );
     let second =
         nro_queue::enqueue_stats(&ctx.db, new_snapshot.as_bytes(), None, 4, &all_allowed())
@@ -322,6 +326,50 @@ async fn asn_records_are_skipped_before_registry_routing() {
             .get(&db::queue::JobStatus::Pending),
         None
     );
+}
+
+#[tokio::test]
+async fn only_enqueuable_statuses_are_queued() {
+    // GIVEN a stream of IP records covering each status token, every registry idle
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "arin|US|ipv4|198.51.100.0|256|20010920|assigned|a|e-stats\n\
+arin|US|ipv4|198.51.101.0|256|20010920|allocated|b|e-stats\n\
+apnic|JP|ipv4|203.0.113.0|256|20010920|available|c|e-stats\n\
+apnic|JP|ipv4|203.0.114.0|256|20010920|reserved|d|e-stats\n\
+ripencc|DE|ipv6|2001:db8:1::|32|20010920|assigned|e|e-stats\n";
+    // WHEN enqueued
+    let stats = nro_queue::enqueue_stats(&ctx.db, stream.as_bytes(), None, 4, &all_allowed())
+        .await
+        .expect("enqueue");
+    // THEN only the `assigned`/`allocated` records enqueue (two arin + one
+    // ripe); the `available`/`reserved` apnic records are skipped on status
+    assert_eq!(stats.enqueued, 3);
+    assert_eq!(stats.skipped_status, 2);
+    assert_eq!(stats.skipped_busy, 0);
+    // AND the apnic topic holds nothing (both its records were non-qualifying)
+    assert_eq!(
+        db::queue::count_by_status(&ctx.db, &topic_for(&Registry::Apnic))
+            .await
+            .expect("apnic counts")
+            .get(&db::queue::JobStatus::Pending),
+        None
+    );
+}
+
+#[tokio::test]
+async fn a_registry_of_only_nonqualifying_status_contributes_nothing() {
+    // GIVEN a registry whose every IP record is a non-qualifying status
+    let ctx = db::testutil::fresh_db().await;
+    let stream = "lacnic|BR|ipv4|200.0.0.0|256|20010920|available|a|e-stats\n\
+lacnic|BR|ipv4|200.0.1.0|256|20010920|reserved|b|e-stats\n";
+    // WHEN enqueued with every registry idle
+    let stats = nro_queue::enqueue_stats(&ctx.db, stream.as_bytes(), None, 4, &all_allowed())
+        .await
+        .expect("enqueue");
+    // THEN nothing enqueues and both records are counted as status-skipped
+    assert_eq!(stats.enqueued, 0);
+    assert_eq!(stats.skipped_status, 2);
+    assert_eq!(pending_across_registries(&ctx.db).await, 0);
 }
 
 /// Create a uniquely-named temp directory for an orchestrator test.
