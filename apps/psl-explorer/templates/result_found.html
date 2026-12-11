@@ -1,0 +1,29 @@
+{# HTMX fragment for a successful extraction (no layout). The data-status /
+   data-suffix attributes are read by the Alpine component to record the
+   Summary history entry. #}
+<div class="psl_result" data-status="ok" data-suffix="{{ public_suffix }}">
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
+            <tr><td class="data_key">Normalized (A-labels)</td><td class="wrap_value mono_text">{{ normalized }}</td></tr>
+            <tr><td class="data_key">Public suffix (eTLD)</td><td class="wrap_value mono_text">{{ public_suffix }}</td></tr>
+            <tr>
+                <td class="data_key">Registrable domain (eTLD+1)</td>
+                <td class="wrap_value mono_text">
+                    {%- if let Some(reg) = registrable_domain -%}
+                    {{ reg }}
+                    {%- else -%}
+                    <span class="info_text">none — the name is itself a public suffix</span>
+                    {%- endif -%}
+                </td>
+            </tr>
+            <tr><td class="data_key">Matched rule</td><td class="wrap_value mono_text">{{ matched_entry }}</td></tr>
+            <tr><td class="data_key">Rule type</td><td class="info_text">{{ kind_label }}</td></tr>
+            {%- if let Some((version, commit)) = provenance %}
+            <tr><td class="data_key">PSL version</td><td class="wrap_value mono_text">{{ version }}</td></tr>
+            <tr><td class="data_key">PSL commit</td><td class="wrap_value mono_text">{{ commit }}</td></tr>
+            {%- endif %}
+        </tbody>
+    </table>
+    <p class="info_text">{{ explanation }}</p>
+</div>

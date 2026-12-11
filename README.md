@@ -23,10 +23,11 @@ libraries and fonts are vendored into git; the wasm modules are built by
 ```
 rcode3-tools/
 ├── apps/
-│   ├── rcode3-gateway/     # the default runnable service: merges the three apps
+│   ├── rcode3-gateway/     # the default runnable service: merges the apps
 │   ├── rcode3-tools/       # combined home / landing app (mounted at /)
 │   ├── rdap-explorer/      # RDAP explorer app
-│   └── dns-explorer/       # DNS (DNS-over-HTTPS) explorer app
+│   ├── dns-explorer/       # DNS (DNS-over-HTTPS) explorer app
+│   └── psl-explorer/       # PSL Extractor app (server-side, Postgres-backed)
 ├── crates/
 │   ├── ui-components/      # design system: askama components + global CSS + themes
 │   │   ├── css/            # fonts.css, rcode3.css, app.css
@@ -63,13 +64,17 @@ explorer's `Router` and merges them under a single listener:
    rcode3-gateway (axum)        public RDAP          DNS-over-HTTPS
    ├── /                rcode3-tools (home)   endpoints     servers
    ├── /rdap-explorer   rdap-explorer
-   └── /dns-explorer    dns-explorer
+   ├── /dns-explorer    dns-explorer
+   └── /psl-explorer    psl-explorer ──(server-side)──▶ Postgres psl_entries
 ```
 
 Each explorer is also a standalone binary (`cargo run -p <app>`) exposing the same
 routes under its own `BASE_PATH`; the gateway simply nests them. The gateway
 awaits the rdap-explorer IANA warm-up before binding, so the first request is
-answered with a populated server list.
+answered with a populated server list. The psl-explorer is always mounted (it
+resolves against `psl_entries`); when no usable `DATABASE_URL` is configured it
+renders a "not configured" page instead of a 404, and the rest of the gateway
+runs fine without a database.
 
 Conventions: full pages live at `/…`, HTMX fragment responses under `/api/…`.
 Requests are logged with `tower-http`'s `TraceLayer`; all logging goes through
@@ -116,6 +121,21 @@ over **DNS-over-HTTPS**: the DoH-server dropdown lists a fixed set of providers
 (Cloudflare, ControlD, CleanBrowsing, DNS.SB, joindns4.eu, Google) plus a
 **Custom** free-text endpoint. Responses carry CORS headers configurable via
 `CORS_*`. Standalone default port is `3000`.
+
+### apps/psl-explorer
+
+The PSL Extractor. Same route shape as the other explorers (`GET /`,
+`GET /api/extract?name=…`, `POST /api/settings`, `GET /base.css`,
+`GET /static/*`), but resolution runs **server-side**: the app calls
+`db::psl::resolve` against the `psl_entries` table (populated daily by the
+`psl-extract` task) and swaps an HTMX result fragment into the Results
+panel — the public suffix (eTLD), the registrable domain (eTLD+1), the
+verbatim matched rule, its type (plain / wildcard / exception), a
+plain-language explanation, and the list's version/commit provenance. The
+Summary history panel stays client-side (Alpine + localStorage), as in the
+other explorers. Requires `DATABASE_URL`; without it the gateway still mounts
+the app but it renders a "not configured" page. See
+[`apps/psl-explorer/README.md`](apps/psl-explorer/README.md).
 
 ### crates/ui-components
 
@@ -291,7 +311,7 @@ Individual apps and other tasks:
 | Recipe | What it does |
 |---|---|
 | `just run` | Gateway (the default service) |
-| `just run-rdap` / `just run-dns` / `just run-tools` | A single explorer app, standalone |
+| `just run-rdap` / `just run-dns` / `just run-psl` / `just run-tools` | A single explorer app, standalone |
 | `just build` | `cargo build --workspace` |
 | `just test` | `cargo test --workspace --features db/testutil` (matches the CI gate) |
 | `just clippy` / `just fmt` / `just fmt-check` | Lint / format |
@@ -319,6 +339,7 @@ use `scripts/build-wasm.sh`.
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
 | `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
+| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer; the gateway always mounts `/psl-explorer`, but without a reachable URL it renders a "not configured" page |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
 knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and

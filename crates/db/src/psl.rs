@@ -253,6 +253,19 @@ pub async fn count(db: &Db) -> Result<i64> {
     Ok(n)
 }
 
+/// The provenance of the stored list: `(list_version, list_commit)`, or `None`
+/// when the table is empty.
+///
+/// Every row carries the same provenance because [`replace_all`] rewrites the
+/// whole table in one transaction, so any single row answers the question.
+pub async fn list_provenance(db: &Db) -> Result<Option<(String, String)>> {
+    let row: Option<(String, String)> =
+        sqlx::query_as("SELECT list_version, list_commit FROM psl_entries LIMIT 1")
+            .fetch_optional(db.pool())
+            .await?;
+    Ok(row)
+}
+
 /// Normalise a domain / suffix to lowercase punycode A-labels.
 ///
 /// Trims surrounding whitespace and a single trailing dot, then runs

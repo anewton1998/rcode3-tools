@@ -54,6 +54,10 @@ run-rdap:
 run-dns:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p dns-explorer
 
+# Run the psl-explorer server (requires DATABASE_URL with a populated psl_entries table).
+run-psl:
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p psl-explorer
+
 # Run the combined rcode3-tools server.
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools

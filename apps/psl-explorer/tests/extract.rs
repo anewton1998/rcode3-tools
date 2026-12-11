@@ -1,0 +1,217 @@
+//! Integration tests for the PSL Extractor's HTMX extract endpoint against a
+//! real Postgres (via `db::testutil`), covering every rule shape (plain,
+//! wildcard, exception), the eTLD-only case, and the input-validation errors.
+//! Run with `cargo test -p psl-explorer` (the dev-dependency enables
+//! `db/testutil`; the workspace gate `just test` covers it too).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use db::psl::{self, NewPslEntry};
+use db::testutil::fresh_db;
+use http_body_util::BodyExt;
+use tower::ServiceExt;
+
+/// Seed the table with one entry per rule shape plus an IDN TLD.
+async fn seed(db: &db::Db) {
+    let lines = ["com", "co.uk", "*.ck", "!www.ck", "рф"];
+    let entries: Vec<NewPslEntry> = lines
+        .iter()
+        .filter_map(|l| NewPslEntry::from_entry(l))
+        .collect();
+    let n = psl::replace_all(db, &entries, "TEST_VERSION", "TEST_COMMIT")
+        .await
+        .expect("replace_all");
+    assert_eq!(n, 5);
+}
+
+/// Issue a GET /api/extract?name=<query> against a fresh router on `db`.
+async fn extract(db: db::Db, query: &str) -> (StatusCode, String) {
+    let app = psl_explorer::router("/", Some(db));
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("name", query)
+        .finish();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/extract?{qs}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn extract_resolves_every_rule_shape() {
+    // GIVEN a table seeded with plain, wildcard, exception, and IDN entries
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // AND a plain multi-label suffix match
+    let (status, body) = extract(ctx.db.clone(), "foo.example.co.uk").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("co.uk"));
+    assert!(body.contains("example.co.uk"));
+    assert!(body.contains("Plain suffix"));
+    assert!(body.contains("TEST_VERSION"));
+    assert!(body.contains("TEST_COMMIT"));
+
+    // AND a wildcard match: `*.ck` makes `a.ck` the suffix of `b.a.ck`
+    let (status, body) = extract(ctx.db.clone(), "b.a.ck").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-suffix=\"a.ck\""));
+    assert!(body.contains("*.ck"));
+    assert!(body.contains("Wildcard"));
+
+    // AND an exception overriding the wildcard
+    let (status, body) = extract(ctx.db.clone(), "www.ck").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-suffix=\"ck\""));
+    assert!(body.contains("!www.ck"));
+    assert!(body.contains("Exception"));
+
+    // AND a Unicode query normalized to A-labels
+    let (status, body) = extract(ctx.db.clone(), "test.рф").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("xn--p1ai"));
+    assert!(body.contains("test.xn--p1ai"));
+
+    // AND a name that IS the public suffix: no registrable domain
+    let (status, body) = extract(ctx.db.clone(), "com").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("none — the name is itself a public suffix"));
+}
+
+#[tokio::test]
+async fn extract_reports_user_level_failures_as_error_fragments() {
+    // GIVEN a seeded table
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN the name is outside the list
+    let (status, body) = extract(ctx.db.clone(), "example.unknown").await;
+    // THEN it is a 200 error fragment (so the swap always shows something)
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"error\""));
+    assert!(body.contains("No public suffix found"));
+
+    // AND an empty name is rejected with a clear message
+    let (status, body) = extract(ctx.db.clone(), "").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Enter a domain name"));
+
+    // AND an overlong name is rejected
+    let long = format!("{}.com", "a".repeat(250));
+    let (status, body) = extract(ctx.db.clone(), &long).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("too long"));
+
+    // AND a non-domain is rejected as invalid IDNA
+    let (status, body) = extract(ctx.db.clone(), "not a domain!!").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("not a valid domain"));
+}
+
+#[tokio::test]
+async fn extract_always_returns_a_fragment_even_for_weird_query_strings() {
+    // GIVEN a seeded table
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN the query string carries a raw percent-escape (serde_urlencoded
+    // passes it through literally; the handler's defensive
+    // `Result<Query<_>, QueryRejection>` signature guarantees that even a
+    // future extractor rejection renders a fragment rather than a bare 400)
+    let app = psl_explorer::router("/", Some(ctx.db));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/extract?name=%zz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // THEN the response is a 200 error fragment (never a bare text/plain 4xx)
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("data-status=\"error\""));
+    assert!(body.contains("error_text"));
+}
+
+#[tokio::test]
+async fn explorer_page_renders() {
+    // GIVEN a router with a connected (empty) database
+    let ctx = fresh_db().await;
+    let app = psl_explorer::router("/", Some(ctx.db));
+
+    // WHEN the explorer page is requested
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+
+    // THEN the full page renders with the app chrome
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("psl extractor"));
+    assert!(html.contains("id=\"extract-btn\""));
+    assert!(html.contains("id=\"psl-results\""));
+    assert!(html.contains("No queries yet."));
+}
+
+#[tokio::test]
+async fn unconfigured_router_renders_a_not_configured_page() {
+    // GIVEN a router with no database handle
+    let app = psl_explorer::router("/psl-explorer", None);
+
+    // WHEN the explorer page is requested
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/psl-explorer")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // THEN it renders the "not configured" page rather than a 404
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("Not configured"));
+    assert!(html.contains("DATABASE_URL"));
+}
+
+#[tokio::test]
+async fn unconfigured_extract_reports_a_not_configured_fragment() {
+    // GIVEN a router with no database handle
+    let app = psl_explorer::router("/", None);
+
+    // WHEN a lookup is requested
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/extract?name=example.com")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // THEN it is a 200 error fragment explaining the missing configuration
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let html = String::from_utf8_lossy(&body);
+    assert!(html.contains("data-status=\"error\""));
+    assert!(html.contains("not configured"));
+    assert!(html.contains("DATABASE_URL"));
+}

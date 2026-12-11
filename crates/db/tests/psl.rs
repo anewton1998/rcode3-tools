@@ -350,3 +350,30 @@ async fn coverage_filter_keeps_wildcard_and_exception_together() {
             .unwrap()
     );
 }
+
+#[tokio::test]
+async fn list_provenance_reports_the_stored_list_origin() {
+    // GIVEN a table loaded with a known provenance
+    let (ctx, _) = load(&["com"]).await;
+    // WHEN the provenance is read
+    let prov = psl::list_provenance(&ctx.db)
+        .await
+        .expect("list_provenance");
+    // THEN it is the version/commit passed to replace_all
+    assert_eq!(
+        prov,
+        Some(("TEST_VERSION".to_string(), "TEST_COMMIT".to_string()))
+    );
+}
+
+#[tokio::test]
+async fn list_provenance_is_none_for_an_empty_table() {
+    // GIVEN an empty psl_entries table
+    let ctx = fresh_db().await;
+    // WHEN the provenance is read
+    let prov = psl::list_provenance(&ctx.db)
+        .await
+        .expect("list_provenance");
+    // THEN there is nothing to report
+    assert_eq!(prov, None);
+}

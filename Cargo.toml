@@ -21,6 +21,7 @@ members = [
     "crates/db",
     "apps/rdap-explorer",
     "apps/dns-explorer",
+    "apps/psl-explorer",
     "apps/rcode3-tools",
     "apps/rcode3-gateway",
 ]
