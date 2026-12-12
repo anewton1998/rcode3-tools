@@ -15,17 +15,16 @@ async fn main() {
         Err(_) => 8080,
     };
 
-    // Awaited before binding so the rdap-explorer IANA warm-up completes
-    // before the gateway starts answering requests.
-    let rdap = rdap_explorer::router("/rdap-explorer").await;
-
-    // The PSL Extractor resolves against Postgres; the rest of the gateway does
-    // not need it. The router is always mounted so the app-switcher link
-    // resolves — without a usable DATABASE_URL it renders a "not configured"
-    // page instead of a 404.
+    // The PSL Extractor and the rdap-explorer's eTLD+1 suggestion both
+    // resolve against Postgres; the rest of the gateway does not need it. The
+    // routers are always mounted so the app-switcher links resolve — without a
+    // usable DATABASE_URL the psl-explorer reports "not configured" and the
+    // rdap-explorer simply offers no suggestions.
     let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
-    let psl_db = if db_url.trim().is_empty() {
-        tracing::warn!("DATABASE_URL unset: psl-explorer will report 'not configured'");
+    let shared_db = if db_url.trim().is_empty() {
+        tracing::warn!(
+            "DATABASE_URL unset: psl-explorer reports 'not configured', rdap eTLD+1 suggestions disabled"
+        );
         None
     } else {
         let config = db::DbConfig {
@@ -34,20 +33,24 @@ async fn main() {
         };
         match db::Db::connect(&config).await {
             Ok(database) => {
-                tracing::info!("psl-explorer connected to Postgres");
+                tracing::info!("connected to Postgres (psl-explorer + rdap eTLD+1 suggestions)");
                 Some(database)
             }
             Err(e) => {
-                tracing::warn!(%e, "DATABASE_URL set but unreachable: psl-explorer will report 'not configured'");
+                tracing::warn!(%e, "DATABASE_URL set but unreachable: psl-explorer reports 'not configured', rdap eTLD+1 suggestions disabled");
                 None
             }
         }
     };
 
+    // Awaited before binding so the rdap-explorer IANA warm-up completes
+    // before the gateway starts answering requests.
+    let rdap = rdap_explorer::router("/rdap-explorer", shared_db.clone()).await;
+
     let app = rcode3_tools::router("/")
         .merge(rdap)
         .merge(dns_explorer::router("/dns-explorer"))
-        .merge(psl_explorer::router("/psl-explorer", psl_db));
+        .merge(psl_explorer::router("/psl-explorer", shared_db));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

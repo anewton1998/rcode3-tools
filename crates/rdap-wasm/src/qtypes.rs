@@ -323,6 +323,19 @@ pub fn query_type_from_code(code: &str, value: &str) -> Result<QueryType, RdapCl
     build(variant, value)
 }
 
+/// Whether a query (dropdown `code` + raw `value`) resolves to a domain-name
+/// lookup — a plain [`QueryType::Domain`] or an A-label (punycode) domain.
+///
+/// Used to decide when a 404 should offer a registrable-domain (eTLD+1)
+/// suggestion. Anything that isn't a domain name (IPs, ASNs, entities, help,
+/// searches) — or that fails to build — returns `false`.
+pub fn is_domain_query(code: &str, value: &str) -> bool {
+    matches!(
+        query_type_from_code(code, value),
+        Ok(QueryType::Domain(_)) | Ok(QueryType::ALabel(_))
+    )
+}
+
 /// Builds an rDNS query from `value`, auto-detecting the address family.
 ///
 /// `v4`/`v6` are the same-scope reverse-DNS constructors (e.g. `rdns_ipv4`
@@ -502,6 +515,24 @@ mod tests {
         assert!(matches!(q, QueryType::Domain(_)));
         let q = query_type_from_code("", "192.0.2.1").unwrap();
         assert!(matches!(q, QueryType::IpV4Addr(_)));
+    }
+
+    #[test]
+    fn is_domain_query_matches_domain_and_alabel_only() {
+        // GIVEN auto-detect over a domain name → a domain query
+        assert!(is_domain_query("auto", "www.foobar.com"));
+        // AND explicit domain / a-label codes
+        assert!(is_domain_query("domain", "example.com"));
+        assert!(is_domain_query("alabel", "xn--e1aybc.xn--p1ai"));
+        // AND non-domain queries are excluded
+        assert!(!is_domain_query("auto", "192.0.2.1"));
+        assert!(!is_domain_query("auto", "as20144"));
+        assert!(!is_domain_query("ip_v4_addr", "192.0.2.1"));
+        assert!(!is_domain_query("nameserver", "ns.example.com"));
+        assert!(!is_domain_query("entity", "HANDLE-1"));
+        assert!(!is_domain_query("help", ""));
+        // AND a value that fails to build is not a domain query
+        assert!(!is_domain_query("no_such_type", "x"));
     }
 
     #[test]

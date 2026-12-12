@@ -266,6 +266,16 @@ pub async fn list_provenance(db: &Db) -> Result<Option<(String, String)>> {
     Ok(row)
 }
 
+/// Normalise a queried domain name to lowercase punycode A-labels.
+///
+/// The same normalisation [`resolve`] applies internally (trim, one trailing
+/// dot, `idna::domain_to_ascii`), exposed so a caller can compare a resolved
+/// registrable domain against the queried name on identical forms. `None` for
+/// an empty or un-normalisable value.
+pub fn normalize_name(input: &str) -> Option<String> {
+    normalize_ascii(input)
+}
+
 /// Normalise a domain / suffix to lowercase punycode A-labels.
 ///
 /// Trims surrounding whitespace and a single trailing dot, then runs
@@ -611,6 +621,19 @@ mod tests {
         );
         // AND the leftover empty label makes the name unmatchable.
         assert!(reversed_labels("example.com.").is_none());
+    }
+
+    #[test]
+    fn normalize_name_matches_resolve_normalisation() {
+        // GIVEN a name with whitespace, a trailing dot, and Unicode
+        // THEN normalize_name produces the same A-label form the resolver uses
+        assert_eq!(
+            normalize_name("  Example.COM. ").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(normalize_name("test.рф").as_deref(), Some("test.xn--p1ai"));
+        // AND empty / un-normalisable input yields None
+        assert_eq!(normalize_name("   "), None);
     }
 
     #[test]

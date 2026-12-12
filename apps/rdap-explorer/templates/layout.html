@@ -30,6 +30,9 @@
     {% if !exts_list.is_empty() %}
     <meta name="rdap-exts-list" content="{{ exts_list }}">
     {% endif %}
+    {# The mount base, so the client can build same-origin API URLs (e.g. the
+       eTLD+1 suggestion endpoint) under any mount point. #}
+    <meta name="rdap-api-base" content="{{ base }}">
 </head>
 <body>
     {% block content %}{% endblock %}

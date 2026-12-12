@@ -73,8 +73,10 @@ routes under its own `BASE_PATH`; the gateway simply nests them. The gateway
 awaits the rdap-explorer IANA warm-up before binding, so the first request is
 answered with a populated server list. The psl-explorer is always mounted (it
 resolves against `psl_entries`); when no usable `DATABASE_URL` is configured it
-renders a "not configured" page instead of a 404, and the rest of the gateway
-runs fine without a database.
+renders a "not configured" page instead of a 404. The rdap-explorer shares the
+same database handle for its eTLD+1 suggestion endpoint, and likewise degrades
+gracefully (no suggestions) without one. The rest of the gateway runs fine
+without a database.
 
 Conventions: full pages live at `/…`, HTMX fragment responses under `/api/…`.
 Requests are logged with `tower-http`'s `TraceLayer`; all logging goes through
@@ -104,6 +106,7 @@ The RDAP explorer. Routes:
 | Route | Purpose |
 |---|---|
 | `GET /` | Explorer page (askama `explorer.html`) |
+| `GET /api/etld1?name=…` | JSON eTLD+1 suggestion for a 404'd domain query (see below) |
 | `POST /api/settings` | HTMX fragment endpoint (`status.html`, no layout) |
 | `GET /base.css` | The global stylesheet |
 | `GET /static/*` | Static assets (vendor JS, fonts, wasm) |
@@ -112,6 +115,20 @@ The base-URL dropdown offers a fixed set of bootstrap redirectors plus an
 **"IANA Registered"** group fetched at startup (bounded by
 `IANA_STARTUP_TIMEOUT_SECS`, default 10s) and kept fresh in the background; if
 IANA is unreachable the server still starts with the static options.
+
+**eTLD+1 suggestion.** When a domain-name query (plain or punycode A-label)
+returns **404**, the Results panel offers a one-click re-query of the
+registrable domain (eTLD+1) — but only when that name's public suffix is
+RDAP-covered. The lookup itself runs in the browser (wasm), so on a 404 the
+client calls `GET /api/etld1?name=…`, which resolves the name against the
+RDAP-covered `psl_entries` (`db::psl::resolve` with `RdapScope::RdapOnly`)
+and returns `{query, etld, registrable, suggest}`. `suggest` is set only when
+a registrable domain exists and differs from the queried name (querying the
+registrable domain itself is a no-op). The endpoint always answers 200 — a
+`null` `suggest` means "show nothing", so a missing database, an out-of-scope
+name, or a resolve failure never surfaces as an error. This is the only part
+of the explorer that needs Postgres; without a usable `DATABASE_URL` the
+explorer works unchanged and simply offers no suggestion.
 
 ### apps/dns-explorer
 
@@ -192,7 +209,10 @@ Exports (on `RdapClient` unless noted):
 - `rdap_explorer(query, queryType?) → Promise<object>` — full parsed RDAP response
 - `rdap_explorer_html(query, …) → Promise<string>` — HTML fragment produced by the
   client-side rendering logic
-- `rdapExplorerWithTree(query, …)` — the response plus a parsed tree for display
+- `rdapExplorerWithTree(query, …)` — the response plus a parsed tree for display;
+  the result also carries the HTTP `status` and an `is_domain` flag (the query
+  resolved to a domain / A-label lookup), which the page uses to drive the
+  eTLD+1 suggestion on a 404
 - `setBootstrapUrl(url)` / `getBootstrapUrl()`
 - `setExtsList(spec)` / `getExtsList()` — the RDAP `exts_list` media-type parameter
 - `queryTypeGroups()` — the query-type dropdown groups
@@ -339,7 +359,7 @@ use `scripts/build-wasm.sh`.
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
 | `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
-| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer; the gateway always mounts `/psl-explorer`, but without a reachable URL it renders a "not configured" page |
+| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer and the rdap-explorer's eTLD+1 suggestion; the gateway always mounts `/psl-explorer`, but without a reachable URL it renders a "not configured" page and the rdap-explorer offers no suggestions |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
 knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and

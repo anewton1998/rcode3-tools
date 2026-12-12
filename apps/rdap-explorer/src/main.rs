@@ -16,7 +16,28 @@ async fn main() {
     };
     let base = std::env::var("BASE_PATH").unwrap_or_else(|_| "/".to_string());
 
-    let app = rdap_explorer::router(&base).await;
+    // The eTLD+1 suggestion resolves against Postgres; the rest of the
+    // explorer does not need it. A missing or unreachable DATABASE_URL simply
+    // disables suggestions rather than failing startup.
+    let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
+    let db = if db_url.trim().is_empty() {
+        tracing::info!("DATABASE_URL unset: eTLD+1 suggestions disabled");
+        None
+    } else {
+        let config = db::DbConfig {
+            url: db_url,
+            ..db::DbConfig::default()
+        };
+        match db::Db::connect(&config).await {
+            Ok(database) => Some(database),
+            Err(e) => {
+                tracing::warn!(%e, "DATABASE_URL set but unreachable: eTLD+1 suggestions disabled");
+                None
+            }
+        }
+    };
+
+    let app = rdap_explorer::router(&base, db).await;
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

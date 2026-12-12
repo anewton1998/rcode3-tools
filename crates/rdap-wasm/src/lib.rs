@@ -283,6 +283,11 @@ struct LookupResult {
     /// A short human-readable error for the red line in the input panel and
     /// the history entry; empty for a normal (200) response.
     error: String,
+    /// The main response's HTTP status code (e.g. 200, 404).
+    status: u16,
+    /// Whether the resolved query type is a domain-name lookup (Domain or
+    /// A-label). Drives the registrable-domain (eTLD+1) suggestion on a 404.
+    is_domain: bool,
     /// Downloadable RPSL text (main response + followed referrals).
     rpsl: String,
     /// Downloadable JSON: a single RDAP object, or an array when the query
@@ -343,6 +348,8 @@ pub async fn rdap_explorer_with_tree(
                 tree,
                 host: data.http_data.host().to_string(),
                 error,
+                status: data.http_data.status_code,
+                is_domain: qtypes::is_domain_query(code, query),
                 rpsl,
                 json,
             }
@@ -359,6 +366,8 @@ pub async fn rdap_explorer_with_tree(
                 tree: String::new(),
                 host: http.host().to_string(),
                 error: format!("No information returned (HTTP {status})"),
+                status,
+                is_domain: qtypes::is_domain_query(code, query),
                 rpsl: String::new(),
                 json: String::new(),
             }

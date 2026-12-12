@@ -106,6 +106,13 @@
             // The authority host of the current result; used for download
             // file names when the query carries no value (server help).
             responseHost: '',
+            // The mount base for same-origin API calls (from the meta tag).
+            apiBase: (document.querySelector('meta[name="rdap-api-base"]') || {}).content || '',
+            // The registrable-domain (eTLD+1) suggestion shown when a domain
+            // query 404s and its eTLD is RDAP-covered; empty when there is
+            // nothing to suggest.
+            suggestion: '',
+            suggestEtld: '',
             history: [],    // newest first
             activeId: null, // entry currently shown in Results
 
@@ -215,6 +222,8 @@
                 window.scrollTo({ top: 0, behavior: 'smooth' });
                 this.busy = true;
                 this.error = '';
+                this.suggestion = '';
+                this.suggestEtld = '';
                 const entry = {
                     id: Date.now() * 1000 + (seq++ % 1000),
                     // A server help query carries no value; record it
@@ -250,6 +259,9 @@
                         entry.status = 'error';
                         entry.error = r.error.slice(0, ERROR_MAX);
                     }
+                    // A domain query that 404s may have extra labels above the
+                    // registrable domain; offer to re-query that instead.
+                    await this.maybeSuggest(q, r);
                 } catch (e) {
                     // Transport-level failure: no HTTP response to render.
                     entry.status = 'error';
@@ -263,6 +275,48 @@
                 this.record(entry);
                 this.persistBaseUrl();
                 this.busy = false;
+            },
+
+            // When a domain-name query returned 404, ask the server for the
+            // registrable domain (eTLD+1) to suggest — only meaningful when
+            // the eTLD is RDAP-covered. Best-effort: any failure (no DB, no
+            // match, network error) simply leaves no suggestion.
+            async maybeSuggest(q, r) {
+                this.suggestion = '';
+                this.suggestEtld = '';
+                if (!r || !r.is_domain || r.status !== 404) return;
+                try {
+                    const url = `${this.apiBase}/api/etld1?name=${encodeURIComponent(q)}`;
+                    const resp = await fetch(url);
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    if (data && data.suggest) {
+                        this.suggestion = data.suggest;
+                        this.suggestEtld = data.etld || '';
+                    }
+                } catch (_) {
+                    // No suggestion is always an acceptable outcome.
+                }
+            },
+
+            // Re-run the lookup as a domain query on the suggested registrable
+            // domain.
+            async querySuggestion() {
+                if (this.busy || !this.suggestion) return;
+                this.query = this.suggestion;
+                this.queryType = 'domain';
+                await this.lookup();
+            },
+
+            // A shareable link for the suggestion (a domain query on the
+            // registrable domain, on the current base).
+            suggestionShareUrl() {
+                return this.shareUrl({
+                    query: this.suggestion,
+                    queryType: 'domain',
+                    base: this.baseUrlChoice,
+                    baseCustom: this.baseUrlCustom,
+                });
             },
 
             // Prepend as newest; dedup so a re-query moves the matching entry
@@ -536,6 +590,18 @@
             <section class="panel panel_results">
                 <h2 class="panel_title">Results</h2>
                 <div x-html="result" @click="onFormatClick($event)"></div>
+                {# Shown when a domain query 404s but its eTLD is RDAP-covered:
+                   a one-click re-query of the registrable domain (eTLD+1). #}
+                <div class="etld_suggestion" x-show="suggestion">
+                    <p class="info_text">
+                        This name isn't registered as queried, but its public
+                        suffix <code class="mono_text" x-text="suggestEtld"></code>
+                        is RDAP-covered. Query the registrable domain instead:
+                        <a class="example_link" :href="suggestionShareUrl()"
+                           @click.prevent="querySuggestion()"
+                           x-text="suggestion"></a>
+                    </p>
+                </div>
             </section>
 
             <aside class="panel panel_summary">
