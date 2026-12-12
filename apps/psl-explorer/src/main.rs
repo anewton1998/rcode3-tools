@@ -17,6 +17,9 @@ async fn main() {
         Err(_) => 3000,
     };
     let base = std::env::var("BASE_PATH").unwrap_or_else(|_| "/".to_string());
+    // Where the RDAP Explorer is mounted, for the inline "( RDAP )" links.
+    let rdap_base =
+        std::env::var("RDAP_EXPLORER_BASE").unwrap_or_else(|_| "/rdap-explorer".to_string());
 
     // The extractor's whole job is the database query, so it fails without a
     // connection string rather than silently answering nothing.
@@ -37,7 +40,7 @@ async fn main() {
         }
     };
 
-    let app = psl_explorer::router(&base, Some(db));
+    let app = psl_explorer::router(&base, Some(db), &rdap_base);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

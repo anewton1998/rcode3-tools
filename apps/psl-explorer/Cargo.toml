@@ -12,6 +12,8 @@ askama.workspace = true
 axum.workspace = true
 db = { path = "../../crates/db" }
 dotenvy.workspace = true
+# Builds the inline RDAP Explorer links (percent-encodes the query value).
+form_urlencoded = "1"
 # Input pre-validation: distinguish "invalid domain name" from "no public
 # suffix found" before calling `psl::resolve` (which returns None for both).
 idna = "1"
@@ -26,6 +28,5 @@ ui-components = { path = "../../crates/ui-components" }
 # Integration tests drive the router with one-shot requests and reuse the
 # testcontainers-backed `fresh_db()`.
 db = { path = "../../crates/db", features = ["testutil"] }
-form_urlencoded = "1"
 http-body-util = "0.1"
 tower = { version = "0.5", features = ["util"] }

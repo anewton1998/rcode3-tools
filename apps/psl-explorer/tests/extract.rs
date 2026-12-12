@@ -26,7 +26,7 @@ async fn seed(db: &db::Db) {
 
 /// Issue a GET /api/extract?name=<query> against a fresh router on `db`.
 async fn extract(db: db::Db, query: &str) -> (StatusCode, String) {
-    let app = psl_explorer::router("/", Some(db));
+    let app = psl_explorer::router("/", Some(db), "/rdap-explorer");
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("name", query)
         .finish();
@@ -126,7 +126,7 @@ async fn extract_always_returns_a_fragment_even_for_weird_query_strings() {
     // passes it through literally; the handler's defensive
     // `Result<Query<_>, QueryRejection>` signature guarantees that even a
     // future extractor rejection renders a fragment rather than a bare 400)
-    let app = psl_explorer::router("/", Some(ctx.db));
+    let app = psl_explorer::router("/", Some(ctx.db), "/rdap-explorer");
     let resp = app
         .oneshot(
             Request::builder()
@@ -149,7 +149,7 @@ async fn extract_always_returns_a_fragment_even_for_weird_query_strings() {
 async fn explorer_page_renders() {
     // GIVEN a router with a connected (empty) database
     let ctx = fresh_db().await;
-    let app = psl_explorer::router("/", Some(ctx.db));
+    let app = psl_explorer::router("/", Some(ctx.db), "/rdap-explorer");
 
     // WHEN the explorer page is requested
     let resp = app
@@ -170,7 +170,7 @@ async fn explorer_page_renders() {
 #[tokio::test]
 async fn unconfigured_router_renders_a_not_configured_page() {
     // GIVEN a router with no database handle
-    let app = psl_explorer::router("/psl-explorer", None);
+    let app = psl_explorer::router("/psl-explorer", None, "/rdap-explorer");
 
     // WHEN the explorer page is requested
     let resp = app
@@ -194,7 +194,7 @@ async fn unconfigured_router_renders_a_not_configured_page() {
 #[tokio::test]
 async fn unconfigured_extract_reports_a_not_configured_fragment() {
     // GIVEN a router with no database handle
-    let app = psl_explorer::router("/", None);
+    let app = psl_explorer::router("/", None, "/rdap-explorer");
 
     // WHEN a lookup is requested
     let resp = app
@@ -214,4 +214,68 @@ async fn unconfigured_extract_reports_a_not_configured_fragment() {
     assert!(html.contains("data-status=\"error\""));
     assert!(html.contains("not configured"));
     assert!(html.contains("DATABASE_URL"));
+}
+
+#[tokio::test]
+async fn extract_renders_rdap_links_for_suffix_and_registrable() {
+    // GIVEN a seeded table
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN a name with both a suffix and a registrable domain is resolved
+    let (_status, body) = extract(ctx.db.clone(), "foo.example.co.uk").await;
+
+    // THEN the suffix link uses the BARE suffix (no leading dot) so the
+    // bootstrap sends it to IANA's TLD record rather than the registry.
+    // (askama escapes the `&` separator to `&#38;`, which the browser
+    // decodes back to `&` when following the link.)
+    assert!(body.contains("href=\"/rdap-explorer?query=co.uk&#38;type=domain\""));
+    assert!(!body.contains("query=.co.uk"));
+    // AND the registrable link points at the registrable domain
+    assert!(body.contains("href=\"/rdap-explorer?query=example.co.uk&#38;type=domain\""));
+    // AND both carry the rdap_query_link class
+    assert_eq!(body.matches("class=\"rdap_query_link\"").count(), 2);
+}
+
+#[tokio::test]
+async fn extract_suffix_only_query_renders_only_the_suffix_rdap_link() {
+    // GIVEN a seeded table
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN the queried name is itself the public suffix (no registrable domain)
+    let (_status, body) = extract(ctx.db.clone(), "com").await;
+
+    // THEN the suffix link is present but there is no registrable RDAP link
+    assert!(body.contains("href=\"/rdap-explorer?query=com&#38;type=domain\""));
+    assert_eq!(body.matches("class=\"rdap_query_link\"").count(), 1);
+    assert!(body.contains("none — the name is itself a public suffix"));
+}
+
+#[tokio::test]
+async fn extract_rdap_links_honour_a_custom_rdap_base() {
+    // GIVEN a router mounted with a non-default RDAP base
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+    let app = psl_explorer::router("/", Some(ctx.db), "/my-rdap");
+
+    // WHEN a lookup is requested
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("name", "example.co.uk")
+        .finish();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/extract?{qs}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // THEN both links are built against the custom base
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("href=\"/my-rdap?query=co.uk&#38;type=domain\""));
+    assert!(body.contains("href=\"/my-rdap?query=example.co.uk&#38;type=domain\""));
 }

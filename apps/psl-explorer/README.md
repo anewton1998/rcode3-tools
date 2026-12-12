@@ -51,6 +51,24 @@ plus a one-line plain-language explanation of how the rule produced the
 suffix (e.g. "Wildcard rule: `*.ck` makes any single label under `ck` a
 public suffix…").
 
+### Inline RDAP links
+
+The **Public suffix** and **Registrable domain** rows each carry a
+`( RDAP )` link that opens the RDAP Explorer (same tab) and auto-runs a
+domain query on that value (`{rdap_base}?query=…&type=domain`).
+
+- The **registrable** link queries the registrable domain (e.g.
+  `example.co.uk`) → the registry's domain record.
+- The **public-suffix** link queries the **bare** suffix (e.g. `co.uk`,
+  *no leading dot*). The bootstrap server's "bare TLD" rule sends a
+  single-label query to IANA's TLD record; a leading dot would instead
+  route it to the registry and 404, so the dot is deliberately omitted.
+
+When the queried name *is* the public suffix (no registrable domain), only
+the suffix link renders. The RDAP base is configurable via
+`RDAP_EXPLORER_BASE` (default `/rdap-explorer`); the gateway passes the
+same base it mounts the RDAP Explorer at, so the two can't drift.
+
 User-level failures (empty input, invalid domain, no suffix found) render as
 a 200 error fragment so the browser always swaps something in; only a
 database failure returns 5xx. The fragment root carries

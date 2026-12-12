@@ -1,3 +1,7 @@
+/// Mount base shared by the RDAP Explorer and the PSL Extractor's inline
+/// RDAP links, so the two can never drift apart.
+const RDAP_EXPLORER_BASE: &str = "/rdap-explorer";
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -45,12 +49,16 @@ async fn main() {
 
     // Awaited before binding so the rdap-explorer IANA warm-up completes
     // before the gateway starts answering requests.
-    let rdap = rdap_explorer::router("/rdap-explorer", shared_db.clone()).await;
+    let rdap = rdap_explorer::router(RDAP_EXPLORER_BASE, shared_db.clone()).await;
 
     let app = rcode3_tools::router("/")
         .merge(rdap)
         .merge(dns_explorer::router("/dns-explorer"))
-        .merge(psl_explorer::router("/psl-explorer", shared_db));
+        .merge(psl_explorer::router(
+            "/psl-explorer",
+            shared_db,
+            RDAP_EXPLORER_BASE,
+        ));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

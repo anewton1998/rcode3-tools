@@ -360,6 +360,7 @@ use `scripts/build-wasm.sh`.
 | `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
 | `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer and the rdap-explorer's eTLD+1 suggestion; the gateway always mounts `/psl-explorer`, but without a reachable URL it renders a "not configured" page and the rdap-explorer offers no suggestions |
+| `RDAP_EXPLORER_BASE` | `/rdap-explorer` | Same-origin mount base the psl-explorer's inline `( RDAP )` links point at (not a full URL); the gateway passes the same base it mounts the RDAP Explorer at so they can't drift |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
 knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and

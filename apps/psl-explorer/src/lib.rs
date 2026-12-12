@@ -28,7 +28,8 @@ use db::psl::{self, PslEntryKind, PslScope, RdapScope};
 /// RFC 1035 max domain name length.
 const NAME_MAX: usize = 253;
 
-/// Shared request state: the mount base plus the optional database handle.
+/// Shared request state: the mount base, the optional database handle, and the
+/// RDAP Explorer's mount base used to build the inline RDAP links.
 ///
 /// The handle is `None` when the gateway started without a usable
 /// `DATABASE_URL`. The router is still mounted in that case so the app-switcher
@@ -37,6 +38,7 @@ const NAME_MAX: usize = 253;
 struct AppState {
     base: String,
     db: Option<Db>,
+    rdap_base: String,
 }
 
 #[derive(Template)]
@@ -66,6 +68,8 @@ struct ResultFound {
     normalized: String,
     public_suffix: String,
     registrable_domain: Option<String>,
+    rdap_suffix_href: String,
+    rdap_registrable_href: Option<String>,
     matched_entry: String,
     kind_label: &'static str,
     explanation: String,
@@ -196,6 +200,19 @@ fn render_error(_: askama::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
+/// Build a same-tab RDAP Explorer link that runs a domain query on `value`.
+///
+/// The RDAP Explorer auto-runs a lookup when opened with a `?query=` param, so
+/// a plain anchor is enough to trigger it. `value` is percent-encoded even
+/// though normalized A-labels are already URL-safe, as a defensive measure.
+fn rdap_href(rdap_base: &str, value: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", value)
+        .append_pair("type", "domain")
+        .finish();
+    format!("{rdap_base}?{query}")
+}
+
 async fn render_explorer(
     State(state): State<AppState>,
 ) -> Result<(HeaderMap, Html<String>), StatusCode> {
@@ -301,11 +318,22 @@ async fn extract(
         None
     });
 
+    // Build the inline RDAP links before moving the scope fields out. The
+    // public-suffix link uses the bare suffix (no leading dot) so the bootstrap
+    // sends it to IANA's TLD record rather than the registry.
+    let rdap_suffix_href = rdap_href(&state.rdap_base, &scope.public_suffix);
+    let rdap_registrable_href = scope
+        .registrable_domain
+        .as_deref()
+        .map(|reg| rdap_href(&state.rdap_base, reg));
+
     let fragment = ResultFound {
         queried,
         normalized,
         public_suffix: scope.public_suffix,
         registrable_domain: scope.registrable_domain,
+        rdap_suffix_href,
+        rdap_registrable_href,
         matched_entry: scope.matched_entry,
         kind_label: kind_label(scope.kind),
         explanation,
@@ -343,15 +371,24 @@ fn normalize_base(base: &str) -> String {
 /// database is configured: the router still mounts (so the app-switcher link
 /// resolves) but renders a "not configured" page and error fragments instead
 /// of performing lookups.
-pub fn router(base: &str, db: Option<Db>) -> Router {
+///
+/// `rdap_base` is the RDAP Explorer's mount base (e.g. `/rdap-explorer`),
+/// used to build the inline "( RDAP )" links on the suffix and registrable
+/// domain. It is normalized the same way as `base`.
+pub fn router(base: &str, db: Option<Db>, rdap_base: &str) -> Router {
     let base = normalize_base(base);
+    let rdap_base = normalize_base(rdap_base);
     let url_base = if base == "/" {
         String::new()
     } else {
         base.clone()
     };
 
-    let state = AppState { base: url_base, db };
+    let state = AppState {
+        base: url_base,
+        db,
+        rdap_base,
+    };
 
     let app = Router::new()
         .route("/", get(render_explorer))
@@ -558,5 +595,34 @@ mod tests {
         assert_eq!(kind_label(PslEntryKind::Normal), "Plain suffix");
         assert_eq!(kind_label(PslEntryKind::Wildcard), "Wildcard");
         assert_eq!(kind_label(PslEntryKind::Exception), "Exception");
+    }
+
+    #[test]
+    fn rdap_href_builds_a_domain_query_link() {
+        // GIVEN a base and a bare suffix value
+        // WHEN the link is built
+        let href = rdap_href("/rdap-explorer", "com");
+        // THEN it is a same-tab domain query with the value and type encoded
+        assert_eq!(href, "/rdap-explorer?query=com&type=domain");
+    }
+
+    #[test]
+    fn rdap_href_percent_encodes_the_value() {
+        // GIVEN a value that needs encoding (a space is defensive here)
+        // WHEN the link is built
+        let href = rdap_href("/rdap-explorer", "a b");
+        // THEN the value is percent-encoded, not left raw
+        assert_eq!(href, "/rdap-explorer?query=a+b&type=domain");
+        assert!(!href.contains(' '));
+    }
+
+    #[test]
+    fn rdap_href_with_root_base_stays_root_relative() {
+        // GIVEN the root base (deliberately not collapsed to an empty string)
+        // WHEN the link is built
+        let href = rdap_href("/", "com");
+        // THEN it stays root-relative rather than a bare "?query=…" that would
+        // resolve against the current path and hit the wrong app
+        assert_eq!(href, "/?query=com&type=domain");
     }
 }
