@@ -102,6 +102,11 @@ owner's block). `STALE_CLAUSE` is shared verbatim by every count/delete. Results
 for a registry with *no* delegations are all stale; callers guard against a
 partial delegation load before deleting (`task_bin::stale::sweep_registries`).
 
+Containment is probed against the byte-decomposed bounds rather than with
+`network >>= addr` — see
+[#byte-decomposed-bounds](#byte-decomposed-bounds) for the encoding and the
+disjointness invariant it rests on.
+
 `begin_stale_purge_tx` bundles the two things a purge must get right:
 
 - **`REPEATABLE READ`** pins one snapshot so the guard counts and the doomed
@@ -244,6 +249,69 @@ sharing the conflict key (a repeated line, or two spellings canonicalising to
 the same `network` / `(registry, asn_start)`) must be deduplicated before the
 `UNNEST`. `keep_last_by_key` keeps the **last** occurrence and preserves input
 order — mirroring the queue's last-write-wins intent.
+
+### Byte-decomposed bounds
+
+`nro_ip_networks` carries `net_start` / `net_end` — the same range as `network`,
+decomposed to big-endian bytes (4 for v4, 16 for v6) and indexed
+`(registry, family, net_start, net_end)` — so the stale purge's containment test
+is a b-tree probe instead of a GiST range walk.
+
+Big-endian is load-bearing: b-tree `bytea` ordering is an unsigned `memcmp`, which
+makes it *exactly* numeric address order including for 128-bit IPv6, where a
+signed `bigint` would sort every top-bit-set address below every one without it.
+`byte_bounds(IpNet)` derives both values and `upsert_ip_networks_tx` computes
+them rather than accepting them, so no writer can drift from the `network` column
+it mirrors.
+
+**The probe is sound only under disjointness.** While `nro_ip_networks` is
+pairwise disjoint within each registry, the network with the largest
+`net_start <= addr` is the only possible container, so one backward index scan
+settles it. Break that and the answer stops being "slow" and becomes "wrong": with
+`10.0.0.0/24` and `10.0.0.3/31` both present, `10.0.0.5` is covered but the
+probe picks the larger-start `/31` and says it is not — and this predicate drives
+`DELETE`s.
+
+`count_overlaps_for_registry_tx` therefore audits it inside the purge's own
+`REPEATABLE READ` snapshot, before any count that uses the probe; a non-zero count
+stands the sweep down (`task_bin::stale::SweepSkipReason::OverlappingDelegations`).
+It compares each row's `net_end` with the next row's `net_start` in index order —
+adjacency suffices, since `end_k < start_{k+1}` for every `k` implies
+`end_i < start_j` for any `i < j`. Per-registry, because that is exactly what the
+probe filters on. The loader also reports a whole-table count after each load
+(`StoreStats::delegation_overlaps`) so a bad feed surfaces early. The audit is
+an index-only scan with no sort: 117 ms for arin's 176k networks, 407 ms for
+the whole table, zero heap fetches.
+
+The GiST indexes stay: `networks_containing` / `asns_for_ip` still serve
+`network >>= $1` for interactive lookups. Only the purge moved off them.
+
+**Measured on the live table** (665,105 delegations, 88,966 arin results,
+128 MB `shared_buffers`):
+
+| | stale count, arin | buffers/probe | index size |
+|---|---|---|---|
+| GiST `network >>= addr` | 24.9 s (2 workers) | 229 | 287 MB |
+| b-tree probe | 1.24 s (1 worker) | 3.2 | 35 MB |
+
+20x on wall clock despite losing the GiST plan's parallelism — the probe is a
+`SubPlan`, which Postgres cannot parallelise, so the single-threaded plan is not
+a regression. The GiST is larger than `shared_buffers`; the b-tree is not.
+
+Correctness was checked the strong way, not by comparing counts: over all 303,977
+distinct `(address, registry)` pairs in `rdap_results`, the probe and the GiST
+named the *same covering network row* in every one. Zero disagreements.
+
+The probe needs no `ANALYZE` to be chosen. Against a copy with zero `pg_stats`
+rows for `net_start`, the planner still picks the backward index-only scan — the
+`ORDER BY … LIMIT 1` wins on avoiding a sort regardless of selectivity guesses.
+
+**Benchmarking trap.** `EXPLAIN` run inside the transaction that built the index
+will *not* use it: it falls back to a seq/bitmap scan marked `Disabled: true`
+and looks catastrophic enough to trip a `statement_timeout`. Commit the DDL and
+plan from a fresh transaction. A "without X it is 1000x slower" comparison is
+worthless if both arms were measured inside that transaction — that is how a
+since-removed `ANALYZE` line acquired a confidently wrong justification.
 
 **Serial guard.** `snapshot_serial` is text. `max_snapshot_serial` casts only
 well-formed integers via a regex admitting only digits and capping width at 18,

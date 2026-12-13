@@ -318,15 +318,32 @@ pub async fn begin_stale_purge_tx(db: &Db) -> Result<Option<Transaction<'static,
 
 /// The staleness predicate, shared verbatim by every count/delete below.
 ///
-/// A result row is **stale** when the delegation table no longer vouches for
-/// it: no `nro_ip_networks` row both *contains* the result's address and
-/// carries the *same* registry. Qualified against the bare table name
-/// (`rdap_results.…`) so the same fragment embeds in both the `SELECT COUNT`
-/// and the `DELETE` forms. See the README for the registry-arm rationale.
-const STALE_CLAUSE: &str = "NOT EXISTS ( \
-     SELECT 1 FROM nro_ip_networks n \
-     WHERE n.registry = rdap_results.registry \
-       AND n.network >>= rdap_results.address)";
+/// A result row is **stale** when no `nro_ip_networks` row both *contains* its
+/// address and carries the *same* registry. Qualified against the bare table
+/// name (`rdap_results.…`) so the fragment embeds in both the `SELECT COUNT`
+/// and the `DELETE` forms; see the README for the registry-arm rationale.
+///
+/// Containment is a b-tree probe on the byte-decomposed bounds. Under the
+/// within-registry disjointness invariant (audited by
+/// [`crate::nro::count_overlaps_for_registry_tx`] before the purge deletes) the
+/// network with the largest `net_start <= addr` is the only possible container,
+/// so `ORDER BY net_start DESC LIMIT 1` collapses the search — a flat
+/// `net_start <= addr AND net_end >= addr` would scan every network starting
+/// below the address.
+///
+/// `substring(inet_send(x) FROM 5)` is `x`'s raw address bytes: the `inet` wire
+/// header is 4 bytes. Pinned by `inet_addr_bytes_matches_the_wire_format`; the
+/// `tests` module below pins the three copies of this clause identical modulo
+/// their qualified columns.
+pub(crate) const STALE_CLAUSE: &str = "NOT EXISTS ( \
+     SELECT 1 FROM LATERAL ( \
+         SELECT n.net_end AS cand_end FROM nro_ip_networks n \
+         WHERE n.registry = rdap_results.registry \
+           AND n.family = family(rdap_results.address) \
+           AND n.net_start <= substring(inet_send(rdap_results.address) FROM 5) \
+         ORDER BY n.net_start DESC LIMIT 1 \
+     ) c \
+     WHERE c.cand_end >= substring(inet_send(rdap_results.address) FROM 5))";
 
 /// Count every stored result for `registry` (stale or not) on any executor.
 async fn count_for_registry_exec<'e, Ex>(exec: Ex, registry: Registry) -> Result<u64>
@@ -429,9 +446,11 @@ pub async fn count_stale_entries_tx(
 /// One statement: the doomed addresses are selected (bounded by `batch`), their
 /// dependent `geofeed_entries` counted against the same snapshot, then the
 /// results are deleted — the cascade removing those entries. Callers loop until
-/// a call returns `(0, 0)`. Must run under the stale-purge advisory lock so a
-/// concurrent purge cannot make a guard read disagree with what this deletes —
-/// see the README.
+/// a call returns `(0, 0)`. Must run under the stale-purge advisory lock, and
+/// only after the disjointness audit
+/// ([`crate::nro::count_overlaps_for_registry_tx`]) has passed in this same
+/// snapshot: the containment predicate is unsound against overlapping
+/// delegations, and it deletes.
 pub async fn delete_stale_results_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,
@@ -479,4 +498,52 @@ pub async fn get_rdap_result(db: &Db, address: IpAddr) -> Result<Option<RdapResu
     .fetch_optional(db.pool())
     .await?;
     Ok(row.map(RdapRow::into_result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::STALE_CLAUSE;
+
+    /// Replace a clause's table-qualified columns with placeholders so copies
+    /// from different modules can be compared as one predicate.
+    fn normalise(clause: &str, table: &str, addr_col: &str) -> String {
+        clause
+            .replace(&format!("{table}.registry"), "@REG")
+            .replace(&format!("{table}.{addr_col}"), "@ADDR")
+    }
+
+    #[test]
+    fn the_three_stale_clauses_are_the_same_predicate() {
+        // GIVEN one predicate written three times, each qualified against its
+        // own table and its own address column
+        let results = normalise(STALE_CLAUSE, "rdap_results", "address");
+        let geofeed = normalise(
+            crate::geofeed_errors::STALE_CLAUSE,
+            "geofeed_errors",
+            "rdap_result_address",
+        );
+        let rdap_err = normalise(
+            crate::rdap_errors::STALE_CLAUSE,
+            "rdap_errors",
+            "rdap_result_address",
+        );
+
+        // THEN they are byte-identical: same probe, same candidate ordering,
+        // same bounds test. A divergence here changes what a purge deletes.
+        assert_eq!(results, geofeed, "results vs geofeed_errors drifted");
+        assert_eq!(results, rdap_err, "results vs rdap_errors drifted");
+    }
+
+    #[test]
+    fn normalisation_replaces_every_qualified_reference() {
+        // The comparison above would pass vacuously if the replace patterns
+        // missed and left table names in place, so pin that they did not.
+        let results = normalise(STALE_CLAUSE, "rdap_results", "address");
+        assert!(results.contains("@ADDR"), "address column not replaced");
+        assert!(results.contains("@REG"), "registry column not replaced");
+        assert!(
+            !results.contains("rdap_results"),
+            "a qualified reference survived normalisation: {results}"
+        );
+    }
 }

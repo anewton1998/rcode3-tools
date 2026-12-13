@@ -626,3 +626,187 @@ async fn the_volume_guard_covers_stale_rdap_errors() {
         "the guard left the rdap error in place"
     );
 }
+
+// ---- the disjointness guard -------------------------------------------------
+
+/// 99 delegated rows + 1 stale row with `entries` cascaded attachments: a
+/// 1% stale share, comfortably inside the default tolerance, so the volume
+/// guard is never what saves the row.
+async fn mostly_fresh_with_one_stale(ctx: &db::testutil::TestDb, stale_addr: IpAddr, entries: u64) {
+    for i in 0..99u8 {
+        let addr: IpAddr = format!("192.0.2.{i}").parse().unwrap();
+        store_result(&ctx.db, addr, Registry::Arin).await;
+    }
+    store_result(&ctx.db, stale_addr, Registry::Arin).await;
+    if entries > 0 {
+        attach_entries(&ctx.db, stale_addr, entries).await;
+    }
+    delegate(&ctx.db, &[delegated(Registry::Arin, "192.0.2.0/24")]).await;
+}
+
+#[tokio::test]
+async fn overlapping_delegations_stop_the_whole_sweep() {
+    // GIVEN a stale row that the sweep would otherwise delete, plus a pair of
+    // arin networks that overlap — the shape that makes the single-candidate
+    // b-tree probe answer "not covered" for an address that *is* covered.
+    let ctx = db::testutil::fresh_db().await;
+    let stale_addr: IpAddr = "192.0.3.10".parse().unwrap();
+    mostly_fresh_with_one_stale(&ctx, stale_addr, 3).await;
+    delegate(
+        &ctx.db,
+        &[
+            delegated(Registry::Arin, "10.0.0.0/24"),
+            delegated(Registry::Arin, "10.0.0.3/31"),
+        ],
+    )
+    .await;
+
+    // AND the row really is doomed, so it is the guard that saves it
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    assert_eq!(
+        results::count_stale_results_tx(&mut tx, Registry::Arin)
+            .await
+            .unwrap(),
+        1,
+        "fixture must leave exactly one stale row"
+    );
+    tx.rollback().await.expect("rollback");
+
+    // WHEN sweeping
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &SweepConfig::default())
+        .await
+        .expect("sweep");
+
+    // THEN the sweep refuses to probe an unsound table at all
+    assert_eq!(
+        report.sweeps[0].outcome,
+        SweepOutcome::Skipped(SweepSkipReason::OverlappingDelegations)
+    );
+    assert_eq!(report.results_deleted(), 0);
+    assert!(
+        results::get_rdap_result(&ctx.db, stale_addr)
+            .await
+            .unwrap()
+            .is_some(),
+        "the guard must delete nothing"
+    );
+    assert_eq!(total_entries(&ctx.db).await, 3, "nor cascade anything");
+}
+
+#[tokio::test]
+async fn disjoint_delegations_let_the_same_stale_row_be_deleted() {
+    // GIVEN the identical fixture minus the overlapping pair — the control
+    // that proves the guard above is doing the work, not the fixture
+    let ctx = db::testutil::fresh_db().await;
+    let stale_addr: IpAddr = "192.0.3.10".parse().unwrap();
+    mostly_fresh_with_one_stale(&ctx, stale_addr, 3).await;
+    delegate(
+        &ctx.db,
+        &[
+            delegated(Registry::Arin, "10.0.0.0/28"),
+            delegated(Registry::Arin, "10.0.0.16/28"),
+        ],
+    )
+    .await;
+
+    // WHEN sweeping
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &SweepConfig::default())
+        .await
+        .expect("sweep");
+
+    // THEN the doomed row goes, as it did before the guard existed
+    assert_eq!(only_executed(&report), (1, 3, 0, 0));
+    assert!(
+        results::get_rdap_result(&ctx.db, stale_addr)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(total_entries(&ctx.db).await, 0);
+}
+
+#[tokio::test]
+async fn the_disjointness_guard_runs_even_for_a_dry_run() {
+    // GIVEN the overlapping table and a dry run, which deletes nothing anyway
+    let ctx = db::testutil::fresh_db().await;
+    let stale_addr: IpAddr = "192.0.3.10".parse().unwrap();
+    mostly_fresh_with_one_stale(&ctx, stale_addr, 0).await;
+    delegate(
+        &ctx.db,
+        &[
+            delegated(Registry::Arin, "10.0.0.0/24"),
+            delegated(Registry::Arin, "10.0.0.3/31"),
+        ],
+    )
+    .await;
+
+    // WHEN dry-run sweeping
+    let config = SweepConfig {
+        dry_run: true,
+        ..SweepConfig::default()
+    };
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &config)
+        .await
+        .expect("sweep");
+
+    // THEN it still refuses: a count produced by an unsound predicate would
+    // misreport what a real run would do
+    assert_eq!(
+        report.sweeps[0].outcome,
+        SweepOutcome::Skipped(SweepSkipReason::OverlappingDelegations)
+    );
+}
+
+#[tokio::test]
+async fn a_v4_result_is_stale_when_the_registry_delegates_only_v6() {
+    // GIVEN an arin delegation of the whole v6 space and one v4 result whose
+    // bytes fall *inside* those bounds under memcmp: `0.0.0.1` is
+    // `00 00 00 01`, and the v6 bounds run `0000..00` through `ffff..ff`.
+    // Remove the `family = family(addr)` arm from the probe and this address
+    // reads as covered — `net_start <= addr` and `cand_end >= addr` both hold
+    // across the length mismatch — so the purge would keep a row that has no
+    // delegation behind it at all.
+    let ctx = db::testutil::fresh_db().await;
+    let v4: IpAddr = "0.0.0.1".parse().unwrap();
+    // 99 covered v6 results hold the stale share at 1%, so the volume guard
+    // stays out of the way and the family filter is the only thing deciding.
+    for i in 0..99u8 {
+        let addr: IpAddr = format!("2001:db8::{i:x}").parse().unwrap();
+        store_result(&ctx.db, addr, Registry::Arin).await;
+    }
+    store_result(&ctx.db, v4, Registry::Arin).await;
+    delegate(&ctx.db, &[delegated(Registry::Arin, "::/0")]).await;
+
+    // AND exactly one row reads stale, the v4 one
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    assert_eq!(
+        results::count_stale_results_tx(&mut tx, Registry::Arin)
+            .await
+            .unwrap(),
+        1,
+        "only the v4 row may read stale"
+    );
+    tx.rollback().await.expect("rollback");
+
+    // WHEN sweeping
+    let report = stale::sweep_registries(&ctx.db, &[Registry::Arin], &SweepConfig::default())
+        .await
+        .expect("sweep");
+
+    // THEN the undelegated v4 row goes and all 99 v6 rows stay
+    assert_eq!(only_executed(&report), (1, 0, 0, 0));
+    assert!(
+        results::get_rdap_result(&ctx.db, v4)
+            .await
+            .unwrap()
+            .is_none(),
+        "the v4 row must be purged"
+    );
+    assert_eq!(
+        results::count_results_for_registry(&ctx.db, Registry::Arin)
+            .await
+            .unwrap(),
+        99,
+        "no v6 row may be purged"
+    );
+}

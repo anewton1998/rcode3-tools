@@ -63,6 +63,12 @@ pub enum SweepSkipReason {
     /// More than the configured tolerance of this registry's stored results
     /// went stale at once — a truncated feed rather than a day of churn.
     VolumeTolerance,
+    /// `nro_ip_networks` holds two same-registry networks that overlap, which
+    /// makes the b-tree containment probe unsound. The probe is what decides
+    /// what gets deleted, so a violation is not a wrong answer but silent data
+    /// loss: a covered address would read as stale and go, with its cascaded
+    /// entries. The sweep stands down instead. See `README.md#stale`.
+    OverlappingDelegations,
 }
 
 impl SweepSkipReason {
@@ -73,6 +79,7 @@ impl SweepSkipReason {
             Self::NoDelegations => "no_delegations",
             Self::RegistryNotDelegated => "registry_not_delegated",
             Self::VolumeTolerance => "volume_tolerance",
+            Self::OverlappingDelegations => "overlapping_delegations",
         }
     }
 }
@@ -203,11 +210,24 @@ impl SweepReport {
     }
 }
 
+/// A report that skips every requested registry for one shared reason.
+fn all_skipped(registries: &[Registry], reason: SweepSkipReason) -> SweepReport {
+    SweepReport {
+        sweeps: registries
+            .iter()
+            .map(|&registry| RegistrySweep {
+                registry,
+                outcome: SweepOutcome::Skipped(reason),
+            })
+            .collect(),
+    }
+}
+
 /// Sweep each of `registries` for stale results, in order.
 ///
-/// The global [`SweepSkipReason::NoDelegations`] check runs once up front
-/// (an empty delegation table skips every registry without per-registry
-/// queries); the per-registry guards run inside each sweep's transaction.
+/// The two table-wide [`SweepSkipReason`] checks run once up front (an empty
+/// delegation table skips every registry without per-registry queries); the
+/// per-registry guards run inside each sweep's transaction.
 /// A guard-triggered skip is a reported outcome, not an error.
 pub async fn sweep_registries(
     db: &Db,
@@ -215,16 +235,9 @@ pub async fn sweep_registries(
     config: &SweepConfig,
 ) -> db::Result<SweepReport> {
     if nro::count_ip_networks(db).await? == 0 {
-        return Ok(SweepReport {
-            sweeps: registries
-                .iter()
-                .map(|&registry| RegistrySweep {
-                    registry,
-                    outcome: SweepOutcome::Skipped(SweepSkipReason::NoDelegations),
-                })
-                .collect(),
-        });
+        return Ok(all_skipped(registries, SweepSkipReason::NoDelegations));
     }
+
     let mut sweeps = Vec::with_capacity(registries.len());
     for &registry in registries {
         sweeps.push(sweep_one(db, registry, config).await?);
@@ -254,6 +267,19 @@ async fn sweep_one(db: &Db, registry: Registry, config: &SweepConfig) -> db::Res
         return Ok(RegistrySweep {
             registry,
             outcome: SweepOutcome::Skipped(SweepSkipReason::RegistryNotDelegated),
+        });
+    }
+
+    // Soundness gate, ahead of every count that uses the probe: the containment
+    // test is a single-candidate b-tree lookup, valid only while this registry's
+    // networks are pairwise disjoint — an overlap makes it *wrong*, not slow.
+    // Running it inside the purge snapshot, the same one the deletes read, is
+    // what closes the window a pool-level pre-flight leaves open.
+    if nro::count_overlaps_for_registry_tx(&mut tx, registry).await? > 0 {
+        tx.rollback().await?;
+        return Ok(RegistrySweep {
+            registry,
+            outcome: SweepOutcome::Skipped(SweepSkipReason::OverlappingDelegations),
         });
     }
 
@@ -417,6 +443,10 @@ mod tests {
         assert_eq!(
             SweepSkipReason::VolumeTolerance.as_str(),
             "volume_tolerance"
+        );
+        assert_eq!(
+            SweepSkipReason::OverlappingDelegations.as_str(),
+            "overlapping_delegations"
         );
     }
 

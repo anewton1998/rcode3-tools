@@ -262,10 +262,18 @@ pub async fn count_for_registry_tx(
 /// `nro_ip_networks` row both *contains* `rdap_result_address` and carries
 /// the *same* registry. Qualified against the bare table name so the same
 /// fragment embeds in both the `SELECT COUNT` and the `DELETE` forms.
-const STALE_CLAUSE: &str = "NOT EXISTS ( \
-     SELECT 1 FROM nro_ip_networks n \
-     WHERE n.registry = rdap_errors.registry \
-       AND n.network >>= rdap_errors.rdap_result_address)";
+///
+/// Same b-tree containment probe as [`crate::results::STALE_CLAUSE`]; see there
+/// for why it is shaped this way and what it rests on.
+pub(crate) const STALE_CLAUSE: &str = "NOT EXISTS ( \
+     SELECT 1 FROM LATERAL ( \
+         SELECT n.net_end AS cand_end FROM nro_ip_networks n \
+         WHERE n.registry = rdap_errors.registry \
+           AND n.family = family(rdap_errors.rdap_result_address) \
+           AND n.net_start <= substring(inet_send(rdap_errors.rdap_result_address) FROM 5) \
+         ORDER BY n.net_start DESC LIMIT 1 \
+     ) c \
+     WHERE c.cand_end >= substring(inet_send(rdap_errors.rdap_result_address) FROM 5))";
 
 /// Count `registry`'s errors that no same-registry delegation contains —
 /// the purge's candidate set.
@@ -289,8 +297,9 @@ pub async fn count_stale_errors_tx(
 ///
 /// Callers loop until a call returns `0` to drain the candidate set in bounded
 /// batches. Runs under the same stale-purge advisory lock as
-/// [`crate::results::delete_stale_results_tx`] so the guard reads and the
-/// doomed sets agree.
+/// [`crate::results::delete_stale_results_tx`], and only after the
+/// disjointness audit ([`crate::nro::count_overlaps_for_registry_tx`]) has
+/// passed in this same snapshot.
 pub async fn delete_stale_errors_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: Registry,

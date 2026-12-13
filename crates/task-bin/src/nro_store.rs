@@ -45,6 +45,11 @@ pub struct StoreStats {
     pub unparsed: usize,
     /// What the post-load staleness sweep ([`sweep`]) decided to do.
     pub sweep: SweepOutcome,
+    /// Within-registry overlapping network pairs left after this load. Non-zero
+    /// means the containment probe the stale purge relies on is unsound, so the
+    /// next purge stands down (`overlapping_delegations`) rather than risk
+    /// deleting live results. Reported, not fatal: an overlap can be transient.
+    pub delegation_overlaps: u64,
     /// Per-RIR breakdown of what this pass wrote and rejected, so a registry
     /// that contributed nothing — or whose records stopped parsing — is
     /// visible without grepping the feed. A registry appears as soon as any
@@ -343,6 +348,11 @@ pub async fn store_stats<R: BufRead>(
         max_stale_deletion_ratio,
     )
     .await?;
+
+    // Surface a bad feed here rather than leaving it to be discovered as a
+    // skipped purge. Cheap: the audit reads the b-tree in index order.
+    stats.delegation_overlaps = nro::count_within_registry_overlaps(db).await?;
+
     Ok(stats)
 }
 

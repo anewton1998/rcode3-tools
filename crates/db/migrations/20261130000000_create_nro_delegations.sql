@@ -18,8 +18,20 @@ CREATE TABLE nro_ip_networks (
     record_date     date,                          -- allocation/assignment date (NULL for 00000000 / empty)
     record_count    bigint CHECK (record_count IS NULL OR record_count > 0),  -- original IPv4 host count (NULL for v6); ties decomposed rows back to one record
     snapshot_serial text,                          -- NRO serial of the snapshot that last wrote this row
+    net_start       bytea        NOT NULL,          -- masked network address, big-endian (4 v4 / 16 v6 bytes)
+    net_end         bytea        NOT NULL,          -- broadcast address, same encoding
     created_at      timestamptz  NOT NULL DEFAULT now(),
-    updated_at      timestamptz  NOT NULL DEFAULT now()
+    updated_at      timestamptz  NOT NULL DEFAULT now(),
+    -- Bounds must match the row's family and be ordered. The length arm keeps a
+    -- 4-byte v4 bound from ordering against 16-byte v6 bounds (`bytea` is
+    -- memcmp); the ordering arm keeps an inverted row out, which the disjointness
+    -- audit cannot see because it sorts first with no predecessor.
+    CONSTRAINT nro_ip_networks_bounds_consistent CHECK (
+        ((family = 4 AND octet_length(net_start) = 4  AND octet_length(net_end) = 4)
+         OR
+         (family = 6 AND octet_length(net_start) = 16 AND octet_length(net_end) = 16))
+        AND net_start <= net_end
+    )
 );
 
 -- Containment queries (network << / <<= / >> / >>= / && $q). inet_ops GiST is
@@ -39,6 +51,14 @@ CREATE INDEX nro_ip_networks_registry_net_gist
 -- Org-scoped lookups: "all networks for an organization", and the org-resolution
 -- sub-joins behind "given an IP/CIDR, the org's ASNs".
 CREATE INDEX nro_ip_networks_org_idx ON nro_ip_networks (registry, reg_id);
+
+-- The stale-purge containment probe. Under within-registry disjointness (audited
+-- by `db::nro::count_overlaps_for_registry_tx` in the purge's own snapshot) the
+-- network with the largest `net_start <= addr` is the only possible container,
+-- so containment is one backward b-tree probe. `net_end` is in the key to keep
+-- it index-only. Rationale: README.md#byte-decomposed-bounds
+CREATE INDEX nro_ip_networks_registry_family_start_idx
+    ON nro_ip_networks (registry, family, net_start, net_end);
 
 -- One row per delegated ASN range and the organization that holds it. A record's
 -- `value` is the count of ASNs from `asn_start`, so the range is

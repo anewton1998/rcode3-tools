@@ -225,6 +225,10 @@ or partial feed, and the sweep stands down instead.
   exceed the flat counters when a batch carries duplicate conflict keys
   that the DB collapses before the `UNNEST`. The flat counters stay
   authoritative.
+- After the sweep, `store_stats` reports within-registry overlaps
+  (`StoreStats::delegation_overlaps`) in the run detail and as a stdout
+  warning. A report, not a failure: an overlap can be transient. What
+  matters is that the next stale purge refuses to run while it persists.
 
 ## nro-queue
 
@@ -529,14 +533,30 @@ underneath its new owner's block.
   too.
 - Like `nro_store`'s sweep, this sweep is modelled as an *outcome*
   rather than a bare count, so "deleted nothing" and "refused to delete"
-  never look alike. Four guards stand between a bad delegation-table
+  never look alike. Five guards stand between a bad delegation-table
   state and a mass delete: `LockHeld` (another purge already holds the
   advisory lock and is deleting the same doomed set — stand down instead
   of waiting), `NoDelegations` (`nro_ip_networks` is empty entirely, so
   every stored result would read as stale), `RegistryNotDelegated` (a
-  partial load would delete that registry's whole result set), and
+  partial load would delete that registry's whole result set),
   `VolumeTolerance` (the stale share exceeds the configured tolerance —
-  a truncated feed, not a day of churn).
+  a truncated feed, not a day of churn), and `OverlappingDelegations`
+  (the delegation table is not pairwise disjoint within a registry, so
+  the containment probe is unsound — see below).
+- `OverlappingDelegations` runs inside each sweep's `REPEATABLE READ`
+  snapshot, right after the purge lock and before any count that uses the
+  probe — the same snapshot the deletes read, so no concurrent commit can
+  slip an overlap in between the check and the destruction. Per-registry,
+  because an overlap in arin cannot make lacnic's answers wrong. It fires
+  for a dry run too: a count from an unsound predicate would misreport
+  what a real run would do.
+- The probe tests containment against `nro_ip_networks`' byte-decomposed
+  bounds rather than `network >>= addr`. The guard above is what makes
+  that trade safe: the GiST degraded to *slow* under an overlap, the
+  b-tree degrades to *wrong*. Measured live, the probe is 20x faster
+  than the GiST on the same count (1.24 s vs 24.9 s for arin) and
+  agrees with it on all 304k stored address/registry pairs. Details in
+  `db/src/README.md#byte-decomposed-bounds`.
 - The whole per-registry sequence (guards + deletes) runs inside one
   `REPEATABLE READ` transaction holding
   `db::results::try_lock_stale_purge_tx` (opened by

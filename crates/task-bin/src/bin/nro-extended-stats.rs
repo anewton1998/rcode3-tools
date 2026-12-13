@@ -167,11 +167,12 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 "batch_size": cli.batch_size,
                 "max_stale_deletion_ratio": cli.max_stale_deletion_ratio,
                 "sweep": sweep_detail(out.stored.sweep),
+                "delegation_overlaps": out.stored.delegation_overlaps,
             })
             .to_string();
             rec.finish(task_runs::TaskRunStatus::Completed, &detail, None);
             println!(
-                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges; {}; {})",
+                "wrote {} bytes to {} (source {}, downloaded {}; stored {} networks + {} asn-ranges; {}; {}{})",
                 out.bytes,
                 out.path.display(),
                 cli.url,
@@ -180,6 +181,7 @@ fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
                 out.stored.asns_upserted,
                 sweep_summary(out.stored.sweep),
                 registry_summary(&out.stored),
+                overlap_warning(out.stored.delegation_overlaps),
             );
             Ok(())
         }
@@ -233,6 +235,18 @@ fn sweep_summary(sweep: SweepOutcome) -> String {
         SweepOutcome::Skipped(reason) => format!("sweep skipped: {}", reason.as_str()),
         SweepOutcome::NotRun => "sweep not run".to_string(),
     }
+}
+
+/// Trailing stdout warning for a load that left overlapping delegations
+/// behind. Empty when the table is disjoint, so a clean run reads unchanged.
+///
+/// Non-zero is worth shouting about: the stale purge will refuse to run until
+/// it is resolved, so delegations stop being retired silently.
+fn overlap_warning(overlaps: u64) -> String {
+    if overlaps == 0 {
+        return String::new();
+    }
+    format!("; WARNING {overlaps} overlapping delegation pairs — stale purge will stand down")
 }
 
 /// The per-registry counts as a stable JSON fragment for the run detail,

@@ -7,6 +7,7 @@
 
 use std::collections::HashMap;
 use std::hash::Hash;
+use std::net::IpAddr;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ipnet::IpNet;
@@ -206,11 +207,34 @@ impl AsnDbRow {
     }
 }
 
+/// The byte-decomposed containment bounds of a CIDR block: the masked network
+/// address and the broadcast address, both big-endian (4 bytes for v4, 16 for v6).
+///
+/// Big-endian is load-bearing, not cosmetic: b-tree `bytea` ordering is an
+/// unsigned `memcmp`, and big-endian makes that ordering *exactly* numeric
+/// address order — including for 128-bit IPv6, where a signed `bigint` would
+/// sort every address with the top bit set below every address without it.
+pub fn byte_bounds(net: IpNet) -> (Vec<u8>, Vec<u8>) {
+    (addr_bytes(net.network()), addr_bytes(net.broadcast()))
+}
+
+/// A single address as its big-endian bytes (4 for v4, 16 for v6).
+fn addr_bytes(addr: IpAddr) -> Vec<u8> {
+    match addr {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
 /// UPSERT a batch of IP network rows on a caller-supplied transaction.
 ///
 /// One `INSERT .. SELECT UNNEST .. ON CONFLICT (network) DO UPDATE` statement:
 /// a repeat of the same network refreshes the row rather than erroring, so
 /// re-loading a snapshot is idempotent. Returns the number of rows passed.
+///
+/// `net_start` / `net_end` are derived here rather than passed in, so every
+/// writer produces byte-identical bounds and the b-tree containment probe can
+/// never disagree with the `network` column it mirrors.
 pub async fn upsert_ip_networks_tx(
     tx: &mut Transaction<'_, Postgres>,
     rows: &[NewIpNetwork],
@@ -228,6 +252,9 @@ pub async fn upsert_ip_networks_tx(
         .iter()
         .map(|r| if r.network.network().is_ipv4() { 4 } else { 6 })
         .collect();
+    let bounds: Vec<(Vec<u8>, Vec<u8>)> = rows.iter().map(|r| byte_bounds(r.network)).collect();
+    let net_start: Vec<&[u8]> = bounds.iter().map(|(s, _)| s.as_slice()).collect();
+    let net_end: Vec<&[u8]> = bounds.iter().map(|(_, e)| e.as_slice()).collect();
     let cc: Vec<Option<String>> = rows.iter().map(|r| r.cc.clone()).collect();
     let status: Vec<String> = rows.iter().map(|r| r.status.clone()).collect();
     let record_date: Vec<Option<NaiveDate>> = rows.iter().map(|r| r.record_date).collect();
@@ -236,16 +263,18 @@ pub async fn upsert_ip_networks_tx(
 
     let res = sqlx::query(
         "INSERT INTO nro_ip_networks
-             (registry, reg_id, network, family, cc, status, record_date, record_count, snapshot_serial)
-         SELECT v.registry, v.reg_id, v.network, v.family, v.cc, v.status,
+             (registry, reg_id, network, family, net_start, net_end, cc, status, record_date, record_count, snapshot_serial)
+         SELECT v.registry, v.reg_id, v.network, v.family, v.net_start, v.net_end, v.cc, v.status,
                 v.record_date, v.record_count, v.snapshot_serial
-         FROM UNNEST($1::rir_registry[], $2::text[], $3::inet[], $4::smallint[], $5::text[],
-                    $6::text[], $7::date[], $8::bigint[], $9::text[])
-             AS v(registry, reg_id, network, family, cc, status, record_date, record_count, snapshot_serial)
+         FROM UNNEST($1::rir_registry[], $2::text[], $3::inet[], $4::smallint[], $5::bytea[],
+                    $6::bytea[], $7::text[], $8::text[], $9::date[], $10::bigint[], $11::text[])
+             AS v(registry, reg_id, network, family, net_start, net_end, cc, status, record_date, record_count, snapshot_serial)
          ON CONFLICT (network) DO UPDATE SET
              registry        = EXCLUDED.registry,
              reg_id          = EXCLUDED.reg_id,
              family          = EXCLUDED.family,
+             net_start       = EXCLUDED.net_start,
+             net_end         = EXCLUDED.net_end,
              cc              = EXCLUDED.cc,
              status          = EXCLUDED.status,
              record_date     = EXCLUDED.record_date,
@@ -257,6 +286,8 @@ pub async fn upsert_ip_networks_tx(
     .bind(&reg_id)
     .bind(&network)
     .bind(&family)
+    .bind(&net_start)
+    .bind(&net_end)
     .bind(&cc)
     .bind(&status)
     .bind(&record_date)
@@ -477,6 +508,62 @@ pub async fn count_ip_networks_for_registry_tx(
     registry: Registry,
 ) -> Result<u64> {
     count_ip_networks_for_registry_exec(&mut **tx, registry).await
+}
+
+/// Whole-table disjointness audit behind the purge's `OverlappingDelegations`
+/// guard: counts adjacent-in-order overlapping pairs within each
+/// `(registry, family)`. Adjacency suffices — if no adjacent pair overlaps then
+/// `end_k < start_{k+1}` for every `k`, so no pair does.
+const OVERLAP_AUDIT_SQL: &str = "SELECT count(*) FROM ( \
+    SELECT net_start, \
+           lag(net_end) OVER (PARTITION BY registry, family \
+                             ORDER BY net_start, net_end) AS prev_end \
+    FROM nro_ip_networks \
+) t WHERE prev_end >= net_start";
+
+/// The same audit scoped to one registry — exactly the domain a sweep's probe
+/// reads, since the probe filters `n.registry = <swept>`.
+const REGISTRY_OVERLAP_AUDIT_SQL: &str = "SELECT count(*) FROM ( \
+    SELECT net_start, \
+           lag(net_end) OVER (PARTITION BY registry, family \
+                             ORDER BY net_start, net_end) AS prev_end \
+    FROM nro_ip_networks \
+    WHERE registry = $1 \
+) t WHERE prev_end >= net_start";
+
+/// Run an overlap audit on any executor.
+async fn count_within_registry_overlaps_exec<'e, Ex>(exec: Ex, sql: &'static str) -> Result<u64>
+where
+    Ex: sqlx::Executor<'e, Database = Postgres>,
+{
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .fetch_one(exec)
+        .await?;
+    Ok(n as u64)
+}
+
+/// Overlapping network pairs within `registry`, inside `tx`.
+///
+/// The purge calls this in its own `REPEATABLE READ` snapshot, before any count
+/// that uses the containment probe, and stands down on a non-zero count: the
+/// probe degrades to *wrong* under an overlap, and it drives `DELETE`s.
+pub async fn count_overlaps_for_registry_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: Registry,
+) -> Result<u64> {
+    let n: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(REGISTRY_OVERLAP_AUDIT_SQL))
+        .bind(registry)
+        .fetch_one(&mut **tx)
+        .await?;
+    Ok(n as u64)
+}
+
+/// [`count_within_registry_overlaps_exec`] on the pool.
+///
+/// Lets a loader surface a bad feed at load time rather than leaving it to be
+/// discovered by the next purge's guard.
+pub async fn count_within_registry_overlaps(db: &Db) -> Result<u64> {
+    count_within_registry_overlaps_exec(db.pool(), OVERLAP_AUDIT_SQL).await
 }
 
 /// Count the stored ASN allocation rows.

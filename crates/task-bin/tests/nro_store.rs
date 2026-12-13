@@ -108,6 +108,8 @@ async fn store_populates_the_delegation_tables() {
             sweep: SweepOutcome::Skipped(SkipReason::IncompleteFeed),
             by_registry: expected_by_registry,
             unknown_unparsed: 0,
+            // The FIXTURE's delegations are disjoint, so the audit finds none.
+            delegation_overlaps: 0,
         }
     );
     // AND the network is queryable by containment with the org + serial
