@@ -166,7 +166,9 @@ CIDR block, or ASN, the app finds the NRO delegation(s) that contain it,
 resolves the owning organization `(registry, reg_id)`, and returns that org's
 *full* set of IP networks and AS-number allocations — each row carrying a
 `( RDAP )` link that auto-runs the matching query in the RDAP Explorer
-(`ip_v4_cidr` / `ip_v6_cidr` / `as_number`). It queries the
+(`ip_v4_cidr` / `ip_v6_cidr` / `as_number`). The link runs both ways: every
+IP address, CIDR, and ASN in the RDAP Explorer's results carries an `AIM`
+link back into the mapper. It queries the
 `nro_ip_networks` / `nro_asn_allocations` tables (populated daily by the
 `nro-extended-stats` task) via `db::nro`. Because one query can resolve to a
 large set, the answer is capped (≤ 8 orgs, ≤ 1000 rows per category, with a
@@ -240,6 +242,12 @@ Exports (on `RdapClient` unless noted):
 
 The page loads it as an ES module (`layout.html`), awaits `init()`, and exposes
 `window.RdapClient` to htmx/Alpine code.
+
+**Cross-app links**: the custom renderers (`src/custom/`) decorate result values
+with links into the sibling apps — `A` / `AAAA` / `PTR` into the DNS Explorer,
+and `AIM` into the ASN-IP Mapper on every IP address, CIDR, and ASN. All use
+relative `../<app>` hrefs, so they follow the gateway's sibling-mount topology
+with no configuration.
 
 Two wasm-specific notes baked into this crate:
 

@@ -1,7 +1,7 @@
 use icann_rdap_common::prelude::Autnum;
 
 use super::common::append_common;
-use super::html::{escape, kv_table, lookup_with_scopes, mono, render, row, title, with_copy};
+use super::html::{asn_with_scopes, escape, kv_table, mono, render, row, title, with_copy};
 
 pub(crate) fn autnum_html(a: &Autnum, authority: &str, anchor: &str) -> String {
     let oc = &a.object_common;
@@ -16,20 +16,14 @@ pub(crate) fn autnum_html(a: &Autnum, authority: &str, anchor: &str) -> String {
         let bare = s.to_string();
         summary.push(row(
             "Start AS",
-            &with_copy(
-                lookup_with_scopes(&bare, "as_number", &mono(&format!("AS{s}"))),
-                &bare,
-            ),
+            &with_copy(asn_with_scopes(&bare, &mono(&format!("AS{s}"))), &bare),
         ));
     }
     if let Some(e) = end.filter(|e| *e != start.unwrap_or(0)) {
         let bare = e.to_string();
         summary.push(row(
             "End AS",
-            &with_copy(
-                lookup_with_scopes(&bare, "as_number", &mono(&format!("AS{e}"))),
-                &bare,
-            ),
+            &with_copy(asn_with_scopes(&bare, &mono(&format!("AS{e}"))), &bare),
         ));
     }
     if let Some(n) = a.name.as_deref() {
@@ -172,6 +166,33 @@ mod tests {
         assert!(
             !html.contains("copyToClipboard('AS15170')"),
             "end AS copy value should not carry the AS prefix: {html}"
+        );
+    }
+
+    #[test]
+    fn autnum_asns_carry_aim_cross_app_links() {
+        // GIVEN an autnum range with a start and an end AS
+        let json = r#"{
+            "objectClassName": "autnum",
+            "handle": "AS15169-15170",
+            "startAutnum": 15169,
+            "endAutnum": 15170
+        }"#;
+        let a: Autnum = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = autnum_html(&a, "rdap.example", "");
+
+        // THEN each AS carries an AIM link to the sibling ASN-IP Mapper,
+        // keyed on the bare number
+        assert_eq!(html.matches(">AIM</a>").count(), 2, "{html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=15169\""),
+            "missing start AS AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=15170\""),
+            "missing end AS AIM link: {html}"
         );
     }
 }

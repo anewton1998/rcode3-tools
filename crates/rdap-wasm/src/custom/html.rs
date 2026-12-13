@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
 use icann_rdap_common::rdns::ip_to_reverse_dns;
+use ipnet::IpNet;
 
 /// Wraps the rendered parts in a top-level results container, tagged with
 /// the in-page anchor `id` when `anchor` is non-empty so the result tree
@@ -281,10 +282,10 @@ pub(crate) fn scope_links(value: &str, base_code: &str) -> String {
 /// pre-rendered inner HTML. Empty values render as plain display text (a
 /// lookup on an empty query is meaningless).
 ///
-/// This is the shared single-paren pattern behind [`lookup_with_scopes`]
-/// (no `extra`) and [`addr_with_scopes`] (`extra` is the trailing `PTR`
-/// link), so a reverse-DNS name can fold its cross-app A/AAAA links into
-/// the same parenthesis as the scope icons.
+/// This is the shared single-paren pattern behind [`addr_with_scopes`] and
+/// [`asn_with_scopes`] (`extra` carries the trailing cross-app `PTR` /
+/// `RDNS` / `AIM` links), so a reverse-DNS name can fold its cross-app
+/// A/AAAA links into the same parenthesis as the scope icons.
 pub(crate) fn lookup_with_scopes_extra(
     value: &str,
     base_code: &str,
@@ -303,41 +304,49 @@ pub(crate) fn lookup_with_scopes_extra(
     format!("{} ({inner})", lookup_action(value, base_code, display))
 }
 
-/// Renders a value as its lookup link followed by the search glyph
-/// `⌕` (U+2315) and the four scope icon links, wrapped in parentheses:
-/// `{link} (⌕{icons})`. `display` is the link's pre-rendered inner
-/// HTML. Empty values render as plain display text (a lookup on an empty
-/// query is meaningless).
-pub(crate) fn lookup_with_scopes(value: &str, base_code: &str, display: &str) -> String {
-    lookup_with_scopes_extra(value, base_code, display, "")
-}
-
-/// Address/CIDR convenience wrapper around [`lookup_with_scopes`] where the
-/// link simply displays the value itself.
+/// Address/CIDR convenience wrapper around [`lookup_with_scopes_extra`]
+/// where the link simply displays the value itself.
 ///
 /// Bare addresses (a `base_code` ending in `_addr`) additionally get a
 /// trailing cross-app reverse-query `PTR` link (see
 /// [`ptr_query_link_html`]) and an in-page RDNS query link (see
-/// [`rdns_query_link_html`]) appended after the scope icons, so the cell
-/// reads `(⌕ … PTR RDNS)`. CIDRs and other prefixes get neither link,
-/// since a reverse query against a prefix is meaningless. The no-extra
-/// path renders byte-identically to [`lookup_with_scopes`].
+/// [`rdns_query_link_html`]) appended after the scope icons. CIDRs and
+/// other prefixes get neither, since a reverse query against a prefix is
+/// meaningless.
+///
+/// Bare addresses *and* CIDRs both get the trailing cross-app `AIM` link
+/// (see [`aim_query_link`]), so a bare address reads `(⌕ … PTR RDNS AIM)`
+/// and a prefix reads `(⌕ … AIM)`. The no-extra path renders
+/// byte-identically to [`lookup_with_scopes_extra`] with an empty `extra`.
 pub(crate) fn addr_with_scopes(value: &str, base_code: &str) -> String {
     if value.is_empty() {
         return mono(value);
     }
-    let extra = if base_code.ends_with("_addr") {
-        let ptr = ptr_query_link_html(value);
-        let rdns = rdns_query_link_html(value);
-        [ptr, rdns]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(" ")
-    } else {
-        String::new()
-    };
+    let mut extras = Vec::new();
+    if base_code.ends_with("_addr") {
+        extras.push(ptr_query_link_html(value));
+        extras.push(rdns_query_link_html(value));
+    }
+    extras.push(aim_query_link(value));
+    let extra = extras
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     lookup_with_scopes_extra(value, base_code, &mono(value), &extra)
+}
+
+/// ASN convenience wrapper around [`lookup_with_scopes_extra`] that appends
+/// the trailing cross-app `AIM` link, so the cell reads `(⌕ … AIM)`.
+/// `display` is the link's pre-rendered inner HTML (typically `AS{n}`);
+/// the query value is the bare number.
+///
+/// An empty `value` renders as bare `display` with no links, mirroring
+/// [`addr_with_scopes`]'s empty handling (there is nothing to look up or
+/// map).
+pub(crate) fn asn_with_scopes(value: &str, display: &str) -> String {
+    let aim = aim_query_link(value);
+    lookup_with_scopes_extra(value, "as_number", display, &aim)
 }
 
 /// Percent-encodes a value for safe inclusion in a URL query component,
@@ -485,6 +494,70 @@ pub(crate) fn rdns_query_link_html(ip: &str) -> String {
     let query = format!("rdns:{addr}");
     let title = format!("Query RDNS for {trimmed}");
     lookup_action_titled(&query, "auto", "RDNS", &title)
+}
+
+/// True when `value` is something the ASN-IP Mapper can resolve: a bare IP
+/// address, a CIDR block, or a plain AS number.
+///
+/// The gate keeps a non-mappable RDAP value (a host name, a malformed
+/// prefix, an out-of-range ASN) from producing a dead cross-app link.
+/// A bare IPv4 carries neither `/` nor `:`, so the address and ASN forms
+/// are tried independently rather than branched on a separator.
+fn is_mappable(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.contains('/') {
+        return v.parse::<IpNet>().is_ok();
+    }
+    if v.parse::<IpAddr>().is_ok() {
+        return true;
+    }
+    // Plain ASCII digits in canonical form (no leading zero, no sign).
+    // Rust's `u32::from_str` accepts a leading `+` and leading zeros, and
+    // the gate deliberately does not: every renderer passes
+    // `u32::to_string()` output, so nothing real is lost, and the gate
+    // cannot silently start emitting dead links if the mapper's own parser
+    // ever gets stricter than the `parse::<u32>()` it uses today.
+    let digits = v.bytes().all(|b| b.is_ascii_digit());
+    let canonical = v == "0" || !v.starts_with('0');
+    digits && canonical && v.parse::<u32>().is_ok()
+}
+
+/// A single cross-app ASN-IP Mapper (`AIM`) link for an IP address, CIDR
+/// block, or ASN, linking to the sibling ASN-IP Mapper mounted at
+/// `../asn-ip-mapper` and resolving the value's owning organization.
+///
+/// Mirrors [`ptr_query_link_html`]: the value is gated on [`is_mappable`],
+/// so a value the mapper could not resolve renders as nothing and callers
+/// can gate purely on this function's output. The relative base follows the
+/// gateway's sibling-mount topology with no configuration, exactly as the
+/// `../dns-explorer` links do.
+///
+/// The value is percent-encoded for the query component (see
+/// [`percent_encode_query`]) and the href is then HTML-escaped, so a
+/// hostile RDAP value can neither smuggle a query metacharacter nor break
+/// out of the attribute. The `title`/`aria-label` keep the raw (HTML-escaped)
+/// value so tooltips stay human-readable.
+///
+/// Unlike [`rdns_query_link_html`], which canonicalizes a non-canonical
+/// IPv6 so the odd form never reaches the query box or history, this link
+/// carries the value verbatim: it should match the cell the user is
+/// looking at. The mapper parses either form.
+fn aim_query_link(value: &str) -> String {
+    if !is_mappable(value) {
+        return String::new();
+    }
+    // Trim so stray padding never reaches the query or the history entry on
+    // the receiving side (matching `ptr_query_link_html`).
+    let value = value.trim();
+    let enc = percent_encode_query(value);
+    let href = escape_attr(&format!("../asn-ip-mapper?query={enc}"));
+    let label = escape_attr(&format!("Map {value} to its holder in the ASN-IP Mapper"));
+    format!(
+        "<a class=\"ns_query_link\" href=\"{href}\" title=\"{label}\" aria-label=\"{label}\">AIM</a>"
+    )
 }
 
 /// Adds a "Unicode Name" row only when it differs from the LDH name.
@@ -708,16 +781,14 @@ mod tests {
     }
 
     #[test]
-    fn lookup_with_scopes_extra_empty_extra_matches_lookup_with_scopes() {
-        // GIVEN no extra
-        // WHEN/THEN the render is byte-identical to the plain scopes form
-        for (v, c) in [("2.0.192.in-addr.arpa", "rdns_ipv4"), ("", "rdns_ipv6")] {
-            assert_eq!(
-                lookup_with_scopes_extra(v, c, &mono(v), ""),
-                lookup_with_scopes(v, c, &mono(v)),
-                "empty-extra path diverged for {v:?}"
-            );
-        }
+    fn lookup_with_scopes_extra_empty_extra_has_no_trailing_space() {
+        // GIVEN no extra cross-app links
+        // WHEN/THEN the paren closes right after the scope icons, with no
+        // dangling separator
+        let html = lookup_with_scopes_extra("2.0.192.in-addr.arpa", "rdns_ipv4", "d", "");
+
+        assert!(html.ends_with(")"), "{html}");
+        assert!(!html.contains(" )"), "trailing space before ')': {html}");
     }
 
     #[test]
@@ -927,26 +998,51 @@ mod tests {
     }
 
     #[test]
-    fn addr_with_scopes_no_ptr_path_matches_lookup_with_scopes() {
-        // GIVEN values that do NOT get a PTR link (CIDRs, empty, and a
-        // host name under an `_addr` code that fails to parse as an IP)
-        let cases = [
-            ("192.0.2.0/24", "ip_v4_cidr"),
-            ("2001:db8::/32", "ip_v6_cidr"),
-            ("example.com", "ip_v4_addr"),
-            ("", "ip_v6_addr"),
-        ];
+    fn addr_with_scopes_no_extra_path_matches_plain_scopes() {
+        // GIVEN values that get no cross-app extras at all: a host name
+        // under an `_addr` code that fails to parse as an IP, and the
+        // empty value. (CIDRs are NOT here — they carry the AIM link.)
+        let cases = [("example.com", "ip_v4_addr"), ("", "ip_v6_addr")];
 
-        // WHEN/THEN the no-PTR render is byte-identical to the plain
-        // `lookup_with_scopes` treatment (defense-in-depth: a mismatched
-        // code/value falls back to the plain path).
+        // WHEN/THEN the no-extra render is byte-identical to the plain
+        // scopes treatment (defense-in-depth: a mismatched code/value
+        // falls back to the plain path).
         for (v, c) in cases {
             assert_eq!(
                 addr_with_scopes(v, c),
-                lookup_with_scopes(v, c, &mono(v)),
-                "no-PTR path diverged for {v:?} / {c}"
+                lookup_with_scopes_extra(v, c, &mono(v), ""),
+                "no-extra path diverged for {v:?} / {c}"
             );
         }
+    }
+
+    #[test]
+    fn addr_with_scopes_cidr_gets_aim_inside_the_paren() {
+        // GIVEN a CIDR prefix cell
+        let html = addr_with_scopes("192.0.2.0/24", "ip_v4_cidr");
+
+        // THEN it carries the cross-app AIM link, inside the single paren
+        assert!(html.contains(">AIM</a>"), "missing AIM: {html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.0%2F24\""),
+            "missing/incorrect AIM href: {html}"
+        );
+        assert!(
+            !html.contains(") ("),
+            "should be one combined paren: {html}"
+        );
+    }
+
+    #[test]
+    fn addr_with_scopes_appends_aim_after_rdns_for_bare_address() {
+        // GIVEN a bare IPv4 address cell
+        let html = addr_with_scopes("192.0.2.1", "ip_v4_addr");
+
+        // THEN AIM is present and trails the RDNS link (which trails PTR)
+        assert!(html.contains(">AIM</a>"), "missing AIM: {html}");
+        let rdns = html.find(">RDNS</span>").expect("RDNS link: {html}");
+        let aim = html.find(">AIM</a>").expect("AIM link: {html}");
+        assert!(rdns < aim, "AIM should trail RDNS: {html}");
     }
 
     #[test]
@@ -956,5 +1052,198 @@ mod tests {
 
         // WHEN/THEN unreserved pass through, the rest are percent-encoded
         assert_eq!(enc, "aZ9-._~%20%26%2B%3D%23%25");
+    }
+
+    #[test]
+    fn aim_query_link_renders_v4_address_link() {
+        // GIVEN a bare IPv4 address
+        let html = aim_query_link("192.0.2.1");
+
+        // THEN it is a single cross-app AIM link to the sibling mapper
+        assert!(html.contains("class=\"ns_query_link\""), "{html}");
+        assert!(html.contains(">AIM</a>"), "missing AIM label: {html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.1\""),
+            "missing/incorrect AIM href: {html}"
+        );
+        assert_eq!(html.matches("class=\"ns_query_link\"").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn aim_query_link_renders_v6_address_link() {
+        // GIVEN a bare IPv6 address
+        let html = aim_query_link("2001:db8::1");
+
+        // THEN the address is percent-encoded for the query component (the
+        // mapper's URLSearchParams decodes `%3A` back to `:`)
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=2001%3Adb8%3A%3A1\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn aim_query_link_percent_encodes_the_cidr_slash() {
+        // GIVEN a CIDR block
+        let html = aim_query_link("192.0.2.0/24");
+
+        // THEN the `/` is percent-encoded for the query component (the
+        // mapper's URLSearchParams decodes it back)
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.0%2F24\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn aim_query_link_renders_bare_asn_link() {
+        // GIVEN a bare AS number
+        let html = aim_query_link("15169");
+
+        // THEN it links the bare number (the mapper accepts an `AS` prefix
+        // too, but the canonical link form is bare)
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=15169\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn aim_query_link_carries_a_human_readable_label() {
+        // GIVEN a mappable value
+        let html = aim_query_link("192.0.2.1");
+
+        // THEN both the tooltip and the aria-label name the target app
+        assert!(
+            html.contains("title=\"Map 192.0.2.1 to its holder in the ASN-IP Mapper\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("aria-label=\"Map 192.0.2.1 to its holder in the ASN-IP Mapper\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn aim_query_link_trims_padding_before_the_query() {
+        // GIVEN a padded value
+        let html = aim_query_link("  192.0.2.1  ");
+
+        // THEN the query carries the trimmed address only
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.1\""),
+            "{html}"
+        );
+        assert!(!html.contains("%20"), "padding leaked: {html}");
+    }
+
+    #[test]
+    fn aim_query_link_non_mappable_renders_nothing() {
+        // GIVEN values the mapper could not resolve: a host name, empty, an
+        // `AS`-prefixed number (callers pass bare), a malformed prefix, an
+        // out-of-range ASN, and an attribute-injection attempt
+        for v in [
+            "example.com",
+            "",
+            "AS15169",
+            "192.0.2.0/99",
+            "99999999999",
+            "1.2.3.4\" onmouseover=\"alert(1)",
+        ] {
+            assert_eq!(aim_query_link(v), "", "should render nothing for {v:?}");
+        }
+    }
+
+    #[test]
+    fn is_mappable_accepts_every_mapper_input_shape() {
+        // GIVEN each shape the ASN-IP Mapper's classifier accepts
+        // WHEN tested
+        // THEN all of them pass the gate
+        assert!(is_mappable("192.0.2.1"));
+        assert!(is_mappable("2001:db8::1"));
+        assert!(is_mappable("192.0.2.0/24"));
+        assert!(is_mappable("2001:db8::/32"));
+        assert!(is_mappable("0"));
+        assert!(is_mappable("4294967295"));
+        // AND whitespace-padded input still passes (the gate trims)
+        assert!(is_mappable("  192.0.2.1  "));
+
+        // AND non-resources fail
+        assert!(!is_mappable(""));
+        assert!(!is_mappable("   "));
+        assert!(!is_mappable("ns1.example.com"));
+        assert!(!is_mappable("4294967296"));
+    }
+
+    #[test]
+    fn is_mappable_rejects_non_digit_asn_forms() {
+        // GIVEN ASN-shaped values that are not plain ASCII digits. Rust's
+        // `u32::from_str` would accept the first two, but the gate does
+        // not, so it can never emit a link that a stricter mapper parser
+        // would later reject.
+        // WHEN tested
+        // THEN none of them pass the gate
+        assert!(!is_mappable("+15169"));
+        assert!(!is_mappable("007"));
+        assert!(!is_mappable("-1"));
+        assert!(!is_mappable("15_169"));
+        assert!(!is_mappable("1.5"));
+
+        // AND a plain digit string still passes
+        assert!(is_mappable("15169"));
+    }
+
+    #[test]
+    fn aim_query_link_renders_ipv4_mapped_ipv6() {
+        // GIVEN an IPv4-mapped IPv6 address
+        let html = aim_query_link("::ffff:1.2.3.4");
+
+        // THEN it passes the gate and encodes the full mapped form
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=%3A%3Affff%3A1.2.3.4\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn addr_with_scopes_cidr_under_addr_code_gets_aim_but_no_reverse_dns() {
+        // GIVEN a CIDR passed under an `_addr` base code — a mismatched
+        // pair the renderers should not produce, but must survive
+        let html = addr_with_scopes("192.0.2.0/24", "ip_v4_addr");
+
+        // THEN the reverse-DNS links stay gated off (the value is not a
+        // bare IP) while AIM is still offered (the value is mappable)
+        assert!(html.contains(">AIM</a>"), "missing AIM: {html}");
+        assert!(!html.contains("type=PTR"), "should have no PTR: {html}");
+        assert!(
+            !html.contains(">RDNS</span>"),
+            "should have no RDNS: {html}"
+        );
+    }
+
+    #[test]
+    fn asn_with_scopes_appends_aim_inside_the_paren() {
+        // GIVEN a bare ASN with a display label
+        let html = asn_with_scopes("15169", &mono("AS15169"));
+
+        // THEN the cell is the lookup link plus one paren carrying the
+        // scope icons and the trailing AIM link
+        assert!(
+            html.contains("query = '15169'; queryType = 'as_number'; lookup()"),
+            "{html}"
+        );
+        assert!(html.contains(">AIM</a>"), "missing AIM: {html}");
+        assert!(html.contains("(\u{2315}"), "missing search glyph: {html}");
+        assert!(!html.contains(") ("), "should be one paren: {html}");
+    }
+
+    #[test]
+    fn asn_with_scopes_non_mappable_matches_plain_scopes() {
+        // GIVEN a value the mapper cannot resolve
+        // WHEN/THEN the render falls back to the plain scopes treatment
+        assert_eq!(
+            asn_with_scopes("not-an-asn", &mono("not-an-asn")),
+            lookup_with_scopes_extra("not-an-asn", "as_number", &mono("not-an-asn"), ""),
+        );
     }
 }

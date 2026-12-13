@@ -352,4 +352,35 @@ mod tests {
         assert!(html.contains("copyToClipboard('192.0.2.255')"), "{html}");
         assert!(html.contains("copyToClipboard('192.0.2.0/24')"), "{html}");
     }
+
+    #[test]
+    fn network_addresses_and_cidrs_carry_aim_cross_app_links() {
+        // GIVEN a network with a v4 start, a v4 end, and a CIDR
+        let json = r#"{
+            "objectClassName": "network",
+            "handle": "NET-1",
+            "startAddress": "192.0.2.0",
+            "endAddress": "192.0.2.255",
+            "cidr0_cidrs": [{"v4prefix": "192.0.2.0", "length": 24}]
+        }"#;
+        let net: Network = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = network_html(&net, "rdap.example", "");
+
+        // THEN all three resource rows carry an AIM link to the mapper
+        assert_eq!(html.matches(">AIM</a>").count(), 3, "{html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.0\""),
+            "missing start address AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.255\""),
+            "missing end address AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.0%2F24\""),
+            "missing CIDR AIM link: {html}"
+        );
+    }
 }

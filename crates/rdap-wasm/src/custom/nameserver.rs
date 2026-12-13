@@ -292,4 +292,32 @@ mod tests {
             "trailing dot leaked into copy value: {html}"
         );
     }
+
+    #[test]
+    fn nameserver_ip_addresses_carry_aim_cross_app_links() {
+        // GIVEN a nameserver with a v4 and a v6 address
+        let json = r#"{
+            "objectClassName": "nameserver",
+            "ldhName": "ns1.example.com",
+            "ipAddresses": {
+                "v4": ["192.0.2.53"],
+                "v6": ["2001:db8::53"]
+            }
+        }"#;
+        let ns: Nameserver = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = nameserver_html(&ns, "rdap.example", "");
+
+        // THEN each address carries an AIM link (the host name does not)
+        assert_eq!(html.matches(">AIM</a>").count(), 2, "{html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.53\""),
+            "missing v4 AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=2001%3Adb8%3A%3A53\""),
+            "missing v6 AIM link: {html}"
+        );
+    }
 }

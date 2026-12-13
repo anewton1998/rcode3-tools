@@ -7,8 +7,9 @@
 //!   the repeated structures (IP prefixes, provider ASes, digests), then the
 //!   shared `append_common` tail (status, events, links, redacted, entities,
 //!   notices, conformance).
-//! - ASNs are rendered as `AS{n}` with an `as_number` lookup link and a copy
-//!   button carrying the bare number (same policy as `autnum.rs`).
+//! - ASNs are rendered as `AS{n}` with an `as_number` lookup link, the
+//!   cross-app `AIM` link, and a copy button carrying the bare number (same
+//!   policy as `autnum.rs`).
 //! - IP prefixes/CIDRs pick their query-type base by address family so the
 //!   scope links resolve (v6 when the value contains a colon).
 //! - Every dynamic string is escaped; URIs go through the http-guarded
@@ -20,7 +21,7 @@ use icann_rdap_common::prelude::{
 
 use super::common::append_common;
 use super::html::{
-    addr_with_scopes, escape, kv_table, lookup_action, lookup_with_scopes, mono, off_site_link,
+    addr_with_scopes, asn_with_scopes, escape, kv_table, lookup_action, mono, off_site_link,
     render, row, section, str_opt, with_copy,
 };
 
@@ -31,10 +32,7 @@ fn as_lookup_link(n: &Numberish<u32>) -> String {
     match n.as_u32() {
         Some(v) => {
             let bare = v.to_string();
-            with_copy(
-                lookup_with_scopes(&bare, "as_number", &mono(&format!("AS{v}"))),
-                &bare,
-            )
+            with_copy(asn_with_scopes(&bare, &mono(&format!("AS{v}"))), &bare)
         }
         None => mono(&n.to_string()),
     }
@@ -537,6 +535,60 @@ mod tests {
         assert!(
             html.contains("query = 'rdns:192.0.2.1'; queryType = 'auto'; lookup()"),
             "missing RDNS link for bare IP: {html}"
+        );
+    }
+
+    #[test]
+    fn roa_origin_asn_and_prefixes_carry_aim_links() {
+        // GIVEN a ROA with an origin ASN and two IP prefixes
+        let roa = roa_fixture();
+
+        // WHEN rendered
+        let html = roa_html(&roa, "rpki.example", "");
+
+        // THEN the origin ASN and each prefix carry an AIM link
+        assert_eq!(html.matches(">AIM</a>").count(), 3, "{html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=64496\""),
+            "missing origin ASN AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=192.0.2.0%2F24\""),
+            "missing v4 prefix AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=2001%3Adb8%3A%3A%2F48\""),
+            "missing v6 prefix AIM link: {html}"
+        );
+    }
+
+    #[test]
+    fn aspa_customer_and_providers_carry_aim_links() {
+        // GIVEN an ASPA with a customer and two providers
+        let json = r#"{
+            "objectClassName": "rpki1_aspa",
+            "handle": "ASPA-1",
+            "customerAutnum": 64500,
+            "providerAutnums": [64501, 64502]
+        }"#;
+        let aspa: Rpk1Aspa = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = aspa_html(&aspa, "rpki.example", "");
+
+        // THEN the customer and each provider carry an AIM link
+        assert_eq!(html.matches(">AIM</a>").count(), 3, "{html}");
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=64500\""),
+            "missing customer ASN AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=64501\""),
+            "missing provider ASN AIM link: {html}"
+        );
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=64502\""),
+            "missing provider ASN AIM link: {html}"
         );
     }
 }

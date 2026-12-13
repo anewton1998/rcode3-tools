@@ -42,6 +42,30 @@ The RDAP base is configurable via `RDAP_EXPLORER_BASE` (default
 `/rdap-explorer`); the gateway passes the same base it mounts the RDAP
 Explorer at, so the two can't drift.
 
+## Linked from the RDAP Explorer
+
+The link works in both directions. Every IP address, CIDR block, and ASN in
+the RDAP Explorer's results carries an `AIM` link in the same parenthesis
+as its scope icons:
+
+```
+192.0.2.1 (⌕ ↑↓ PTR RDNS AIM)
+192.0.2.0/24 (⌕ ↑↓ AIM)
+AS15169 (⌕ ↑↓ AIM)
+```
+
+Clicking one navigates to `../asn-ip-mapper?query=…`, which the mapper
+reads on load and auto-runs. The link is gated on the value actually being
+mappable (a bare IP, a CIDR, or a `u32` ASN), so a host name or a
+malformed prefix never produces a dead link. Rendered by
+`aim_query_link` / `asn_with_scopes` in
+`crates/rdap-wasm/src/custom/html.rs`.
+
+Unlike the outbound RDAP links, this one is a hardcoded relative
+`../asn-ip-mapper` — the same convention the RDAP Explorer's
+`../dns-explorer` links use — so it follows the gateway's sibling-mount
+topology with no configuration.
+
 ## Guardrails
 
 Unlike the other explorers, one query can resolve to a large set, so the
