@@ -490,6 +490,23 @@
 	color: var(--theme-primary-color);
 }
 
+/* ASN-IP Mapper result: clear vertical gaps between stacked org blocks and
+   between the IP Networks and AS Numbers sections (panel_title zeroes its
+   top margin, so the sections would otherwise sit flush). */
+.mapper_result .org_header {
+	margin-top: 1.5em;
+}
+
+.mapper_result .mapper_section_gap {
+	margin-top: 1.5em;
+}
+
+/* ASN-IP Mapper result: let the column headers size to their content rather
+   than the 12rem the shared key/value tables use for their key column. */
+.mapper_result .data_table th {
+	width: auto;
+}
+
 /* Tables that stack into labeled key/value blocks on narrow screens:
    the links table (Relation / Type / URL) and the events table
    (Action / Local / Date [/ Actor]). Long RDAP URLs and RFC 3339 dates

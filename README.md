@@ -27,7 +27,8 @@ rcode3-tools/
 │   ├── rcode3-tools/       # combined home / landing app (mounted at /)
 │   ├── rdap-explorer/      # RDAP explorer app
 │   ├── dns-explorer/       # DNS (DNS-over-HTTPS) explorer app
-│   └── psl-explorer/       # PSL Extractor app (server-side, Postgres-backed)
+│   ├── psl-explorer/       # PSL Extractor app (server-side, Postgres-backed)
+│   └── asn-ip-mapper/      # ASN-IP Mapper app (server-side, Postgres-backed)
 ├── crates/
 │   ├── ui-components/      # design system: askama components + global CSS + themes
 │   │   ├── css/            # fonts.css, rcode3.css, app.css
@@ -65,7 +66,8 @@ explorer's `Router` and merges them under a single listener:
    ├── /                rcode3-tools (home)   endpoints     servers
    ├── /rdap-explorer   rdap-explorer
    ├── /dns-explorer    dns-explorer
-   └── /psl-explorer    psl-explorer ──(server-side)──▶ Postgres psl_entries
+   ├── /psl-explorer    psl-explorer ──(server-side)──▶ Postgres psl_entries
+   └── /asn-ip-mapper   asn-ip-mapper ─(server-side)──▶ Postgres nro_* tables
 ```
 
 Each explorer is also a standalone binary (`cargo run -p <app>`) exposing the same
@@ -85,7 +87,8 @@ Requests are logged with `tower-http`'s `TraceLayer`; all logging goes through
 ### apps/rcode3-gateway
 
 The composed service. `main.rs` builds `rcode3_tools::router("/")`,
-`rdap_explorer::router("/rdap-explorer")` and `dns_explorer::router("/dns-explorer")`,
+`rdap_explorer::router("/rdap-explorer")`, `dns_explorer::router("/dns-explorer")`,
+`psl_explorer::router("/psl-explorer", …)` and `asn_ip_mapper::router("/asn-ip-mapper", …)`,
 merges them, and serves on `HOST`/`PORT` (default `127.0.0.1:8080`). This is what
 `just run` and the Docker image's default `CMD` launch.
 
@@ -153,6 +156,24 @@ Summary history panel stays client-side (Alpine + localStorage), as in the
 other explorers. Requires `DATABASE_URL`; without it the gateway still mounts
 the app but it renders a "not configured" page. See
 [`apps/psl-explorer/README.md`](apps/psl-explorer/README.md).
+
+### apps/asn-ip-mapper
+
+The ASN-IP Mapper. Same route shape as the other explorers (`GET /`,
+`GET /api/map?query=…`, `POST /api/settings`, `GET /base.css`,
+`GET /static/*`), but resolution runs **server-side**: given an IP address,
+CIDR block, or ASN, the app finds the NRO delegation(s) that contain it,
+resolves the owning organization `(registry, reg_id)`, and returns that org's
+*full* set of IP networks and AS-number allocations — each row carrying a
+`( RDAP )` link that auto-runs the matching query in the RDAP Explorer
+(`ip_v4_cidr` / `ip_v6_cidr` / `as_number`). It queries the
+`nro_ip_networks` / `nro_asn_allocations` tables (populated daily by the
+`nro-extended-stats` task) via `db::nro`. Because one query can resolve to a
+large set, the answer is capped (≤ 8 orgs, ≤ 1000 rows per category, with a
+truncation note). The Summary history panel stays client-side (Alpine +
+localStorage), as in the other explorers. Requires `DATABASE_URL`; without it
+the gateway still mounts the app but it renders a "not configured" page. See
+[`apps/asn-ip-mapper/README.md`](apps/asn-ip-mapper/README.md).
 
 ### crates/ui-components
 
@@ -331,7 +352,7 @@ Individual apps and other tasks:
 | Recipe | What it does |
 |---|---|
 | `just run` | Gateway (the default service) |
-| `just run-rdap` / `just run-dns` / `just run-psl` / `just run-tools` | A single explorer app, standalone |
+| `just run-rdap` / `just run-dns` / `just run-psl` / `just run-mapper` / `just run-tools` | A single explorer app, standalone |
 | `just build` | `cargo build --workspace` |
 | `just test` | `cargo test --workspace --features db/testutil` (matches the CI gate) |
 | `just clippy` / `just fmt` / `just fmt-check` | Lint / format |
@@ -359,8 +380,8 @@ use `scripts/build-wasm.sh`.
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
 | `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
-| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer and the rdap-explorer's eTLD+1 suggestion; the gateway always mounts `/psl-explorer`, but without a reachable URL it renders a "not configured" page and the rdap-explorer offers no suggestions |
-| `RDAP_EXPLORER_BASE` | `/rdap-explorer` | Same-origin mount base the psl-explorer's inline `( RDAP )` links point at (not a full URL); the gateway passes the same base it mounts the RDAP Explorer at so they can't drift |
+| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer, the asn-ip-mapper, and the rdap-explorer's eTLD+1 suggestion; the gateway always mounts `/psl-explorer` and `/asn-ip-mapper`, but without a reachable URL they render a "not configured" page and the rdap-explorer offers no suggestions |
+| `RDAP_EXPLORER_BASE` | `/rdap-explorer` | Same-origin mount base the psl-explorer's and asn-ip-mapper's inline `( RDAP )` links point at (not a full URL); the gateway passes the same base it mounts the RDAP Explorer at so they can't drift |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
 knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and

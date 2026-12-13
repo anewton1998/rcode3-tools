@@ -22,6 +22,7 @@ members = [
     "apps/rdap-explorer",
     "apps/dns-explorer",
     "apps/psl-explorer",
+    "apps/asn-ip-mapper",
     "apps/rcode3-tools",
     "apps/rcode3-gateway",
 ]

@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+asn-ip-mapper = { path = "../asn-ip-mapper" }
 axum.workspace = true
 db = { path = "../../crates/db" }
 dns-explorer = { path = "../dns-explorer" }

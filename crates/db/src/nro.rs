@@ -349,6 +349,22 @@ pub async fn networks_containing(db: &Db, query: IpNet) -> Result<Vec<IpNetworkR
     Ok(rows.into_iter().map(IpNetDbRow::into_row).collect())
 }
 
+/// Every stored ASN allocation that equals or contains `asn`
+/// (`$1 BETWEEN asn_start AND asn_end`): the range(s) holding a given AS
+/// number. Served by `nro_asn_allocations_range_idx`.
+pub async fn asns_containing(db: &Db, asn: i64) -> Result<Vec<AsnAllocationRow>> {
+    let rows = sqlx::query_as::<_, AsnDbRow>(
+        "SELECT id, registry, reg_id, asn_start, asn_end, cc, status, record_date, \
+                snapshot_serial, created_at, updated_at \
+         FROM nro_asn_allocations WHERE $1 BETWEEN asn_start AND asn_end \
+         ORDER BY registry, asn_start",
+    )
+    .bind(asn)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(AsnDbRow::into_row).collect())
+}
+
 /// Every network held by the organization `(registry, reg_id)`.
 pub async fn networks_for_org(
     db: &Db,

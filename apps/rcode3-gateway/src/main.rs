@@ -19,15 +19,16 @@ async fn main() {
         Err(_) => 8080,
     };
 
-    // The PSL Extractor and the rdap-explorer's eTLD+1 suggestion both
-    // resolve against Postgres; the rest of the gateway does not need it. The
-    // routers are always mounted so the app-switcher links resolve — without a
-    // usable DATABASE_URL the psl-explorer reports "not configured" and the
-    // rdap-explorer simply offers no suggestions.
+    // The PSL Extractor, the ASN-IP Mapper, and the rdap-explorer's eTLD+1
+    // suggestion all resolve against Postgres; the rest of the gateway does
+    // not need it. The routers are always mounted so the app-switcher links
+    // resolve — without a usable DATABASE_URL the psl-explorer and the
+    // asn-ip-mapper report "not configured" and the rdap-explorer simply
+    // offers no suggestions.
     let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
     let shared_db = if db_url.trim().is_empty() {
         tracing::warn!(
-            "DATABASE_URL unset: psl-explorer reports 'not configured', rdap eTLD+1 suggestions disabled"
+            "DATABASE_URL unset: psl-explorer and asn-ip-mapper report 'not configured', rdap eTLD+1 suggestions disabled"
         );
         None
     } else {
@@ -37,11 +38,13 @@ async fn main() {
         };
         match db::Db::connect(&config).await {
             Ok(database) => {
-                tracing::info!("connected to Postgres (psl-explorer + rdap eTLD+1 suggestions)");
+                tracing::info!(
+                    "connected to Postgres (psl-explorer + asn-ip-mapper + rdap eTLD+1 suggestions)"
+                );
                 Some(database)
             }
             Err(e) => {
-                tracing::warn!(%e, "DATABASE_URL set but unreachable: psl-explorer reports 'not configured', rdap eTLD+1 suggestions disabled");
+                tracing::warn!(%e, "DATABASE_URL set but unreachable: psl-explorer and asn-ip-mapper report 'not configured', rdap eTLD+1 suggestions disabled");
                 None
             }
         }
@@ -56,6 +59,11 @@ async fn main() {
         .merge(dns_explorer::router("/dns-explorer"))
         .merge(psl_explorer::router(
             "/psl-explorer",
+            shared_db.clone(),
+            RDAP_EXPLORER_BASE,
+        ))
+        .merge(asn_ip_mapper::router(
+            "/asn-ip-mapper",
             shared_db,
             RDAP_EXPLORER_BASE,
         ));
@@ -66,7 +74,7 @@ async fn main() {
     tracing::info!(
         %host,
         port,
-        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer when configured)"
+        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer and asn-ip-mapper at /asn-ip-mapper when configured)"
     );
     axum::serve(listener, app).await.unwrap();
 }

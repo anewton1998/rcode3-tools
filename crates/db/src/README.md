@@ -233,10 +233,10 @@ holding organization by `(registry, reg_id)`. Splitting IP networks and ASN
 ranges into two tables — each carrying the org key — preserves the relationship
 between an org's ASNs and its IP networks while giving each a natural index.
 Reads: containment (`networks_contained_by` `<<=`, `networks_containing` `>>=`,
-both GiST), by-organization (`networks_for_org`/`asns_for_org`), and
-cross-resource by organization (`asns_for_ip` resolves an IP to its org's ASNs;
-`networks_for_asn` the reverse). Rows with no `reg-id` cannot resolve an org
-and are skipped.
+both GiST; `asns_containing` for the ASN-range direction), by-organization
+(`networks_for_org`/`asns_for_org`), and cross-resource by organization
+(`asns_for_ip` resolves an IP to its org's ASNs; `networks_for_asn` the
+reverse). Rows with no `reg-id` cannot resolve an org and are skipped.
 
 **Intra-batch dedup.** `INSERT .. ON CONFLICT DO UPDATE` cannot affect the same
 row twice in one statement (Postgres raises `21000`), so a batch with two rows

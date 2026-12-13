@@ -143,6 +143,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "asn-ip-mapper"
+version = "0.5.0"
+dependencies = [
+ "askama",
+ "axum",
+ "chrono",
+ "db",
+ "dotenvy",
+ "form_urlencoded",
+ "http-body-util",
+ "ipnet",
+ "serde",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-subscriber",
+ "ui-components",
+]
+
+[[package]]
 name = "astral-tokio-tar"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2666,6 +2687,7 @@ dependencies = [
 name = "rcode3-gateway"
 version = "0.5.0"
 dependencies = [
+ "asn-ip-mapper",
  "axum",
  "db",
  "dns-explorer",

@@ -1,0 +1,68 @@
+{# HTMX fragment for a successful mapping (no layout). The data-status /
+   data-orgs attributes are read by the Alpine component to record the
+   Summary history entry. #}
+<div class="mapper_result" data-status="ok" data-orgs="{{ orgs_attr }}">
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
+            <tr><td class="data_key">Query type</td><td class="info_text">{{ kind_label }}</td></tr>
+        </tbody>
+    </table>
+
+    {%- for org in orgs %}
+    <h3 class="panel_title org_header">
+        <span class="mono_text">{{ org.registry }} &middot; {{ org.reg_id }}</span>
+        {%- if let Some(cc) = &org.cc %} <span class="info_text">({{ cc }})</span>{%- endif %}
+    </h3>
+
+    <h4 class="panel_title">IP Networks ({{ org.networks.len() }})</h4>
+    {%- if org.networks.is_empty() %}
+    <p class="info_text">This organization holds no IP networks.</p>
+    {%- else %}
+    <table class="data_table">
+        <thead>
+            <tr><th>CIDR</th><th>Status</th><th>CC</th><th>Date</th><th></th></tr>
+        </thead>
+        <tbody>
+            {%- for n in &org.networks %}
+            <tr>
+                <td class="wrap_value mono_text">{{ n.cidr }}</td>
+                <td class="info_text">{{ n.status }}</td>
+                <td class="info_text">{{ n.cc }}</td>
+                <td class="info_text">{{ n.date }}</td>
+                <td><span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ n.rdap_href }}" title="Query this network in the RDAP Explorer" aria-label="Query this network in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
+            </tr>
+            {%- endfor %}
+        </tbody>
+    </table>
+    {%- if org.networks_truncated %}
+    <p class="warning_text">Showing the first {{ max_rows }} networks; the organization holds more.</p>
+    {%- endif %}
+    {%- endif %}
+
+    <h4 class="panel_title mapper_section_gap">AS Numbers ({{ org.asns.len() }})</h4>
+    {%- if org.asns.is_empty() %}
+    <p class="info_text">This organization holds no AS number allocations.</p>
+    {%- else %}
+    <table class="data_table">
+        <thead>
+            <tr><th>Allocation</th><th>Status</th><th>CC</th><th>Date</th><th></th></tr>
+        </thead>
+        <tbody>
+            {%- for a in &org.asns %}
+            <tr>
+                <td class="wrap_value mono_text">{{ a.display }}</td>
+                <td class="info_text">{{ a.status }}</td>
+                <td class="info_text">{{ a.cc }}</td>
+                <td class="info_text">{{ a.date }}</td>
+                <td><span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ a.rdap_href }}" title="Query this ASN in the RDAP Explorer" aria-label="Query this ASN in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
+            </tr>
+            {%- endfor %}
+        </tbody>
+    </table>
+    {%- if org.asns_truncated %}
+    <p class="warning_text">Showing the first {{ max_rows }} allocations; the organization holds more.</p>
+    {%- endif %}
+    {%- endif %}
+    {%- endfor %}
+</div>

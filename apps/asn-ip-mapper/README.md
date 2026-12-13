@@ -1,0 +1,91 @@
+# ASN-IP Mapper
+
+A server-rendered web app that, given an **IP address, CIDR block, or ASN**,
+returns every IP network and every AS-number allocation held by the owning
+organization — identified by the NRO `(registry, reg_id)` pair. The page shape
+mirrors the other explorers: input + help on top, **Results** and **Summary**
+(history) panels below.
+
+## How it works
+
+Resolution runs **server-side** against the NRO extended delegated-stats
+tables (`nro_ip_networks` / `nro_asn_allocations`), populated daily by the
+`nro-extended-stats` task. The browser sends the query over HTMX
+(`GET /api/map?query=…`), and the app:
+
+1. **Classifies** the input — IP address, CIDR, or ASN (a bare address
+   becomes a `/32` or `/128` host; an optional `AS` prefix is accepted).
+2. **Resolves the organization(s)** — finds the delegation row(s) that
+   *contain* the resource (`network >>= $1` for IP/CIDR,
+   `$1 BETWEEN asn_start AND asn_end` for an ASN) and takes the distinct
+   non-null `(registry, reg_id)` pairs off them.
+3. **Fans out** — for each org, returns its *full* set of networks and ASN
+   allocations (`networks_for_org` / `asns_for_org`), not just the
+   containing block.
+4. **Renders** one result fragment grouped by org, with a
+   `( RDAP )` link on every network and ASN.
+
+The Summary history stays client-side (Alpine + `localStorage`), exactly like
+the other explorers.
+
+## Inline RDAP links
+
+Every network and ASN row carries a `( RDAP )` link that opens the RDAP
+Explorer (same tab) and auto-runs the matching query:
+
+- IPv4 network → `{rdap_base}?query=192.0.2.0/24&type=ip_v4_cidr`
+- IPv6 network → `{rdap_base}?query=2001:db8::/32&type=ip_v6_cidr`
+- ASN → `{rdap_base}?query=64496&type=as_number` (a range links its start,
+  the canonical handle)
+
+The RDAP base is configurable via `RDAP_EXPLORER_BASE` (default
+`/rdap-explorer`); the gateway passes the same base it mounts the RDAP
+Explorer at, so the two can't drift.
+
+## Guardrails
+
+Unlike the other explorers, one query can resolve to a large set, so the
+mapper caps the answer rather than emitting an unbounded page:
+
+- **≤ 8 organizations** per query (`MAX_ORGS`). A resource normally maps to
+  exactly one; a broad CIDR could straddle several, and past the cap the
+  answer is "query a more specific resource".
+- **≤ 1000 rows per category** per org (`MAX_ROWS`). Big LIRs and cloud
+  providers hold thousands of blocks; the cap keeps the fragment renderable,
+  with a truncation note when it bites.
+- Rows with **no `reg-id`** cannot resolve an org and are reported as such
+  rather than silently dropped.
+
+User-level failures (empty input, invalid resource, no delegation, too many
+orgs) render as a 200 error fragment so the browser always swaps something
+in; only a database failure returns 5xx. The fragment root carries
+`data-status="ok|error"` and `data-orgs="arin/ORANGE-TEST, …"`, which the
+Alpine component reads to record the Summary history entry.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Explorer page (`askama` `explorer.html`, `no-store`) |
+| `GET /api/map?query=…` | HTMX fragment: resolve + render the result |
+| `POST /api/settings` | Status fragment (parity with the other explorers) |
+| `GET /base.css` | The global stylesheet |
+| `GET /static/*` | Static assets (vendor JS, fonts, images) |
+
+## Running
+
+```sh
+just pg-up && just db-migrate        # a local Postgres with the schema
+just nro-extended-stats             # populate the delegation tables
+just run-mapper                     # standalone on PORT (default 3000)
+# or via the gateway (mounts /asn-ip-mapper when DATABASE_URL is set):
+just run
+```
+
+The app needs `DATABASE_URL` pointing at a Postgres whose `nro_ip_networks` /
+`nro_asn_allocations` tables are populated. The gateway always mounts the app
+so the app-switcher link resolves; without a usable `DATABASE_URL` it renders
+a "not configured" page instead of a 404.
+
+Share links (`/asn-ip-mapper?query=8.8.8.8`) pre-fill and auto-run the
+lookup on page load.

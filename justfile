@@ -58,6 +58,10 @@ run-dns:
 run-psl:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p psl-explorer
 
+# Run the asn-ip-mapper server (requires DATABASE_URL with populated nro_ip_networks / nro_asn_allocations tables).
+run-mapper:
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p asn-ip-mapper
+
 # Run the combined rcode3-tools server.
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools
