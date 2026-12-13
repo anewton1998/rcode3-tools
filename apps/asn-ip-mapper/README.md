@@ -83,8 +83,9 @@ mapper caps the answer rather than emitting an unbounded page:
 User-level failures (empty input, invalid resource, no delegation, too many
 orgs) render as a 200 error fragment so the browser always swaps something
 in; only a database failure returns 5xx. The fragment root carries
-`data-status="ok|error"` and `data-orgs="arin/ORANGE-TEST, …"`, which the
-Alpine component reads to record the Summary history entry.
+`data-status="ok|error"` and a `data-summary="arin: 2 IP networks, 1 ASN"`
+subtitle (registry + counts, no reg-id), which the Alpine component reads
+to record the Summary history entry.
 
 ## Routes
 

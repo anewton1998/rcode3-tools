@@ -19,7 +19,11 @@
     //   last writer wins. Accepted for a single-user lookup tool.
     window.asnIpMapper = function () {
         const HISTORY_KEY = 'asnip-history';
-        const HISTORY_VERSION = 1;
+        // v2: the subtitle is a `registry: N IP networks, M ASNs` summary
+        // instead of the old `registry/reg_id` list. Bumping the version
+        // drops pre-existing v1 entries (which carried the reg-id) rather
+        // than rendering them under the new label.
+        const HISTORY_VERSION = 2;
         const HISTORY_MAX = 50;
         const QUERY_MAX = 128; // IPs, CIDRs and ASNs are short
         const ERROR_MAX = 500;
@@ -37,8 +41,9 @@
                 id: raw.id,
                 name: raw.name,
                 status: raw.status,
-                // The resolved organization(s), shown as a subtitle in the list.
-                orgs: typeof raw.orgs === 'string' ? raw.orgs.slice(0, QUERY_MAX * 4) : '',
+                // The resolved org summary (registry + counts), shown as a
+                // subtitle in the list.
+                summary: typeof raw.summary === 'string' ? raw.summary.slice(0, QUERY_MAX * 4) : '',
                 error: typeof raw.error === 'string' ? raw.error.slice(0, ERROR_MAX) : '',
                 time: typeof raw.time === 'string' ? raw.time : '',
             };
@@ -82,7 +87,7 @@
                     id: Date.now() * 1000 + (seq++ % 1000),
                     name: q.slice(0, QUERY_MAX),
                     status: 'ok',
-                    orgs: '',
+                    summary: '',
                     error: '',
                     time: new Date().toLocaleString(),
                 };
@@ -94,7 +99,7 @@
                         { target: '#mapper-results', swap: 'innerHTML' });
                     const root = document.querySelector('#mapper-results .mapper_result');
                     if (root && root.dataset.status === 'ok') {
-                        entry.orgs = (root.dataset.orgs || '').slice(0, QUERY_MAX * 4);
+                        entry.summary = (root.dataset.summary || '').slice(0, QUERY_MAX * 4);
                     } else {
                         entry.status = 'error';
                         entry.error = root
@@ -267,7 +272,7 @@
                                 </span>
                             </div>
                             <div class="history_meta">
-                                <span class="history_type" x-show="entry.status === 'ok'" x-text="'orgs: ' + entry.orgs"></span>
+                                <span class="history_type" x-show="entry.status === 'ok'" x-text="entry.summary"></span>
                                 <span class="history_time" x-text="entry.time"></span>
                             </div>
                             <div class="history_error" x-show="entry.status === 'error'" x-text="entry.error"></div>

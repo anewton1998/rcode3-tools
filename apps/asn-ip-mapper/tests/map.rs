@@ -140,8 +140,9 @@ async fn map_from_ip_returns_full_org_holdings() {
     assert!(body.contains("198.51.100.0/24"));
     assert!(!body.contains("203.0.113.0/24"));
     assert!(body.contains("AS64496 – AS64500"));
-    // AND the orgs attribute carries the resolved org for the history panel
-    assert!(body.contains("data-orgs=\"arin/ORANGE-TEST\""));
+    // AND the summary attribute carries the registry + counts (no reg-id)
+    // for the history panel
+    assert!(body.contains("data-summary=\"arin: 2 IP networks, 1 ASN\""));
 }
 
 #[tokio::test]

@@ -86,8 +86,9 @@ struct ResultFound {
     queried: String,
     kind_label: &'static str,
     orgs: Vec<OrgBlock>,
-    /// Comma-joined `registry/reg_id` list for the Summary history subtitle.
-    orgs_attr: String,
+    /// Per-org `registry: N IP networks, M ASNs` summary for the Summary
+    /// history subtitle. Deliberately omits the reg-id.
+    summary_attr: String,
     max_rows: usize,
 }
 
@@ -259,6 +260,34 @@ fn asn_display(start: i64, end: i64) -> String {
     } else {
         format!("AS{start} – AS{end}")
     }
+}
+
+/// `N <noun>` with naive English pluralization (only the noun takes the `s`).
+fn counted(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("{n} {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// The Summary-panel subtitle for the resolved orgs: each org's registry
+/// with its displayed network and ASN counts, joined by ` · `. The reg-id
+/// is intentionally left out; the counts are the (capped) ones shown in
+/// the result tables, so the summary matches what the user sees.
+fn summary_attr(blocks: &[OrgBlock]) -> String {
+    blocks
+        .iter()
+        .map(|b| {
+            format!(
+                "{}: {}, {}",
+                b.registry,
+                counted(b.networks.len(), "IP network"),
+                counted(b.asns.len(), "ASN")
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 fn network_row(rdap_base: &str, row: &IpNetworkRow) -> NetworkRow {
@@ -455,16 +484,12 @@ async fn map(
         });
     }
 
-    let orgs_attr = orgs
-        .iter()
-        .map(|org| format!("{}/{}", org.registry, org.reg_id))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let summary_attr = summary_attr(&blocks);
 
     let fragment = ResultFound {
         queried: trimmed.to_string(),
         kind_label: resource.kind_label(),
-        orgs_attr,
+        summary_attr,
         max_rows: MAX_ROWS,
         orgs: blocks,
     };
@@ -709,6 +734,68 @@ mod tests {
     fn asn_display_covers_single_and_range() {
         assert_eq!(asn_display(65551, 65551), "AS65551");
         assert_eq!(asn_display(64496, 64500), "AS64496 – AS64500");
+    }
+
+    fn org_block(registry: &str, nets: usize, asns: usize) -> OrgBlock {
+        let net = || NetworkRow {
+            cidr: "192.0.2.0/24".into(),
+            status: "assigned".into(),
+            cc: "us".into(),
+            date: "—".into(),
+            rdap_href: "#".into(),
+        };
+        let asn = || AsnRow {
+            display: "AS64496".into(),
+            status: "assigned".into(),
+            cc: "us".into(),
+            date: "—".into(),
+            rdap_href: "#".into(),
+        };
+        OrgBlock {
+            registry: registry.to_string(),
+            reg_id: format!("{registry}-REGID"),
+            cc: None,
+            networks: (0..nets).map(|_| net()).collect(),
+            asns: (0..asns).map(|_| asn()).collect(),
+            networks_truncated: false,
+            asns_truncated: false,
+        }
+    }
+
+    #[test]
+    fn counted_pluralizes_only_the_noun() {
+        assert_eq!(counted(1, "IP network"), "1 IP network");
+        assert_eq!(counted(2, "IP network"), "2 IP networks");
+        assert_eq!(counted(0, "ASN"), "0 ASNs");
+        assert_eq!(counted(3, "ASN"), "3 ASNs");
+    }
+
+    #[test]
+    fn summary_attr_lists_registry_and_counts_without_reg_id() {
+        // GIVEN two resolved orgs with different holdings
+        let blocks = vec![org_block("arin", 2, 1), org_block("ripencc", 0, 0)];
+
+        // WHEN summarized
+        let s = summary_attr(&blocks);
+
+        // THEN each org shows registry + counts joined by ` · `, and the
+        // reg-id never appears
+        assert_eq!(
+            s,
+            "arin: 2 IP networks, 1 ASN · ripencc: 0 IP networks, 0 ASNs"
+        );
+        assert!(!s.contains("REGID"), "reg-id must not leak: {s}");
+    }
+
+    #[test]
+    fn summary_attr_single_org_uses_singular_and_no_separator() {
+        let blocks = vec![org_block("arin", 1, 1)];
+        assert_eq!(summary_attr(&blocks), "arin: 1 IP network, 1 ASN");
+    }
+
+    #[test]
+    fn summary_attr_empty_is_empty() {
+        assert_eq!(summary_attr(&[]), "");
     }
 
     #[test]

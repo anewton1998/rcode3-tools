@@ -1,7 +1,7 @@
 {# HTMX fragment for a successful mapping (no layout). The data-status /
-   data-orgs attributes are read by the Alpine component to record the
+   data-summary attributes are read by the Alpine component to record the
    Summary history entry. #}
-<div class="mapper_result" data-status="ok" data-orgs="{{ orgs_attr }}">
+<div class="mapper_result" data-status="ok" data-summary="{{ summary_attr }}">
     <table class="data_table">
         <tbody>
             <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
