@@ -64,9 +64,10 @@ async fn main() {
         ))
         .merge(asn_ip_mapper::router(
             "/asn-ip-mapper",
-            shared_db,
+            shared_db.clone(),
             RDAP_EXPLORER_BASE,
-        ));
+        ))
+        .merge(geofeeds::router("/geofeeds", shared_db, RDAP_EXPLORER_BASE));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
@@ -74,7 +75,7 @@ async fn main() {
     tracing::info!(
         %host,
         port,
-        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer and asn-ip-mapper at /asn-ip-mapper when configured)"
+        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer, asn-ip-mapper at /asn-ip-mapper and geofeeds at /geofeeds when configured)"
     );
     axum::serve(listener, app).await.unwrap();
 }

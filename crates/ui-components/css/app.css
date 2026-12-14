@@ -497,6 +497,13 @@
 	margin-top: 1.5em;
 }
 
+/* Geofeeds result: clear vertical gaps between stacked entry blocks and
+   between the fallback diagnostic sections (panel_title zeroes its top
+   margin, so the sections would otherwise sit flush). */
+.geofeeds_result .geofeeds_section_gap {
+	margin-top: 1.5em;
+}
+
 .mapper_result .mapper_section_gap {
 	margin-top: 1.5em;
 }

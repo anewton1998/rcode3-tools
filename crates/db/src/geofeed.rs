@@ -5,6 +5,7 @@
 
 use std::net::IpAddr;
 
+use chrono::{DateTime, Utc};
 use ipnet::IpNet;
 use sqlx::{FromRow, Postgres, Transaction, Type};
 use strum::{AsRefStr, Display, EnumIter, EnumString};
@@ -517,6 +518,107 @@ pub async fn find_containing(db: &Db, query: IpNet) -> Result<Vec<GeofeedEntryRo
     .fetch_all(db.pool())
     .await?;
     Ok(rows.into_iter().map(EntryRow::into_row).collect())
+}
+
+/// A contained geofeed entry with its full provenance, for the Geofeeds app's
+/// result table.
+///
+/// Unlike [`ContainedEntryRow`] (the distinct-prefix listing), this keeps the
+/// per-row `repaired` flag, the row's `created_at`, and the `registry` of the
+/// RDAP result the entry hangs off — the fields a reader needs to judge and
+/// trace a feed line.
+#[derive(Debug, Clone)]
+pub struct ContainedDetailRow {
+    /// The line's network.
+    pub prefix: IpNet,
+    /// Country code in canonical uppercase, if stored.
+    pub alpha2code: Option<String>,
+    /// Region, if stored.
+    pub region: Option<String>,
+    /// City, if stored.
+    pub city: Option<String>,
+    /// Postal code, if stored.
+    pub postal_code: Option<String>,
+    /// Source line number.
+    pub line_number: i64,
+    /// Whether the line was accepted only after a recoverable-error repair.
+    pub repaired: bool,
+    /// When the row was written.
+    pub created_at: DateTime<Utc>,
+    /// The `rdap_results.address` this entry maps back to.
+    pub rdap_result_address: IpAddr,
+    /// The RIR of that RDAP result.
+    pub registry: Registry,
+    /// The geofeed URL that advertised this line, if the RDAP result recorded one.
+    pub geofeed_href: Option<String>,
+}
+
+/// Private decode row: the two `inet` columns arrive as `IpNet`;
+/// `rdap_result_address` is narrowed to `IpAddr` in [`ContainedDetailRow`].
+#[derive(Debug, FromRow)]
+struct DetailRow {
+    prefix: IpNet,
+    alpha2code: Option<String>,
+    region: Option<String>,
+    city: Option<String>,
+    postal_code: Option<String>,
+    line_number: i64,
+    repaired: bool,
+    created_at: DateTime<Utc>,
+    rdap_result_address: IpNet,
+    registry: Registry,
+    geofeed_href: Option<String>,
+}
+
+impl DetailRow {
+    fn into_row(self) -> ContainedDetailRow {
+        ContainedDetailRow {
+            prefix: self.prefix,
+            alpha2code: self.alpha2code,
+            region: self.region,
+            city: self.city,
+            postal_code: self.postal_code,
+            line_number: self.line_number,
+            repaired: self.repaired,
+            created_at: self.created_at,
+            rdap_result_address: self.rdap_result_address.network(),
+            registry: self.registry,
+            geofeed_href: self.geofeed_href,
+        }
+    }
+}
+
+/// Every `contained` entry whose `prefix` equals or contains `query`
+/// (`prefix >>= $1`), ordered by prefix then id, capped at `limit`.
+///
+/// This is the Geofeeds app's primary read: feed lines that (a) were contained
+/// within their advertising RDAP network (not overclaiming) and (b) whose
+/// prefix covers the entered address or block — so every displayed prefix
+/// actually contains what was queried.
+///
+/// The containment test is a GiST `inet_ops` seek on the `geofeed_entries_prefix_idx`
+/// index over `prefix`. `inet` containment never crosses address families, so a
+/// v4 query can never match a v6 prefix and vice versa.
+pub async fn find_contained_covering(
+    db: &Db,
+    query: IpNet,
+    limit: i64,
+) -> Result<Vec<ContainedDetailRow>> {
+    let rows = sqlx::query_as::<_, DetailRow>(
+        "SELECT e.prefix, e.alpha2code, e.region, e.city, e.postal_code, e.line_number,
+                e.repaired, e.created_at, e.rdap_result_address, r.registry, r.geofeed_href
+         FROM geofeed_entries e
+         JOIN rdap_results r ON r.address = e.rdap_result_address
+         WHERE e.claim = 'contained'
+           AND e.prefix >>= $1
+         ORDER BY e.prefix, e.id
+         LIMIT $2",
+    )
+    .bind(query)
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(DetailRow::into_row).collect())
 }
 
 /// Count the entries currently stored for `rdap_address`.

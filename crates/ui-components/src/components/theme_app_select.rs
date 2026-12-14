@@ -8,12 +8,14 @@ use crate::theme::Theme;
 /// new app is a one-line change here rather than a per-app edit. The URLs assume
 /// the merged gateway topology (home at `/`, RDAP Explorer at
 /// `/rdap-explorer`, DNS Explorer at `/dns-explorer`, PSL Extractor at
-/// `/psl-explorer`, ASN-IP Mapper at `/asn-ip-mapper`).
+/// `/psl-explorer`, ASN-IP Mapper at `/asn-ip-mapper`, Geofeeds at
+/// `/geofeeds`).
 pub const APP_LINKS: &[(&str, &str)] = &[
     ("RDAP Explorer", "/rdap-explorer"),
     ("DNS Explorer", "/dns-explorer"),
     ("PSL Extractor", "/psl-explorer"),
     ("ASN-IP Mapper", "/asn-ip-mapper"),
+    ("Geofeeds", "/geofeeds"),
     ("rcode3 tools", "/"),
 ];
 

@@ -1,0 +1,55 @@
+{# HTMX fragment for a successful lookup (no layout). The data-status /
+   data-summary attributes are read by the Alpine component to record the
+   Summary history entry. Country and region names were resolved server-side
+   via rust_iso3166; only the display strings reach the browser.
+
+   Each entry is a key/value block (data_key / wrap_value), the same shape
+   the other explorers use — the entry's prefix is its identity and goes in
+   the block heading. #}
+<div class="geofeeds_result" data-status="ok" data-summary="{{ summary_attr }}">
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
+            <tr><td class="data_key">Query type</td><td class="info_text">{{ kind_label }}</td></tr>
+            <tr><td class="data_key">Entries</td><td class="info_text">{{ entries.len() }}</td></tr>
+        </tbody>
+    </table>
+
+    <h4 class="panel_title geofeeds_section_gap">Contained Geofeed Entries ({{ entries.len() }})</h4>
+    {%- for (i, e) in entries.iter().enumerate() %}
+    <h5 class="panel_title geofeeds_section_gap">{{ i + 1 }} &middot; <span class="mono_text">{{ e.prefix }}</span></h5>
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Country</td><td class="wrap_value">{{ e.country }}</td></tr>
+            <tr><td class="data_key">Region</td><td class="wrap_value">{{ e.region }}</td></tr>
+            <tr><td class="data_key">City</td><td class="wrap_value">{{ e.city }}</td></tr>
+            <tr><td class="data_key">Postal code</td><td class="wrap_value">{{ e.postal_code }}</td></tr>
+            <tr><td class="data_key">Source line</td><td class="info_text">{{ e.line_number }}</td></tr>
+            <tr>
+                <td class="data_key">Repaired</td>
+                <td class="wrap_value">
+                    {%- if e.repaired -%}
+                    <span class="warning_text" title="This line failed strict RFC 8805 validation and was accepted after a recoverable repair; the geo fields shown are the repaired values.">yes</span>
+                    {%- else -%}
+                    <span class="info_text">no</span>
+                    {%- endif -%}
+                </td>
+            </tr>
+            <tr><td class="data_key">Created</td><td class="info_text">{{ e.created_at }}</td></tr>
+            <tr>
+                <td class="data_key">RDAP result</td>
+                <td class="wrap_value mono_text">{{ e.registry }} &middot; {{ e.rdap_result_address }} <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ e.rdap_href }}" title="Query this address in the RDAP Explorer" aria-label="Query this address in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
+            </tr>
+            {%- if let Some(href) = &e.geofeed_href %}
+            <tr>
+                <td class="data_key">Geofeed</td>
+                <td class="wrap_value mono_text">{{ href }}<a class="geofeed_download" href="{{ href }}" target="_blank" rel="noopener noreferrer" title="Download the geofeed CSV" aria-label="Download the geofeed CSV">&#x21E3;</a></td>
+            </tr>
+            {%- endif %}
+        </tbody>
+    </table>
+    {%- endfor %}
+    {%- if truncated %}
+    <p class="warning_text geofeeds_section_gap">Showing the first {{ max_rows }} entries; more may exist.</p>
+    {%- endif %}
+</div>

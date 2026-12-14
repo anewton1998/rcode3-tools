@@ -1,0 +1,35 @@
+{% extends "layout.html" %}
+
+{% block title %}Geofeeds — Not Configured{% endblock %}
+
+{% block content %}
+<main class="main_panel">
+    <header class="site_banner">
+        <a href="{{ home_url }}"><img src="{{ base }}/static/images/logo-1024.png" alt="rcode3 logo" class="site_logo"></a>
+        <rcode3-site-name>geofeeds</rcode3-site-name>
+        {{ theme_app_html|safe }}
+    </header>
+
+    <section class="panel">
+        <h2 class="panel_title">Not configured</h2>
+        <p class="warning_text">
+            The Geofeeds app resolves resources against the
+            <code class="info_text">geofeed_entries</code>,
+            <code class="info_text">geofeed_errors</code>,
+            <code class="info_text">rdap_errors</code>, and
+            <code class="info_text">rdap_results</code> tables in a Postgres
+            database, but this server was started without a
+            <code class="info_text">DATABASE_URL</code>.
+        </p>
+        <p>
+            To enable it, point <code class="info_text">DATABASE_URL</code> at a
+            Postgres database populated by the <code class="info_text">nro-dequeue</code>
+            task pipeline, then restart the server.
+        </p>
+        <p class="info_text">
+            Locally: <code>just pg-up &amp;&amp; just db-migrate</code>, then set
+            <code>DATABASE_URL</code> (or run the gateway with it) and restart.
+        </p>
+    </section>
+</main>
+{% endblock %}

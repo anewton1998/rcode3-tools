@@ -9,6 +9,7 @@ axum.workspace = true
 db = { path = "../../crates/db" }
 dns-explorer = { path = "../dns-explorer" }
 dotenvy.workspace = true
+geofeeds = { path = "../geofeeds" }
 psl-explorer = { path = "../psl-explorer" }
 rdap-explorer = { path = "../rdap-explorer" }
 rcode3-tools = { path = "../rcode3-tools" }

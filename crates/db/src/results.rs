@@ -500,6 +500,71 @@ pub async fn get_rdap_result(db: &Db, address: IpAddr) -> Result<Option<RdapResu
     Ok(row.map(RdapRow::into_result))
 }
 
+/// A lightweight summary of a stored RDAP result, for range listings that need
+/// provenance but not the response body.
+///
+/// Deliberately excludes `response` (the full RDAP JSON) and the geofeed
+/// bytes: the Geofeeds app's fallback listing shows *what* was queried and
+/// whether a feed was advertised, not the payload.
+#[derive(Debug, Clone)]
+pub struct ResultSummaryRow {
+    /// The queried address.
+    pub address: IpAddr,
+    /// The RIR registry that served it.
+    pub registry: Registry,
+    /// The advertised RFC 9877 geofeed URL, if any.
+    pub geofeed_href: Option<String>,
+    /// When this row was last written.
+    pub queried_at: DateTime<Utc>,
+}
+
+/// Private decode row: `address` arrives as `IpNet` and is narrowed to
+/// `IpAddr` in [`ResultSummaryRow`].
+#[derive(Debug, FromRow)]
+struct SummaryRow {
+    address: IpNet,
+    registry: Registry,
+    geofeed_href: Option<String>,
+    queried_at: DateTime<Utc>,
+}
+
+impl SummaryRow {
+    fn into_row(self) -> ResultSummaryRow {
+        ResultSummaryRow {
+            address: self.address.network(),
+            registry: self.registry,
+            geofeed_href: self.geofeed_href,
+            queried_at: self.queried_at,
+        }
+    }
+}
+
+/// Summaries of every stored result whose address lies inside `query`,
+/// ordered by address, capped at `limit`.
+///
+/// A b-tree range seek on the `rdap_results` primary key using host-route
+/// bounds: every stored `address` is a host route (`/32` or `/128`), and
+/// `inet` orders by family, then address, then mask — so
+/// `>= network/host AND <= broadcast/host` selects exactly the host routes
+/// inside `query`, and never cross-matches the other family.
+pub async fn find_within(db: &Db, query: IpNet, limit: i64) -> Result<Vec<ResultSummaryRow>> {
+    let lower = IpNet::from(query.network());
+    let upper = IpNet::from(query.broadcast());
+    let rows = sqlx::query_as::<_, SummaryRow>(
+        "SELECT address, registry, geofeed_href, queried_at
+         FROM rdap_results
+         WHERE address >= $1 AND address <= $2
+         ORDER BY address
+         LIMIT $3",
+    )
+    .bind(lower)
+    .bind(upper)
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(SummaryRow::into_row).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::STALE_CLAUSE;

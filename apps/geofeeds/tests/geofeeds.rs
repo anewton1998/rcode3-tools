@@ -1,0 +1,516 @@
+//! Integration tests for the Geofeeds app's HTMX endpoint against a real
+//! Postgres (via `db::testutil`), covering the contained-entries path, the
+//! repaired/created_at/rdap_result_address display fields, the no-entries
+//! fallback to the error stores, and the not-configured page.
+//! Run with `cargo test -p geofeeds` (the dev-dependency enables
+//! `db/testutil`; the workspace gate `just test` covers it too).
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry};
+use db::geofeed_errors::{self, GeofeedErrorKind, GeofeedErrorSeverity, NewGeofeedError};
+use db::rdap_errors::{self, NewRdapError, RdapErrorKind, RdapErrorSeverity};
+use db::results::{self, Registry};
+use db::testutil::fresh_db;
+use http_body_util::BodyExt;
+use std::net::IpAddr;
+use tower::ServiceExt;
+
+/// Seed an RDAP result row (the FK parent for geofeed entries).
+async fn seed_result(db: &db::Db, addr: &str, href: Option<&str>) {
+    let address: IpAddr = addr.parse().unwrap();
+    results::upsert_rdap_result(
+        db,
+        address,
+        Registry::Arin,
+        None,
+        None,
+        "{}",
+        href,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("seed rdap result");
+}
+
+/// Seed geofeed entries hanging off `addr`.
+async fn seed_entries(db: &db::Db, addr: &str, entries: &[NewGeofeedEntry]) {
+    let address: IpAddr = addr.parse().unwrap();
+    let mut tx = db.pool().begin().await.expect("begin tx");
+    geofeed::replace_entries(&mut tx, address, entries)
+        .await
+        .expect("seed entries");
+    tx.commit().await.expect("commit");
+}
+
+fn entry(prefix: &str, claim: GeofeedClaim, repaired: bool) -> NewGeofeedEntry {
+    NewGeofeedEntry {
+        prefix: prefix.parse().unwrap(),
+        claim,
+        sig_claim: GeofeedClaim::NotApplicable,
+        alpha2code: Some("US".to_string()),
+        region: Some("US-CA".to_string()),
+        city: Some("Mountain View".to_string()),
+        postal_code: Some("94043".to_string()),
+        line_number: 7,
+        repaired,
+    }
+}
+
+/// Issue a GET /api/geofeeds?query=<query> against a fresh router on `db`.
+async fn lookup(db: db::Db, query: &str) -> (StatusCode, String) {
+    let app = geofeeds::router("/", Some(db), "/rdap-explorer");
+    let qs = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", query)
+        .finish();
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/geofeeds?{qs}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&body).to_string())
+}
+
+#[tokio::test]
+async fn contained_entries_render_with_iso_names_and_provenance() {
+    // GIVEN a result with one clean and one repaired contained entry
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", Some("https://example.com/feed.csv")).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[
+            entry("192.0.2.0/24", GeofeedClaim::Contained, false),
+            entry("192.0.2.0/25", GeofeedClaim::Contained, true),
+        ],
+    )
+    .await;
+
+    // WHEN querying the result address (both prefixes contain it)
+    let (status, body) = lookup(ctx.db.clone(), "192.0.2.1").await;
+
+    // THEN both entries render with server-side ISO 3166 enrichment
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("United States of America (US)"));
+    assert!(body.contains("California"));
+    assert!(body.contains("Mountain View"));
+    assert!(body.contains("192.0.2.0/24"));
+    assert!(body.contains("192.0.2.0/25"));
+    // AND the repaired entry is flagged, with the note explaining that the
+    // displayed geo values are the repaired ones, while the clean entry is
+    // explicitly "no"
+    assert!(body.contains(">yes<"));
+    assert!(body.contains("accepted after a recoverable repair"));
+    assert!(body.contains(">no<"));
+    // AND the created timestamp and rdap_result_address are shown
+    assert!(body.contains("UTC"));
+    assert!(body.contains("192.0.2.1"));
+    // AND the advertised geofeed href renders with a download arrow
+    assert!(body.contains("https://example.com/feed.csv"));
+    assert!(body.contains("geofeed_download"));
+    // AND the summary attribute counts the entries
+    assert!(body.contains("data-summary=\"2 contained geofeed entries\""));
+}
+
+#[tokio::test]
+async fn query_excludes_sibling_prefixes_that_do_not_contain_it() {
+    // GIVEN a feed of sibling /24s advertised under one RDAP result — the
+    // shape that previously leaked every line of the feed regardless of the
+    // queried address
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "45.4.104.0", None).await;
+    seed_entries(
+        &ctx.db,
+        "45.4.104.0",
+        &[
+            entry("45.4.104.0/24", GeofeedClaim::Contained, false),
+            entry("45.4.105.0/24", GeofeedClaim::Contained, false),
+            entry("45.4.106.0/24", GeofeedClaim::Contained, false),
+            entry("45.4.107.0/24", GeofeedClaim::Contained, false),
+        ],
+    )
+    .await;
+
+    // WHEN querying 45.4.104.0
+    let (status, body) = lookup(ctx.db.clone(), "45.4.104.0").await;
+
+    // THEN only the prefix that actually contains the queried address renders
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("45.4.104.0/24"));
+    assert!(!body.contains("45.4.105.0/24"));
+    assert!(!body.contains("45.4.106.0/24"));
+    assert!(!body.contains("45.4.107.0/24"));
+    assert!(body.contains("data-summary=\"1 contained geofeed entry\""));
+}
+
+#[tokio::test]
+async fn entries_render_as_key_value_rows() {
+    // GIVEN a single contained entry
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[entry("192.0.2.0/24", GeofeedClaim::Contained, false)],
+    )
+    .await;
+
+    // WHEN queried
+    let (_, body) = lookup(ctx.db.clone(), "192.0.2.1").await;
+
+    // THEN every field is its own labelled key/value line, in the same
+    // data_key shape the other explorers use
+    for key in [
+        "Queried",
+        "Query type",
+        "Entries",
+        "Country",
+        "Region",
+        "City",
+        "Postal code",
+        "Source line",
+        "Repaired",
+        "Created",
+        "RDAP result",
+    ] {
+        assert!(
+            body.contains(&format!("<td class=\"data_key\">{key}</td>")),
+            "missing key/value row for {key}"
+        );
+    }
+
+    // AND with no advertised geofeed href, the Geofeed row is absent
+    assert!(!body.contains(">Geofeed<"));
+}
+
+#[tokio::test]
+async fn non_contained_claims_are_excluded() {
+    // GIVEN entries whose claim is not `contained`
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[
+            entry("192.0.3.0/24", GeofeedClaim::Overclaimed, false),
+            entry("192.0.2.0/23", GeofeedClaim::PartiallyOverclaimed, false),
+        ],
+    )
+    .await;
+
+    // WHEN querying the result address
+    let (status, body) = lookup(ctx.db.clone(), "192.0.2.1").await;
+
+    // THEN no entries render — but the rdap_results parent row exists, so
+    // the fallback fragment shows the RDAP result context instead
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("RDAP Result Context (1)"));
+    assert!(body.contains("no entries — 1 RDAP result"));
+    // AND the non-contained prefixes never appear
+    assert!(!body.contains("192.0.3.0/24"));
+    assert!(!body.contains("192.0.2.0/23"));
+}
+
+#[tokio::test]
+async fn cidr_query_finds_containing_entries_across_results() {
+    // GIVEN contained entries whose prefixes cover a /24, under two different
+    // result addresses
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", None).await;
+    seed_result(&ctx.db, "192.0.2.200", None).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[entry("192.0.2.0/23", GeofeedClaim::Contained, false)],
+    )
+    .await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.200",
+        &[entry("192.0.0.0/16", GeofeedClaim::Contained, false)],
+    )
+    .await;
+    // AND one whose prefix does not cover the queried block
+    seed_result(&ctx.db, "198.51.100.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "198.51.100.1",
+        &[entry("198.51.100.0/24", GeofeedClaim::Contained, false)],
+    )
+    .await;
+
+    // WHEN querying the /24
+    let (status, body) = lookup(ctx.db.clone(), "192.0.2.0/24").await;
+
+    // THEN both covering entries render, the non-covering one does not
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("192.0.2.0/23"));
+    assert!(body.contains("192.0.0.0/16"));
+    assert!(!body.contains("198.51.100.0/24"));
+    assert!(body.contains("data-summary=\"2 contained geofeed entries\""));
+}
+
+#[tokio::test]
+async fn no_entries_falls_back_to_error_stores() {
+    // GIVEN no entries, but geofeed and RDAP errors recorded under a
+    // query network that covers the queried address
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "203.0.113.7".parse().unwrap();
+    let range = (
+        "203.0.113.0".parse::<IpAddr>().unwrap(),
+        "203.0.113.255".parse::<IpAddr>().unwrap(),
+    );
+    geofeed_errors::replace_errors(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        Some(range),
+        &[NewGeofeedError {
+            href: "https://example.com/broken.csv".to_string(),
+            kind: GeofeedErrorKind::Fetch,
+            severity: GeofeedErrorSeverity::Error,
+            code: "http_status".to_string(),
+            line_number: None,
+            field: None,
+            value: None,
+            detail: "HTTP 404 from feed server".to_string(),
+        }],
+    )
+    .await
+    .expect("seed geofeed error");
+    rdap_errors::replace_errors(
+        &ctx.db,
+        addr,
+        Registry::Arin,
+        None,
+        Some(range),
+        &[NewRdapError {
+            kind: RdapErrorKind::Status,
+            severity: RdapErrorSeverity::Error,
+            code: "not_found".to_string(),
+            detail: "404 for delegated block".to_string(),
+        }],
+    )
+    .await
+    .expect("seed rdap error");
+
+    // WHEN querying an address inside the recorded range
+    let (status, body) = lookup(ctx.db.clone(), "203.0.113.7").await;
+
+    // THEN the fallback fragment shows both error categories
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("No contained geofeed entries"));
+    assert!(body.contains("Geofeed Errors (1)"));
+    assert!(body.contains("https://example.com/broken.csv"));
+    assert!(body.contains("http_status"));
+    assert!(body.contains("RDAP Query Errors (1)"));
+    assert!(body.contains("not_found"));
+    assert!(body.contains("no entries — 1 geofeed error, 1 RDAP error"));
+}
+
+#[tokio::test]
+async fn rdap_result_context_shows_missing_feed_advertisement() {
+    // GIVEN a successful RDAP result that advertised no geofeed, and no
+    // entries or errors
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "198.51.100.9", None).await;
+
+    // WHEN querying that address
+    let (status, body) = lookup(ctx.db.clone(), "198.51.100.9").await;
+
+    // THEN the fallback fragment shows the RDAP result context
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"ok\""));
+    assert!(body.contains("RDAP Result Context (1)"));
+    assert!(body.contains("none advertised"));
+    assert!(body.contains("no entries — 1 RDAP result"));
+}
+
+#[tokio::test]
+async fn ipv6_queries_resolve_contained_entries() {
+    // GIVEN a v6 host-route result with a contained entry under it
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "2001:db8::1", None).await;
+    seed_entries(
+        &ctx.db,
+        "2001:db8::1",
+        &[entry("2001:db8::/64", GeofeedClaim::Contained, false)],
+    )
+    .await;
+
+    // WHEN querying a v6 CIDR the entry prefix covers (equal here)
+    let (status, body) = lookup(ctx.db.clone(), "2001:db8::/64").await;
+    // THEN the entry resolves with its ISO names
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("IPv6 CIDR"));
+    assert!(body.contains("2001:db8::/64"));
+    assert!(body.contains("United States of America (US)"));
+    assert!(body.contains("California"));
+
+    // AND WHEN querying the exact v6 host address (/128 degenerate range)
+    let (status, body) = lookup(ctx.db.clone(), "2001:db8::1").await;
+    // THEN the same entry resolves
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("IPv6 address"));
+    assert!(body.contains("2001:db8::/64"));
+}
+
+#[tokio::test]
+async fn queries_never_cross_address_families() {
+    // GIVEN a contained entry in each family
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[entry("192.0.2.0/24", GeofeedClaim::Contained, false)],
+    )
+    .await;
+    seed_result(&ctx.db, "2001:db8::1", None).await;
+    seed_entries(
+        &ctx.db,
+        "2001:db8::1",
+        &[entry("2001:db8::/64", GeofeedClaim::Contained, false)],
+    )
+    .await;
+
+    // WHEN querying the v4 range
+    let (_, body) = lookup(ctx.db.clone(), "192.0.2.0/24").await;
+    // THEN only the v4 entry surfaces
+    assert!(body.contains("192.0.2.0/24"));
+    assert!(!body.contains("2001:db8::/64"));
+
+    // AND WHEN querying the v6 range
+    let (_, body) = lookup(ctx.db.clone(), "2001:db8::/64").await;
+    // THEN only the v6 entry surfaces — inet containment never crosses address
+    // families, so the other family can never match
+    assert!(body.contains("2001:db8::/64"));
+    assert!(!body.contains("192.0.2.0/24"));
+}
+
+#[tokio::test]
+async fn results_are_capped_with_a_truncation_note() {
+    // GIVEN one row more than the app's 200-row display cap, all covering the
+    // same queried address
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.4.1", None).await;
+    let entries: Vec<NewGeofeedEntry> = (0..201u32)
+        .map(|i| NewGeofeedEntry {
+            prefix: "10.0.0.0/24".parse().unwrap(),
+            claim: GeofeedClaim::Contained,
+            sig_claim: GeofeedClaim::NotApplicable,
+            alpha2code: Some("US".to_string()),
+            region: None,
+            city: None,
+            postal_code: None,
+            line_number: i64::from(i) + 1,
+            repaired: false,
+        })
+        .collect();
+    seed_entries(&ctx.db, "192.0.4.1", &entries).await;
+
+    // WHEN querying an address all the prefixes cover
+    let (status, body) = lookup(ctx.db.clone(), "10.0.0.1").await;
+
+    // THEN exactly the cap is rendered, with the truncation note and summary
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Contained Geofeed Entries (200)"));
+    assert!(body.contains("Showing the first 200 entries; more may exist."));
+    assert!(body.contains("data-summary=\"200 contained geofeed entries (truncated)\""));
+}
+
+#[tokio::test]
+async fn nothing_found_anywhere_is_an_error_fragment() {
+    let ctx = fresh_db().await;
+
+    // GIVEN a range with no rows in any store
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "240.0.0.1").await;
+    // THEN the swap-able error fragment explains the absence
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data-status=\"error\""));
+    assert!(body.contains("No contained geofeed entries or recorded problems"));
+}
+
+#[tokio::test]
+async fn user_level_failures_render_error_fragments() {
+    let ctx = fresh_db().await;
+
+    // GIVEN invalid inputs
+    for q in ["", "   ", "not a resource", "AS65551", "192.0.2.0/33"] {
+        let (status, body) = lookup(ctx.db.clone(), q).await;
+        // THEN each is a 200 error fragment
+        assert_eq!(status, StatusCode::OK, "query {q:?}");
+        assert!(body.contains("data-status=\"error\""), "query {q:?}");
+    }
+}
+
+#[tokio::test]
+async fn lookup_without_a_database_reports_not_configured() {
+    // GIVEN a router with no database handle
+    let app = geofeeds::router("/", None, "/rdap-explorer");
+
+    // WHEN the page is requested
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    // THEN it renders the not-configured page, not a 404
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
+    assert!(body.contains("Not configured"));
+
+    // AND the lookup endpoint answers with a swap-able error fragment
+    let app = geofeeds::router("/", None, "/rdap-explorer");
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/geofeeds?query=8.8.8.8")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(
+        String::from_utf8_lossy(&body).contains("not configured"),
+        "lookup without a db must swap in a not-configured error fragment"
+    );
+}
+
+#[tokio::test]
+async fn lookup_always_returns_a_fragment_even_for_weird_query_strings() {
+    let ctx = fresh_db().await;
+    let app = geofeeds::router("/", Some(ctx.db), "/rdap-explorer");
+
+    // GIVEN a malformed percent-encoding in the query string
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/geofeeds?query=%zz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    // THEN it is a 200 error fragment rather than a bare 400
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("data-status=\"error\""));
+}

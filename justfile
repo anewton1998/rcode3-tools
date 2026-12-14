@@ -62,6 +62,10 @@ run-psl:
 run-mapper:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p asn-ip-mapper
 
+# Run the geofeeds server (requires DATABASE_URL with populated geofeed_entries / error tables).
+run-geofeeds:
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p geofeeds
+
 # Run the combined rcode3-tools server.
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools

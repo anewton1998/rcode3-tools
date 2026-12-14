@@ -1,0 +1,283 @@
+{% extends "layout.html" %}
+
+{% block title %}Geofeeds{% endblock %}
+
+{% block content %}
+<script>
+    // Explorer component for Alpine.js.
+    //
+    // Design notes:
+    // - Resolution runs server-side: the lookup issues an HTMX GET to
+    //   /api/geofeeds and swaps the result fragment into #geofeeds-results.
+    // - Query history lives client-side (Alpine state + localStorage), same
+    //   as the other explorers: entries store metadata only (query, status,
+    //   summary), never the result HTML.
+    // - localStorage is treated as untrusted: every read is shape-validated
+    //   and every access is guarded, so corrupt or unavailable storage
+    //   degrades to a session-only history instead of breaking the app.
+    // - Multi-tab caveat: two open tabs each keep their own history and the
+    //   last writer wins. Accepted for a single-user lookup tool.
+    window.geofeedsApp = function () {
+        const HISTORY_KEY = 'geofeeds-history';
+        const HISTORY_VERSION = 1;
+        const HISTORY_MAX = 50;
+        const QUERY_MAX = 128; // IPs and CIDRs are short
+        const ERROR_MAX = 500;
+        const BASE = '{{ base }}';
+
+        // Tolerant read: keep well-formed entries, drop anything else.
+        // The whitelisted `status` guarantees class bindings only ever see
+        // known values, even from tampered storage.
+        function sanitizeEntry(raw) {
+            if (!raw || typeof raw !== 'object') return null;
+            if (typeof raw.name !== 'string' || raw.name.length === 0 || raw.name.length > QUERY_MAX) return null;
+            if (raw.status !== 'ok' && raw.status !== 'error') return null;
+            if (!Number.isFinite(raw.id)) return null;
+            return {
+                id: raw.id,
+                name: raw.name,
+                status: raw.status,
+                // The result summary (entry / error counts), shown as a
+                // subtitle in the list.
+                summary: typeof raw.summary === 'string' ? raw.summary.slice(0, QUERY_MAX * 4) : '',
+                error: typeof raw.error === 'string' ? raw.error.slice(0, ERROR_MAX) : '',
+                time: typeof raw.time === 'string' ? raw.time : '',
+            };
+        }
+
+        // Monotonic tiebreaker mixed into entry ids so two lookups landing in
+        // the same millisecond can never produce duplicate :key values.
+        let seq = 0;
+
+        return {
+            query: '',
+            busy: false,
+            error: '',
+            history: [],    // newest first
+            activeId: null, // entry currently shown in Results
+
+            async init() {
+                this.restore();
+
+                // Pick up a query handed off via a shared link
+                // (e.g. /geofeeds?query=8.8.8.8) and run it.
+                const params = new URLSearchParams(window.location.search);
+                const incoming = (params.get('query') || '').trim();
+                if (incoming) {
+                    this.query = incoming.slice(0, QUERY_MAX);
+                    await this.lookup();
+                }
+            },
+
+            async lookup() {
+                if (this.busy) return;
+                const q = this.query.trim();
+                if (!q) return;
+                // Bring the top of the page into view as the query runs, so the
+                // result panel is in view regardless of where the query was
+                // triggered from (input box or a history Re-query link).
+                window.scrollTo({ top: 0, behavior: 'smooth' });
+                this.busy = true;
+                this.error = '';
+                const entry = {
+                    id: Date.now() * 1000 + (seq++ % 1000),
+                    name: q.slice(0, QUERY_MAX),
+                    status: 'ok',
+                    summary: '',
+                    error: '',
+                    time: new Date().toLocaleString(),
+                };
+                try {
+                    // User-level outcomes (invalid input, nothing found)
+                    // arrive as a 200 error fragment; only a server failure
+                    // rejects here.
+                    await htmx.ajax('GET', BASE + '/api/geofeeds?query=' + encodeURIComponent(q),
+                        { target: '#geofeeds-results', swap: 'innerHTML' });
+                    const root = document.querySelector('#geofeeds-results .geofeeds_result');
+                    if (root && root.dataset.status === 'ok') {
+                        entry.summary = (root.dataset.summary || '').slice(0, QUERY_MAX * 4);
+                    } else {
+                        entry.status = 'error';
+                        entry.error = root
+                            ? (root.textContent || '').trim().slice(0, ERROR_MAX)
+                            : 'Lookup failed';
+                    }
+                } catch (e) {
+                    entry.status = 'error';
+                    entry.error = String(e).slice(0, ERROR_MAX);
+                    this.error = 'Lookup failed: ' + String(e);
+                }
+                this.record(entry);
+                this.busy = false;
+            },
+
+            // Prepend as newest; dedup so a re-query moves the matching entry
+            // to the top with a fresh timestamp instead of stacking duplicates.
+            record(entry) {
+                const dupe = this.history.findIndex(function (h) {
+                    return h.name === entry.name;
+                });
+                if (dupe !== -1) this.history.splice(dupe, 1);
+                this.history.unshift(entry);
+                if (this.history.length > HISTORY_MAX) this.history.length = HISTORY_MAX;
+                this.activeId = entry.id;
+                this.persist();
+            },
+
+            async requery(entry) {
+                if (this.busy) return;
+                this.query = entry.name;
+                await this.lookup();
+            },
+
+            // Run one of the example queries from the How-to-use panel.
+            async runExample(name) {
+                if (this.busy) return;
+                this.query = name;
+                await this.lookup();
+            },
+
+            // Absolute link that reopens this page with the entry's query
+            // pre-filled (the init() handoff reads ?query=). Built from the
+            // current location so any mount base is preserved.
+            shareUrl(entry) {
+                const u = new URL(window.location.href);
+                u.searchParams.set('query', entry.name);
+                return u.toString();
+            },
+
+            clearHistory() {
+                this.history = [];
+                this.activeId = null;
+                try { localStorage.removeItem(HISTORY_KEY); } catch (_) { /* storage unavailable */ }
+            },
+
+            persist() {
+                const encode = (entries) => JSON.stringify({ v: HISTORY_VERSION, entries: entries });
+                try {
+                    localStorage.setItem(HISTORY_KEY, encode(this.history));
+                } catch (_) {
+                    // Quota: persist a trimmed copy only — the visible session
+                    // history keeps all its entries. If even that fails, go
+                    // session-only.
+                    try {
+                        localStorage.setItem(HISTORY_KEY, encode(this.history.slice(0, 10)));
+                    } catch (__) {
+                        console.warn('geofeeds history: storage unavailable; running session-only');
+                    }
+                }
+            },
+
+            restore() {
+                let raw = null;
+                try { raw = localStorage.getItem(HISTORY_KEY); } catch (_) { return; }
+                if (!raw) return;
+                let parsed = null;
+                try { parsed = JSON.parse(raw); } catch (_) { parsed = null; }
+                if (parsed === null || typeof parsed !== 'object') {
+                    // Unparseable garbage: self-heal so we don't re-parse it
+                    // on every load.
+                    try { localStorage.removeItem(HISTORY_KEY); } catch (_) { /* ignore */ }
+                    return;
+                }
+                if (parsed.v !== HISTORY_VERSION || !Array.isArray(parsed.entries)) {
+                    // Unknown or future format: leave it untouched for a
+                    // newer client to handle.
+                    return;
+                }
+                this.history = parsed.entries.map(sanitizeEntry).filter(Boolean).slice(0, HISTORY_MAX);
+                if (this.history.length === 0) {
+                    // Envelope with nothing salvageable: clear it out.
+                    try { localStorage.removeItem(HISTORY_KEY); } catch (_) { /* ignore */ }
+                }
+            },
+        };
+    };
+</script>
+
+<main class="main_panel">
+    <header class="site_banner">
+        <a href="{{ home_url }}"><img src="{{ base }}/static/images/logo-1024.png" alt="rcode3 logo" class="site_logo"></a>
+        <rcode3-site-name>geofeeds</rcode3-site-name>
+        {{ theme_app_html|safe }}
+    </header>
+
+    <div class="explorer_body" x-data="geofeedsApp()">
+        <div class="dash_row dash_row_top">
+            <section class="panel panel_input">
+                <div class="query_input_row">
+                    {{ search_input_html|safe }}
+                    <button type="button" class="clear_btn" title="Clear"
+                            :class="{ 'clear_btn_active': query.length > 0 }"
+                            :disabled="query.length === 0"
+                            @click="query = ''; $el.parentElement.querySelector('input').focus()">&#x232B;</button>
+                    <button id="geofeeds-btn" class="rcode3_button" :disabled="busy"
+                            @click="lookup()">Find</button>
+                </div>
+                <span x-show="busy">{{ progress_bar_html|safe }}</span>
+                <span class="error_text error_line" x-show="error" x-text="error"></span>
+            </section>
+
+            <section class="panel panel_help">
+                <h2 class="panel_title">How to use</h2>
+                <ul class="help_list">
+                    <li>Enter an IP address: <a href="#" class="example_link" @click.prevent="runExample('8.8.8.8')"><code>8.8.8.8</code></a></li>
+                    <li>Or a CIDR block: <a href="#" class="example_link" @click.prevent="runExample('192.0.32.0/20')"><code>192.0.32.0/20</code></a></li>
+                    <li>Results show geofeed entries whose prefix <em>contains</em> your queried address or block (and were not overclaiming) — with country/region names, repair flags, and provenance.</li>
+                    <li>No entries? The result shows the recorded geofeed / RDAP errors and RDAP result context instead.</li>
+                    <li><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon info_text"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> share &nbsp; <span class="info_text">&#x21E3;</span> download</li>
+                </ul>
+            </section>
+        </div>
+
+        <div class="dash_row dash_row_bottom">
+            <section class="panel panel_results">
+                <h2 class="panel_title">Results</h2>
+                <div id="geofeeds-results"></div>
+            </section>
+
+            <aside class="panel panel_summary">
+                <div class="summary_header">
+                    <h2 class="panel_title">Summary</h2>
+                    <button type="button" class="history_clear_btn" x-show="history.length > 0"
+                            @click="clearHistory()">Clear</button>
+                </div>
+                <p class="history_empty" x-show="history.length === 0">No queries yet.</p>
+                <div class="history_list">
+                    {# Alpine 3 requires a single root element per x-for iteration,
+                       so the separator lives inside the item, not beside it. #}
+                    <template x-for="(entry, index) in history" :key="entry.id">
+                        <div class="history_item"
+                             :class="{ 'history_item_error': entry.status === 'error',
+                                      'history_item_active': entry.id === activeId }">
+                            <hr class="history_divider" x-show="index > 0">
+                            <div class="history_row">
+                                <span class="history_query" x-text="entry.name"></span>
+                                <span class="history_actions">
+                                    {# Re-query: a real link (hover shows the full
+                                       query URL) that also re-runs the lookup in place. #}
+                                    <a class="requery_link" :class="{ 'requery_link_disabled': busy }"
+                                       :href="shareUrl(entry)"
+                                       @click.prevent="requery(entry)">Re-query</a>
+                                    {# Share link: copies a URL that reopens the app
+                                       with this entry's query. #}
+                                    <a href="#" class="share_link"
+                                       x-data="{ copied: false }"
+                                       :href="shareUrl(entry)"
+                                       :title="copied ? 'Link copied' : 'Copy share link to clipboard'"
+                                       @click.prevent="copyToClipboard(shareUrl(entry)).then(() => { copied = true; setTimeout(() => copied = false, 2000) })"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon" x-show="!copied"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon share_copied" x-show="copied"><path d="20 6 9 17l-5-5"/></svg></a>
+                                </span>
+                            </div>
+                            <div class="history_meta">
+                                <span class="history_type" x-show="entry.status === 'ok'" x-text="entry.summary"></span>
+                                <span class="history_time" x-text="entry.time"></span>
+                            </div>
+                            <div class="history_error" x-show="entry.status === 'error'" x-text="entry.error"></div>
+                        </div>
+                    </template>
+                </div>
+            </aside>
+        </div>
+    </div>
+</main>
+{% endblock %}

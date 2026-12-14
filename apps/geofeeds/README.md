@@ -1,0 +1,117 @@
+# Geofeeds
+
+A server-rendered web app that, given an **IP address or CIDR block**, returns
+every geofeed entry that **contains** it and was **contained** (not
+overclaiming) within its advertising RDAP network — feed lines marked
+`claim = 'contained'` whose `prefix` covers the entered address or block.
+The page shape mirrors the other explorers: input + help on top, **Results**
+and **Summary** (history) panels below.
+
+## How it works
+
+Resolution runs **server-side** against the geofeed pipeline tables
+(`geofeed_entries`, `geofeed_errors`, `rdap_errors`, `rdap_results`),
+populated by the `nro-dequeue` task. The browser sends the query over HTMX
+(`GET /api/geofeeds?query=…`), and the app:
+
+1. **Classifies** the input — IP address or CIDR (a bare address becomes a
+   `/32` or `/128` host; host bits are canonicalized).
+2. **Finds the covering entries** — `geofeed_entries` with `claim =
+   'contained'` whose `prefix` contains the entered address or block
+   (`prefix >>= query`), joined to `rdap_results` for the registry. So a
+   displayed prefix always covers what you searched for.
+3. **Enriches server-side** — country codes are resolved to ISO 3166-1
+   names and region codes to ISO 3166-2 subdivision names with the
+   `rust_iso3166` crate. **The crate's data never leaves the backend** —
+   the browser only receives the rendered display strings in the HTML
+   fragment.
+4. **Renders** the result fragment. Each entry row shows the prefix,
+   country, region, city, postal code, source line number, the **repaired**
+   flag (the line failed strict RFC 8805 validation and was accepted after
+   a recoverable repair — the geo fields shown are the repaired values),
+   the record's **created date/time**, and the **`rdap_result_address`**
+   with a `( RDAP )` link.
+
+## No entries? Show the problems instead
+
+When the query finds no contained entries, the app falls back to the
+diagnostic stores and renders whatever exists for the entered range:
+
+- **`geofeed_errors`** — fetch/parse problems with the feed itself (kind,
+  severity, code, feed href, per-line context, detail, created time).
+- **`rdap_errors`** — problems with the RDAP query that fronts the feed
+  (transport / status / parse).
+- **`rdap_results`** — the RDAP query succeeded; the row shows the
+  address, registry, advertised geofeed href (or "none advertised"), and
+  queried time. This is the "RDAP answered but no usable geofeed"
+  diagnostic.
+
+If nothing exists in any store, a swap-able error fragment says so.
+
+The three stores are queried **independently, never joined through
+`rdap_results`** — deliberately. `geofeed_errors` and `rdap_errors` have no
+foreign key to `rdap_results`, and rows routinely have no matching result:
+when the RDAP query itself fails, no result row is written but the error is
+still recorded against the address it was trying to reach. Joining through
+`rdap_results` would silently drop exactly the most interesting diagnostic
+case.
+
+## Range semantics
+
+The entered network **Q** is matched with host-route b-tree range scans
+against existing indexes (every stored `rdap_result_address` / `address`
+is a `/32` or `/128` host route, and `inet` orders by family, then
+address, then mask):
+
+- entries: `rdap_result_address >= Q.network()/host AND <= Q.broadcast()/host`
+  (uses `geofeed_entries_result_idx`)
+- `rdap_results`: same shape against the primary key
+- error tables: overlap — `query_start <= Q.broadcast() AND query_end >=
+  Q.network()` (uses the existing `*_query_range_idx` b-trees; the
+  same-family/ordered invariant on stored pairs prevents v4/v6
+  cross-matches)
+
+A bare IP is the degenerate one-address range.
+
+IPv4-mapped IPv6 input (`::ffff:8.8.8.8`) is treated as its own v6 family
+and will never match rows stored under the v4 address — consistent with the
+family-gated model, but worth knowing if a mapped address ever reaches the
+pipeline.
+
+## Guardrails
+
+- **≤ 200 rows per table** (`MAX_ROWS`), with a truncation note when the
+  cap bites.
+- User-level failures (empty input, invalid resource, nothing found)
+  render as a 200 error fragment so the browser always swaps something
+  in; only a database failure returns 5xx. The fragment root carries
+  `data-status="ok|error"` and a `data-summary` subtitle that the Alpine
+  component records in the Summary history.
+
+## Routes
+
+| Route | Purpose |
+|---|---|
+| `GET /` | Explorer page (`askama` `explorer.html`, `no-store`) |
+| `GET /api/geofeeds?query=…` | HTMX fragment: resolve + render the result |
+| `POST /api/settings` | Status fragment (parity with the other explorers) |
+| `GET /base.css` | The global stylesheet |
+| `GET /static/*` | Static assets (vendor JS, fonts, images) |
+
+## Running
+
+```sh
+just pg-up && just db-migrate        # a local Postgres with the schema
+just nro-dequeue --once              # or any way of populating the pipeline tables
+just run-geofeeds                    # standalone on PORT (default 3000)
+# or via the gateway (mounts /geofeeds when DATABASE_URL is set):
+just run
+```
+
+The app needs `DATABASE_URL` pointing at a Postgres whose geofeed pipeline
+tables are populated. The gateway always mounts the app so the
+app-switcher link resolves; without a usable `DATABASE_URL` it renders a
+"not configured" page instead of a 404.
+
+Share links (`/geofeeds?query=192.0.2.0/24`) pre-fill and auto-run the
+lookup on page load.

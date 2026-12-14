@@ -1,0 +1,78 @@
+{# HTMX fragment for "no contained entries, but the diagnostic stores know
+   something" (no layout). Shows the geofeed/RDAP error rows and the RDAP
+   result context recorded for the queried range, each as a key/value block
+   in the same shape the other explorers use. #}
+<div class="geofeeds_result" data-status="ok" data-summary="{{ summary_attr }}">
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
+            <tr><td class="data_key">Query type</td><td class="info_text">{{ kind_label }}</td></tr>
+        </tbody>
+    </table>
+
+    <p class="warning_text">
+        No contained geofeed entries were found for this range. Recorded
+        problems and context:
+    </p>
+
+    {%- if !feed_errors.is_empty() %}
+    <h4 class="panel_title geofeeds_section_gap">Geofeed Errors ({{ feed_errors.len() }})</h4>
+    {%- for (i, e) in feed_errors.iter().enumerate() %}
+    <h5 class="panel_title geofeeds_section_gap">{{ i + 1 }} &middot; <span class="mono_text">{{ e.code }}</span></h5>
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Kind</td><td class="info_text">{{ e.kind }}</td></tr>
+            <tr>
+                <td class="data_key">Severity</td>
+                <td>{%- if e.severity == "error" %}<span class="error_text">{{ e.severity }}</span>{%- else %}<span class="warning_text">{{ e.severity }}</span>{%- endif %}</td>
+            </tr>
+            <tr><td class="data_key">Feed</td><td class="wrap_value mono_text">{{ e.href }}</td></tr>
+            <tr><td class="data_key">Context</td><td class="wrap_value info_text">{{ e.context }}</td></tr>
+            <tr><td class="data_key">Detail</td><td class="wrap_value">{{ e.detail }}</td></tr>
+            <tr><td class="data_key">Created</td><td class="info_text">{{ e.created_at }}</td></tr>
+        </tbody>
+    </table>
+    {%- endfor %}
+    {%- if feed_truncated %}
+    <p class="warning_text geofeeds_section_gap">Showing the first {{ max_rows }} geofeed errors; more may exist.</p>
+    {%- endif %}
+    {%- endif %}
+
+    {%- if !rdap_errors.is_empty() %}
+    <h4 class="panel_title geofeeds_section_gap">RDAP Query Errors ({{ rdap_errors.len() }})</h4>
+    {%- for (i, e) in rdap_errors.iter().enumerate() %}
+    <h5 class="panel_title geofeeds_section_gap">{{ i + 1 }} &middot; <span class="mono_text">{{ e.code }}</span></h5>
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Kind</td><td class="info_text">{{ e.kind }}</td></tr>
+            <tr>
+                <td class="data_key">Severity</td>
+                <td>{%- if e.severity == "error" %}<span class="error_text">{{ e.severity }}</span>{%- else %}<span class="warning_text">{{ e.severity }}</span>{%- endif %}</td>
+            </tr>
+            <tr><td class="data_key">Detail</td><td class="wrap_value">{{ e.detail }}</td></tr>
+            <tr><td class="data_key">Created</td><td class="info_text">{{ e.created_at }}</td></tr>
+        </tbody>
+    </table>
+    {%- endfor %}
+    {%- if rdap_error_truncated %}
+    <p class="warning_text geofeeds_section_gap">Showing the first {{ max_rows }} RDAP errors; more may exist.</p>
+    {%- endif %}
+    {%- endif %}
+
+    {%- if !rdap_results.is_empty() %}
+    <h4 class="panel_title geofeeds_section_gap">RDAP Result Context ({{ rdap_results.len() }})</h4>
+    {%- for (i, r) in rdap_results.iter().enumerate() %}
+    <h5 class="panel_title geofeeds_section_gap">{{ i + 1 }} &middot; <span class="mono_text">{{ r.address }}</span> <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ r.rdap_href }}" title="Query this address in the RDAP Explorer" aria-label="Query this address in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></h5>
+    <table class="data_table">
+        <tbody>
+            <tr><td class="data_key">Registry</td><td class="info_text">{{ r.registry }}</td></tr>
+            <tr><td class="data_key">Geofeed</td><td class="wrap_value mono_text">{{ r.geofeed }}</td></tr>
+            <tr><td class="data_key">Queried</td><td class="info_text">{{ r.queried_at }}</td></tr>
+        </tbody>
+    </table>
+    {%- endfor %}
+    {%- if rdap_result_truncated %}
+    <p class="warning_text geofeeds_section_gap">Showing the first {{ max_rows }} RDAP results; more may exist.</p>
+    {%- endif %}
+    {%- endif %}
+</div>

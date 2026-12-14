@@ -231,6 +231,27 @@ pub async fn find_containing(db: &Db, query: IpAddr) -> Result<Vec<RdapErrorRow>
     Ok(rows.into_iter().map(ErrorRow::into_row).collect())
 }
 
+/// Find every error whose delegated network overlaps `query`
+/// (`query_start <= $q_end AND query_end >= $q_start`), oldest first.
+///
+/// The range form of [`find_containing`]: a bare address query is the degenerate
+/// one-address range and behaves identically. Because stored pairs are
+/// same-family and ordered, a v4 query can never match a v6 row and vice
+/// versa — the two-sided comparison excludes the other family on both arms.
+pub async fn find_overlapping(db: &Db, query: IpNet, limit: i64) -> Result<Vec<RdapErrorRow>> {
+    let rows = sqlx::query_as::<_, ErrorRow>(sqlx::AssertSqlSafe(format!(
+        "SELECT {SELECT_COLUMNS} FROM rdap_errors \
+         WHERE query_start <= $2 AND query_end >= $1 \
+         ORDER BY id LIMIT $3"
+    )))
+    .bind(IpNet::from(query.network()))
+    .bind(IpNet::from(query.broadcast()))
+    .bind(limit)
+    .fetch_all(db.pool())
+    .await?;
+    Ok(rows.into_iter().map(ErrorRow::into_row).collect())
+}
+
 /// Count every error currently stored for `rdap_address`.
 pub async fn count_for_result(db: &Db, rdap_address: IpAddr) -> Result<i64> {
     let addr = IpNet::from(rdap_address);
