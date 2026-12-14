@@ -54,6 +54,14 @@ async fn main() {
     // before the gateway starts answering requests.
     let rdap = rdap_explorer::router(RDAP_EXPLORER_BASE, shared_db.clone()).await;
 
+    // Directory holding the daily geofeed-export CSVs (shared volume in
+    // the deploy). Unset → the geofeeds /files route answers 404.
+    let export_dir = std::env::var("GEOFEED_EXPORT_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+
     let app = rcode3_tools::router("/")
         .merge(rdap)
         .merge(dns_explorer::router("/dns-explorer"))
@@ -67,7 +75,12 @@ async fn main() {
             shared_db.clone(),
             RDAP_EXPLORER_BASE,
         ))
-        .merge(geofeeds::router("/geofeeds", shared_db, RDAP_EXPLORER_BASE));
+        .merge(geofeeds::router(
+            "/geofeeds",
+            shared_db,
+            RDAP_EXPLORER_BASE,
+            export_dir,
+        ));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

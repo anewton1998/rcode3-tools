@@ -47,6 +47,15 @@ the library modules, no `Cargo.toml` churn.
   [`#stale`](#stale) stand the sweep down — reporting the reason, never silently
   deleting nothing — on an empty delegation table, a registry with no
   delegations, or a stale share over tolerance.
+- **`geofeed-export`** — writes every distinct `contained` geofeed entry
+  to a dated RFC 8805 CSV (`geofeed-YYYY-MM-DD.csv`) in
+  `GEOFEED_EXPORT_DIR` for the Geofeeds app to serve, then prunes dated
+  exports past the retention window. Atomic: the body streams to a
+  per-process `.part-<pid>` file, is flushed and fsynced, then renamed
+  into place — the rename is the commit point, so a reader never sees a
+  half-written day. An empty contained set writes nothing (an empty file is
+  not a geofeed). Runs daily after `geofeed-purge` so the export reflects
+  the day's reconciled data. See [`#geofeed-export`](#geofeed-export).
 - **`nro-dequeue`** — one process, one worker per RIR (all five by
   default, or the `--registry` subset). Each worker drains its own
   registry-scoped topic with its own per-host token bucket and heartbeats
@@ -463,6 +472,54 @@ adversarial feed with millions of bad lines cannot drive unbounded heap
 growth — the truncation flags tell the caller more were dropped. Valid
 lines are also parsed into `entries` so the caller can persist each one
 as a queryable row without re-parsing the feed.
+
+## geofeed_export
+
+The daily contained-set dump: the whole `claim = 'contained'` set read from
+`db::geofeed::list_contained` and written as one RFC 8805 file per day,
+which the Geofeeds app serves verbatim under `/geofeeds/files/`. The
+query already `DISTINCT ON (prefix)` and orders by `inet`, so the export
+is deduped and stable without a sort in this process.
+
+- **The rename is the commit point.** Bytes go to
+  `geofeed-<date>.csv.part-<pid>`, are flushed and `fsync`ed, then
+  renamed. A crash before the rename leaves only a `.part` file no reader
+  looks at; a reader that sees the final name sees the whole file. The
+  `.part` suffix carries the pid so two overlapping runs cannot collide.
+  A `TempGuard` deletes the temp file on every early-exit path and is
+  disarmed by the rename, so a failed run leaks nothing.
+- **A committed day is not rewritten.** If today's file already exists the
+  run stops and reports `already_present` — without even reading the
+  contained set — because the app serves these URLs `immutable` and a
+  silently rewritten file would leave caches stale for a day. `--force`
+  (`GEOFEED_EXPORT_FORCE`) is the operator's explicit override.
+- **Empty means nothing, not an empty file.** With no contained rows the
+  run reports `skipped_empty` and publishes nothing, leaving the previous
+  day's file as the newest artifact. An empty CSV would be a valid file
+  shape and a wrong answer.
+- **Retention reads the filename, not the mtime.** Only names that parse
+  as `geofeed-YYYY-MM-DD.csv` are candidates, so a foreign file in the
+  export directory is never touched, and a re-run or a clock change cannot
+  make mtime churn decide what dies. `keep_days` counts calendar days back
+  from the export date, is clamped to at least 1 so the newest file always
+  survives, and is applied with checked date arithmetic — an absurd value
+  expires nothing rather than wrapping into a cutoff that deletes the
+  newest file.
+- **Retention never fails the run.** Past the commit point the artifact is
+  published, so a file that cannot be removed is collected in
+  `prune_errors` and reported, not propagated: housekeeping is not a
+  failed export. A run that published nothing (`skipped_empty`) does not
+  prune at all, so a data outage cannot age the last known-good files out
+  of existence.
+- **Keyset paging keeps memory flat.** The read pages by prefix
+  (`WHERE prefix > $cursor LIMIT n`); rows are streamed into the CSV and
+  only the last prefix of a page is retained. A short page ends the scan,
+  and the page size is clamped to at least 1 so a zero cannot turn the
+  loop into an endless `LIMIT 0`.
+- **`dry_run` still reads the database.** It counts rows and lists what
+  would be pruned, and creates nothing at all — not even the export
+  directory. The counts are the point, so the run is not free, it is
+  side-effect-free.
 
 ## psl
 

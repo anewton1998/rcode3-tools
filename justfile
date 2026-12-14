@@ -37,14 +37,18 @@ pg_volume    := env_var_or_default("PG_VOLUME", "rcode3_pg_data")
 # just does not interpolate `{{}}` inside string literals.
 db_url := env_var_or_default("DATABASE_URL", "postgres://" + pg_user + ":" + pg_password + "@localhost:" + pg_port + "/" + pg_db)
 
+# Where the geofeed-export binary writes its dated CSVs (and where the
+# Geofeeds app reads them from). Mirrors the deploy's shared-volume path.
+geofeed_export_dir := env_var_or_default("GEOFEED_EXPORT_DIR", "work/geofeeds")
+
 default:
     @just --list
 
 # ---- run dev servers -------------------------------------------------------
 
-# Run the gateway
+# Run the gateway (GEOFEED_EXPORT_DIR points at the daily geofeed-export CSVs).
 run:
-    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-gateway
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} GEOFEED_EXPORT_DIR={{geofeed_export_dir}} cargo run -p rcode3-gateway
     
 # Run the rdap-explorer server (BOOTSTRAP_URL/IANA_REFRESH_SECS/etc. via env).
 run-rdap:
@@ -64,7 +68,7 @@ run-mapper:
 
 # Run the geofeeds server (requires DATABASE_URL with populated geofeed_entries / error tables).
 run-geofeeds:
-    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p geofeeds
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} GEOFEED_EXPORT_DIR={{geofeed_export_dir}} cargo run -p geofeeds
 
 # Run the combined rcode3-tools server.
 run-tools:
@@ -174,6 +178,11 @@ geofeed-purge *ARGS:
 # Dry-run the stale purge: report what would be deleted, delete nothing.
 geofeed-purge-dry *ARGS:
     DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin geofeed-purge -- --dry-run {{ARGS}}
+
+# Export all contained geofeed entries to a dated RFC 8805 CSV in the export dir
+# (default ./work/geofeeds) and prune exports older than the retention window.
+geofeed-export *ARGS:
+    DATABASE_URL={{db_url}} GEOFEED_EXPORT_DIR={{geofeed_export_dir}} cargo run -q -p task-bin --bin geofeed-export -- {{ARGS}}
 
 # ---- quality gates -------------------------------------------------------
 

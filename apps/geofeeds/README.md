@@ -95,8 +95,32 @@ pipeline.
 | `GET /` | Explorer page (`askama` `explorer.html`, `no-store`) |
 | `GET /api/geofeeds?query=…` | HTMX fragment: resolve + render the result |
 | `POST /api/settings` | Status fragment (parity with the other explorers) |
+| `GET /files/geofeed-YYYY-MM-DD.csv` | The daily export file (see below) |
 | `GET /base.css` | The global stylesheet |
 | `GET /static/*` | Static assets (vendor JS, fonts, images) |
+
+## Daily export files
+
+The `geofeed-export` task writes one RFC 8805 CSV per day — every
+distinct `claim = 'contained'` prefix — into `GEOFEED_EXPORT_DIR`, and
+this app serves those files verbatim under `/files/`. The app never
+generates them and never reads the directory: the filename is validated
+*before* it touches disk (exact `geofeed-` + fixed-width `YYYY-MM-DD` +
+`.csv`, and a real calendar date), so traversal sequences and foreign
+names answer 404 without a filesystem lookup. Only a regular file is
+served — a symlink planted in the export dir is a 404, never its target.
+
+Responses carry `Content-Type: application/vnd.geofeed+csv`,
+`Content-Disposition: attachment`, and `Cache-Control: public,
+max-age=86400, immutable`. That `immutable` is honest because the export
+task enforces the invariant: it refuses to rewrite a day it has already
+committed unless run with `--force`, so a dated URL names one fixed set of
+bytes. Without `GEOFEED_EXPORT_DIR` the route still mounts and always
+answers 404.
+
+There is deliberately no stable alias (`/geofeeds.csv`) and no listing
+page: the dated URL is the published one, so a consumer pins an exact day
+and the retention window in the export task is the only lifetime knob.
 
 ## Running
 

@@ -41,6 +41,15 @@
 # GEOFEED_PURGE_DRY_RUN / GEOFEED_PURGE_REGISTRY.
 0 5 * * * /app/bin/geofeed-purge
 
+# Daily at 06:00 UTC: export every distinct contained geofeed entry to a
+# dated RFC 8805 CSV (geofeed-YYYY-MM-DD.csv) in GEOFEED_EXPORT_DIR and
+# prune exports older than the retention window (default 7 days). Runs
+# after the purge so the export reflects the day's reconciled data. The
+# Geofeeds app serves the files under /geofeeds/files/. Tunables:
+# GEOFEED_EXPORT_DIR / GEOFEED_EXPORT_KEEP_DAYS / GEOFEED_EXPORT_PAGE_SIZE /
+# GEOFEED_EXPORT_DRY_RUN.
+0 6 * * * /app/bin/geofeed-export
+
 # NOTE: the dequeue worker is NOT a cron job. Run it as a separate persistent
 # container: `/app/bin/nro-dequeue` launches one worker per RIR (each with its
 # own queue + rate limit) and shuts them all down gracefully on SIGTERM. See the

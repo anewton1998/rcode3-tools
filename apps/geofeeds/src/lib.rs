@@ -20,13 +20,14 @@
 //! See `apps/geofeeds/README.md` for the full design notes.
 
 use std::net::IpAddr;
+use std::path::PathBuf;
 
 use askama::Template;
 use axum::{
     Router,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
-    response::Html,
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use chrono::{DateTime, Utc};
@@ -47,8 +48,10 @@ use db::results;
 /// with a truncation note when it bites.
 const MAX_ROWS: i64 = 200;
 
-/// Shared request state: the mount base, the optional database handle, and the
-/// RDAP Explorer's mount base used to build the inline RDAP links.
+/// Shared request state: the mount base, the optional database handle, the
+/// RDAP Explorer's mount base used to build the inline RDAP links, and the
+/// optional export directory holding the daily `geofeed-YYYY-MM-DD.csv`
+/// files written by the `geofeed-export` task.
 ///
 /// The handle is `None` when the gateway started without a usable
 /// `DATABASE_URL`. The router is still mounted in that case so the
@@ -59,6 +62,7 @@ struct AppState {
     base: String,
     db: Option<Db>,
     rdap_base: String,
+    export_dir: Option<PathBuf>,
 }
 
 #[derive(Template)]
@@ -593,6 +597,87 @@ async fn save_settings() -> Result<Html<String>, StatusCode> {
     Ok(Html(fragment.render().map_err(render_error)?))
 }
 
+/// Strict validation of a requested export filename: exactly
+/// `geofeed-YYYY-MM-DD.csv` with fixed-width digits and a real calendar
+/// date. Checked before the path is ever touched, so traversal sequences
+/// and foreign names can never reach the filesystem.
+fn is_export_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("geofeed-")
+        .and_then(|rest| rest.strip_suffix(".csv"))
+    else {
+        return false;
+    };
+    let fixed_shape = stem.len() == 10
+        && stem.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    fixed_shape && chrono::NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_ok()
+}
+
+/// Serve a daily export file: `GET /files/geofeed-YYYY-MM-DD.csv`.
+///
+/// The filename is validated strictly first, so the join against the
+/// export directory can never escape it, and only a regular file is
+/// served: a symlink, directory or fifo planted in the export dir is a
+/// 404, never its target.
+///
+/// The `immutable` directive is honest because the export task enforces
+/// the invariant — it refuses to rewrite a committed day unless run with
+/// `--force`, so a dated URL names one fixed set of bytes.
+async fn serve_export(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Response, StatusCode> {
+    let Some(dir) = state.export_dir.as_ref() else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if !is_export_filename(&name) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let path = dir.join(&name);
+    // `symlink_metadata` so a symlink is reported as a symlink here
+    // rather than resolved into whatever it points at.
+    let meta = tokio::fs::symlink_metadata(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            tracing::error!(%err, file = %name, "stat-ing export file failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
+    if !meta.is_file() {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let bytes = tokio::fs::read(&path).await.map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            StatusCode::NOT_FOUND
+        } else {
+            tracing::error!(%err, file = %name, "reading export file failed");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    })?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/vnd.geofeed+csv".to_string(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (
+                header::CACHE_CONTROL,
+                "public, max-age=86400, immutable".to_string(),
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
 fn normalize_base(base: &str) -> String {
     let mut b = base.trim().to_string();
     if !b.starts_with('/') {
@@ -614,7 +699,12 @@ fn normalize_base(base: &str) -> String {
 /// `rdap_base` is the RDAP Explorer's mount base (e.g. `/rdap-explorer`),
 /// used to build the inline "( RDAP )" links on every result address. It is
 /// normalized the same way as `base`.
-pub fn router(base: &str, db: Option<Db>, rdap_base: &str) -> Router {
+///
+/// `export_dir` is the directory holding the daily `geofeed-YYYY-MM-DD.csv`
+/// files written by the `geofeed-export` task, served under
+/// `/files/{filename}`. Pass `None` when no export directory is configured:
+/// the route still mounts but always answers 404.
+pub fn router(base: &str, db: Option<Db>, rdap_base: &str, export_dir: Option<PathBuf>) -> Router {
     let base = normalize_base(base);
     let rdap_base = normalize_base(rdap_base);
     let url_base = if base == "/" {
@@ -627,12 +717,14 @@ pub fn router(base: &str, db: Option<Db>, rdap_base: &str) -> Router {
         base: url_base,
         db,
         rdap_base,
+        export_dir,
     };
 
     let app = Router::new()
         .route("/", get(render_explorer))
         .route("/api/geofeeds", get(lookup))
         .route("/api/settings", post(save_settings))
+        .route("/files/{name}", get(serve_export))
         .route(
             "/base.css",
             get(|| async {
@@ -833,5 +925,37 @@ mod tests {
 
         // AND a single category shows alone
         assert_eq!(errors_summary(0, 1, 0), "no entries — 1 RDAP error");
+    }
+
+    #[test]
+    fn is_export_filename_accepts_valid_dated_names() {
+        // GIVEN well-formed dated export names
+        // THEN they validate
+        assert!(is_export_filename("geofeed-2026-12-14.csv"));
+        assert!(is_export_filename("geofeed-2026-01-02.csv"));
+    }
+
+    #[test]
+    fn is_export_filename_rejects_traversal_and_foreign_names() {
+        // GIVEN traversal attempts, loose shapes, and foreign files
+        for name in [
+            "..",
+            "../../etc/passwd",
+            "..%2f..%2fetc%2fpasswd",
+            "geofeed-2026-12-14.csv/",
+            "/geofeed-2026-12-14.csv",
+            "geofeed-2026-1-2.csv",
+            "geofeed-2026-12-14.CSV",
+            "geofeed-2026-13-01.csv",
+            "geofeed-2026-02-30.csv",
+            "geofeed-20261214.csv",
+            "geofeed-2026-12-14.csvx",
+            "other-2026-12-14.csv",
+            "",
+        ] {
+            // WHEN validated
+            // THEN none pass
+            assert!(!is_export_filename(name), "{name} must be rejected");
+        }
     }
 }

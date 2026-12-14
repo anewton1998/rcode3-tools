@@ -61,7 +61,7 @@ fn entry(prefix: &str, claim: GeofeedClaim, repaired: bool) -> NewGeofeedEntry {
 
 /// Issue a GET /api/geofeeds?query=<query> against a fresh router on `db`.
 async fn lookup(db: db::Db, query: &str) -> (StatusCode, String) {
-    let app = geofeeds::router("/", Some(db), "/rdap-explorer");
+    let app = geofeeds::router("/", Some(db), "/rdap-explorer", None);
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("query", query)
         .finish();
@@ -466,7 +466,7 @@ async fn user_level_failures_render_error_fragments() {
 #[tokio::test]
 async fn lookup_without_a_database_reports_not_configured() {
     // GIVEN a router with no database handle
-    let app = geofeeds::router("/", None, "/rdap-explorer");
+    let app = geofeeds::router("/", None, "/rdap-explorer", None);
 
     // WHEN the page is requested
     let resp = app
@@ -480,7 +480,7 @@ async fn lookup_without_a_database_reports_not_configured() {
     assert!(body.contains("Not configured"));
 
     // AND the lookup endpoint answers with a swap-able error fragment
-    let app = geofeeds::router("/", None, "/rdap-explorer");
+    let app = geofeeds::router("/", None, "/rdap-explorer", None);
     let resp = app
         .oneshot(
             Request::builder()
@@ -501,7 +501,7 @@ async fn lookup_without_a_database_reports_not_configured() {
 #[tokio::test]
 async fn lookup_always_returns_a_fragment_even_for_weird_query_strings() {
     let ctx = fresh_db().await;
-    let app = geofeeds::router("/", Some(ctx.db), "/rdap-explorer");
+    let app = geofeeds::router("/", Some(ctx.db), "/rdap-explorer", None);
 
     // GIVEN a malformed percent-encoding in the query string
     let resp = app
@@ -517,4 +517,131 @@ async fn lookup_always_returns_a_fragment_even_for_weird_query_strings() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("data-status=\"error\""));
+}
+
+// --- /files/{name} — daily export serving -------------------------------
+
+/// A uniquely-named scratch export dir containing `files` (name → content).
+fn export_dir(files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "geofeeds-app-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("create export dir");
+    for (name, content) in files {
+        std::fs::write(dir.join(name), content).expect("write export file");
+    }
+    dir
+}
+
+/// Issue a GET /files/<name> against a router with `export_dir` configured.
+async fn fetch_file(export_dir: Option<std::path::PathBuf>, uri: &str) -> axum::response::Response {
+    let app = geofeeds::router("/", None, "/rdap-explorer", export_dir);
+    app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn export_file_is_served_with_geofeed_media_type() {
+    // GIVEN an export dir holding today's dated CSV
+    let dir = export_dir(&[(
+        "geofeed-2026-12-14.csv",
+        "192.0.2.0/24,US,US-CA,Mountain View,94043\n",
+    )]);
+
+    // WHEN the file is requested
+    let resp = fetch_file(Some(dir.clone()), "/files/geofeed-2026-12-14.csv").await;
+
+    // THEN it comes back as an RFC 8805 attachment, cacheable forever
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "application/vnd.geofeed+csv"
+    );
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_DISPOSITION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "attachment; filename=\"geofeed-2026-12-14.csv\""
+    );
+    assert!(
+        resp.headers()
+            .get(axum::http::header::CACHE_CONTROL)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        String::from_utf8(body.to_vec()).unwrap(),
+        "192.0.2.0/24,US,US-CA,Mountain View,94043\n"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn export_route_rejects_traversal_and_foreign_names() {
+    // GIVEN an export dir with a secret that must never be reachable
+    let dir = export_dir(&[("secret.txt", "top secret")]);
+
+    // WHEN traversal and foreign names are requested
+    for uri in [
+        "/files/..%2Fsecret.txt",
+        "/files/%2e%2e%2fsecret.txt",
+        "/files/secret.txt",
+        "/files/geofeed-2026-1-2.csv",
+        "/files/geofeed-2026-13-01.csv",
+        "/files/geofeed-2026-12-14.csvx",
+    ] {
+        let resp = fetch_file(Some(dir.clone()), uri).await;
+        // THEN each is a bare 404
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "uri {uri}");
+    }
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn export_route_404s_for_missing_file_and_unconfigured_dir() {
+    // GIVEN a valid name whose file does not exist
+    let dir = export_dir(&[]);
+    let resp = fetch_file(Some(dir.clone()), "/files/geofeed-2026-12-14.csv").await;
+    // THEN it is a 404
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+
+    // AND with no export dir configured at all
+    let resp = fetch_file(None, "/files/geofeed-2026-12-14.csv").await;
+    // THEN it is also a 404
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn export_route_refuses_a_symlinked_file() {
+    // GIVEN a valid export name that is a symlink to something else
+    let dir = export_dir(&[]);
+    let outside =
+        std::env::temp_dir().join(format!("geofeeds-app-outside-{}.txt", std::process::id()));
+    std::fs::write(&outside, "not a geofeed").expect("write target");
+    std::os::unix::fs::symlink(&outside, dir.join("geofeed-2026-12-14.csv")).expect("symlink");
+
+    // WHEN the file is requested
+    let resp = fetch_file(Some(dir.clone()), "/files/geofeed-2026-12-14.csv").await;
+
+    // THEN it is a 404 rather than the symlink's target
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    std::fs::remove_file(&outside).expect("cleanup target");
 }

@@ -43,7 +43,15 @@ async fn main() {
         }
     };
 
-    let app = geofeeds::router(&base, Some(db), &rdap_base);
+    // Directory holding the daily geofeed-export CSVs (shared volume in the
+    // deploy). Unset → the /files route answers 404.
+    let export_dir = std::env::var("GEOFEED_EXPORT_DIR")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+
+    let app = geofeeds::router(&base, Some(db), &rdap_base, export_dir);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
