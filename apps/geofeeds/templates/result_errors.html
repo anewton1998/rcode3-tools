@@ -2,7 +2,7 @@
    something" (no layout). Shows the geofeed/RDAP error rows and the RDAP
    result context recorded for the queried range, each as a key/value block
    in the same shape the other explorers use. #}
-<div class="geofeeds_result" data-status="ok" data-summary="{{ summary_attr }}">
+<div class="geofeeds_result" data-status="ok" data-warn="{{ warn }}" data-summary="{{ summary_attr }}">
     <table class="data_table">
         <tbody>
             <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>

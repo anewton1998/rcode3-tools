@@ -320,6 +320,8 @@ async fn no_entries_falls_back_to_error_stores() {
     assert!(body.contains("RDAP Query Errors (1)"));
     assert!(body.contains("not_found"));
     assert!(body.contains("no entries — 1 geofeed error, 1 RDAP error"));
+    // AND the summary is flagged warn (geofeed/RDAP errors present)
+    assert!(body.contains("data-warn=\"true\""));
 }
 
 #[tokio::test]
@@ -338,6 +340,8 @@ async fn rdap_result_context_shows_missing_feed_advertisement() {
     assert!(body.contains("RDAP Result Context (1)"));
     assert!(body.contains("none advertised"));
     assert!(body.contains("no entries — 1 RDAP result"));
+    // AND with no geofeed/RDAP errors, the summary is not flagged warn
+    assert!(body.contains("data-warn=\"false\""));
 }
 
 #[tokio::test]

@@ -104,6 +104,9 @@ struct ResultErrors {
     rdap_error_truncated: bool,
     rdap_result_truncated: bool,
     summary_attr: String,
+    /// Whether the result carries a geofeed or RDAP error — drives the warn
+    /// highlight on the Summary-panel subtitle.
+    warn: bool,
     max_rows: i64,
 }
 
@@ -577,6 +580,7 @@ async fn lookup(
         rdap_error_truncated,
         rdap_result_truncated,
         summary_attr,
+        warn: !feed_errors.is_empty() || !rdap_errs.is_empty(),
         max_rows: MAX_ROWS,
     };
     Ok(Html(fragment.render().map_err(render_error)?))

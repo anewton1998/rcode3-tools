@@ -40,6 +40,7 @@
                 // The result summary (entry / error counts), shown as a
                 // subtitle in the list.
                 summary: typeof raw.summary === 'string' ? raw.summary.slice(0, QUERY_MAX * 4) : '',
+                warn: raw.warn === true,
                 error: typeof raw.error === 'string' ? raw.error.slice(0, ERROR_MAX) : '',
                 time: typeof raw.time === 'string' ? raw.time : '',
             };
@@ -84,6 +85,7 @@
                     name: q.slice(0, QUERY_MAX),
                     status: 'ok',
                     summary: '',
+                    warn: false,
                     error: '',
                     time: new Date().toLocaleString(),
                 };
@@ -96,6 +98,7 @@
                     const root = document.querySelector('#geofeeds-results .geofeeds_result');
                     if (root && root.dataset.status === 'ok') {
                         entry.summary = (root.dataset.summary || '').slice(0, QUERY_MAX * 4);
+                        entry.warn = root.dataset.warn === 'true';
                     } else {
                         entry.status = 'error';
                         entry.error = root
@@ -269,7 +272,7 @@
                                 </span>
                             </div>
                             <div class="history_meta">
-                                <span class="history_type" x-show="entry.status === 'ok'" x-text="entry.summary"></span>
+                                <span class="history_type" :class="{ 'warning_text': entry.warn }" x-show="entry.status === 'ok'" x-text="entry.summary"></span>
                                 <span class="history_time" x-text="entry.time"></span>
                             </div>
                             <div class="history_error" x-show="entry.status === 'error'" x-text="entry.error"></div>
