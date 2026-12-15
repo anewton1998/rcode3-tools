@@ -20,17 +20,17 @@
 //! See `apps/geofeeds/README.md` for the full design notes.
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use askama::Template;
 use axum::{
     Router,
-    extract::{Path, Query, State},
+    extract::{Path as PathParam, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use ipnet::IpNet;
 use tower_http::services::ServeDir;
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
@@ -74,6 +74,9 @@ struct Explorer {
     theme: &'static str,
     base: String,
     home_url: String,
+    /// The newest published export, for the How-to-use download link.
+    /// `None` (link hidden) when nothing is published.
+    latest_export: Option<LatestExport>,
 }
 
 #[derive(Template)]
@@ -454,6 +457,12 @@ async fn render_explorer(
         .x_model("query")
         .enter_activates("#geofeeds-btn");
 
+    // Resolve the download link before `state.base` moves into the page.
+    let latest_export = match state.export_dir.as_deref() {
+        Some(dir) => latest_export(dir, &state.base).await,
+        None => None,
+    };
+
     let page = Explorer {
         search_input_html: search_input.render().map_err(render_error)?,
         progress_bar_html: ProgressBar.render().map_err(render_error)?,
@@ -461,6 +470,7 @@ async fn render_explorer(
         theme,
         base: state.base,
         home_url,
+        latest_export,
     };
     // The page embeds the inline app JS, so it must never be cached — a stale
     // copy would ship old logic.
@@ -597,23 +607,205 @@ async fn save_settings() -> Result<Html<String>, StatusCode> {
     Ok(Html(fragment.render().map_err(render_error)?))
 }
 
-/// Strict validation of a requested export filename: exactly
-/// `geofeed-YYYY-MM-DD.csv` with fixed-width digits and a real calendar
-/// date. Checked before the path is ever touched, so traversal sequences
-/// and foreign names can never reach the filesystem.
-fn is_export_filename(name: &str) -> bool {
-    let Some(stem) = name
-        .strip_prefix("geofeed-")
-        .and_then(|rest| rest.strip_suffix(".csv"))
-    else {
-        return false;
-    };
+/// Suffix of the manifest the `geofeed-export` task writes beside each
+/// daily CSV. Duplicated from the task crate on purpose: this app must not
+/// depend on a task binary's library, and the validator fails closed if the
+/// two ever drift apart.
+const SIDECAR_SUFFIX: &str = ".meta.json";
+
+/// Upper bound on a manifest read. A real one is a couple of hundred bytes;
+/// the cap stops a planted file with a valid name from being slurped into
+/// memory on every page view before the JSON parse rejects it.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Validate and parse the `YYYY-MM-DD` between `geofeed-` and a suffix:
+/// fixed-width digits, dashes in place, and a real calendar date.
+fn dated_stem(stem: &str) -> Option<NaiveDate> {
     let fixed_shape = stem.len() == 10
         && stem.bytes().enumerate().all(|(i, b)| match i {
             4 | 7 => b == b'-',
             _ => b.is_ascii_digit(),
         });
-    fixed_shape && chrono::NaiveDate::parse_from_str(stem, "%Y-%m-%d").is_ok()
+    if !fixed_shape {
+        return None;
+    }
+    NaiveDate::parse_from_str(stem, "%Y-%m-%d").ok()
+}
+
+/// The calendar date a dated export filename names, or `None`. The single
+/// parser behind both filename validation and "newest export" ordering, so
+/// the two can never drift apart.
+fn export_date(name: &str) -> Option<NaiveDate> {
+    let stem = name.strip_prefix("geofeed-")?.strip_suffix(".csv")?;
+    dated_stem(stem)
+}
+
+/// The calendar date a manifest filename names, or `None`. The daily CSV
+/// never matches: the two suffixes do not overlap.
+fn sidecar_date(name: &str) -> Option<NaiveDate> {
+    let stem = name
+        .strip_prefix("geofeed-")?
+        .strip_suffix(SIDECAR_SUFFIX)?;
+    dated_stem(stem)
+}
+
+/// Strict validation of a requested export filename: exactly
+/// `geofeed-YYYY-MM-DD.csv` with fixed-width digits and a real calendar
+/// date. Checked before the path is ever touched, so traversal sequences
+/// and foreign names can never reach the filesystem.
+fn is_export_filename(name: &str) -> bool {
+    export_date(name).is_some()
+}
+
+/// The newest published export, as the How-to-use download link needs it.
+struct LatestExport {
+    /// Mount-relative URL of the dated file.
+    href: String,
+
+    /// The dated filename (`geofeed-2026-12-14.csv`).
+    filename: String,
+
+    /// Distinct contained prefixes in the file.
+    rows: u64,
+}
+
+/// The part of the export manifest this app reads. Unknown fields are
+/// ignored, so the export task can extend the format without breaking it.
+#[derive(serde::Deserialize)]
+struct Manifest {
+    /// The CSV this manifest describes.
+    file: String,
+
+    /// The export day as `%Y-%m-%d`.
+    day: String,
+
+    /// Distinct contained prefixes in the file.
+    rows: u64,
+}
+
+/// Resolve the newest published export for the download link.
+///
+/// The manifest is the publication record: a CSV without a valid one is
+/// not published and gets no link. Candidates are tried newest-first, so
+/// one unreadable manifest falls through to the previous day rather than
+/// killing the link outright. Every gate runs before the href is built —
+/// the manifest's `file` must be a valid export name, must name the same
+/// day as the manifest itself, and must be a regular file, never a symlink
+/// the serving path would refuse.
+async fn latest_export(dir: &Path, base: &str) -> Option<LatestExport> {
+    let mut candidates = Vec::new();
+    let mut entries = match tokio::fs::read_dir(dir).await {
+        Ok(entries) => entries,
+        // An absent export dir is the ordinary unconfigured state, not
+        // something worth warning about on every page view.
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(dir = %dir.display(), "export directory not present");
+            return None;
+        }
+        Err(err) => {
+            tracing::warn!(%err, dir = %dir.display(), "listing export manifests failed");
+            return None;
+        }
+    };
+    loop {
+        match entries.next_entry().await {
+            Ok(Some(entry)) => {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if sidecar_date(&name).is_some() {
+                    candidates.push(name);
+                }
+            }
+            Ok(None) => break,
+            // A mid-listing failure costs the rest of the directory, not
+            // what is already in hand — the newest manifest is usually
+            // among it, so keep going rather than dropping the link.
+            Err(err) => {
+                tracing::warn!(%err, dir = %dir.display(), "listing export manifests stopped early");
+                break;
+            }
+        }
+    }
+    // Newest first: the ISO date in the name sorts lexicographically.
+    candidates.sort_by(|a, b| b.cmp(a));
+
+    for name in candidates {
+        let Some(day) = sidecar_date(&name) else {
+            continue;
+        };
+        let path = dir.join(&name);
+
+        // Same posture as the CSV gate below: a manifest must be a regular
+        // file of a plausible size before it is read at all.
+        let meta = match tokio::fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() => meta,
+            Ok(other) => {
+                tracing::warn!(manifest = %name, filetype = ?other.file_type(), "export manifest is not a regular file");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(%err, manifest = %name, "unreadable export manifest");
+                continue;
+            }
+        };
+        if meta.len() > MAX_MANIFEST_BYTES {
+            tracing::warn!(
+                manifest = %name,
+                size = meta.len(),
+                "export manifest is implausibly large"
+            );
+            continue;
+        }
+
+        let text = match tokio::fs::read(&path).await {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(%err, manifest = %name, "unreadable export manifest");
+                continue;
+            }
+        };
+        let manifest: Manifest = match serde_json::from_slice(&text) {
+            Ok(manifest) => manifest,
+            Err(err) => {
+                tracing::warn!(%err, manifest = %name, "malformed export manifest");
+                continue;
+            }
+        };
+
+        // The manifest must name a real export file for its own day.
+        if export_date(&manifest.file) != Some(day)
+            || NaiveDate::parse_from_str(&manifest.day, "%Y-%m-%d").ok() != Some(day)
+        {
+            tracing::warn!(
+                manifest = %name,
+                file = %manifest.file,
+                day = %manifest.day,
+                "export manifest disagrees with its own filename"
+            );
+            continue;
+        }
+
+        // `symlink_metadata` so a symlinked CSV is refused here exactly as
+        // the serving path would refuse it, rather than linking to a 404.
+        let csv = dir.join(&manifest.file);
+        match tokio::fs::symlink_metadata(&csv).await {
+            Ok(meta) if meta.is_file() => {}
+            Ok(meta) => {
+                tracing::warn!(file = %manifest.file, filetype = ?meta.file_type(), "export target is not a regular file");
+                continue;
+            }
+            Err(err) => {
+                tracing::warn!(%err, file = %manifest.file, "exported CSV is missing");
+                continue;
+            }
+        }
+
+        return Some(LatestExport {
+            href: format!("{base}/files/{}", manifest.file),
+            filename: manifest.file,
+            rows: manifest.rows,
+        });
+    }
+    None
 }
 
 /// Serve a daily export file: `GET /files/geofeed-YYYY-MM-DD.csv`.
@@ -628,7 +820,7 @@ fn is_export_filename(name: &str) -> bool {
 /// `--force`, so a dated URL names one fixed set of bytes.
 async fn serve_export(
     State(state): State<AppState>,
-    Path(name): Path<String>,
+    PathParam(name): PathParam<String>,
 ) -> Result<Response, StatusCode> {
     let Some(dir) = state.export_dir.as_ref() else {
         return Err(StatusCode::NOT_FOUND);
@@ -957,5 +1149,298 @@ mod tests {
             // THEN none pass
             assert!(!is_export_filename(name), "{name} must be rejected");
         }
+    }
+
+    // --- latest_export: the publication manifest ----------------------
+
+    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
+        NaiveDate::from_ymd_opt(y, m, d).expect("valid date")
+    }
+
+    /// A uniquely-named scratch export dir containing `files`.
+    fn scratch_export_dir(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "geofeeds-latest-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create scratch dir");
+        for (name, content) in files {
+            std::fs::write(dir.join(name), content).expect("write");
+        }
+        dir
+    }
+
+    /// A well-formed manifest body for the given file/day/count.
+    fn manifest(file: &str, day: &str, rows: u64) -> String {
+        serde_json::json!({
+            "file": file,
+            "day": day,
+            "rows": rows,
+            "bytes": 207_341,
+            "generated_at": "2026-12-14T06:00:00+00:00",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn export_date_and_sidecar_date_do_not_overlap() {
+        // GIVEN the two halves of one day
+        // THEN each parses only its own kind
+        assert_eq!(
+            export_date("geofeed-2026-12-14.csv"),
+            Some(date(2026, 12, 14))
+        );
+        assert_eq!(
+            sidecar_date("geofeed-2026-12-14.meta.json"),
+            Some(date(2026, 12, 14))
+        );
+        assert_eq!(export_date("geofeed-2026-12-14.meta.json"), None);
+        assert_eq!(sidecar_date("geofeed-2026-12-14.csv"), None);
+        assert_eq!(sidecar_date("notes.meta.json"), None);
+    }
+
+    #[tokio::test]
+    async fn latest_export_picks_the_newest_valid_manifest() {
+        // GIVEN two published days
+        let dir = scratch_export_dir(
+            "newest",
+            &[
+                ("geofeed-2026-12-12.csv", "192.0.2.0/24,US,,,\n"),
+                (
+                    "geofeed-2026-12-12.meta.json",
+                    &manifest("geofeed-2026-12-12.csv", "2026-12-12", 111),
+                ),
+                ("geofeed-2026-12-14.csv", "198.51.100.0/24,DE,,,\n"),
+                (
+                    "geofeed-2026-12-14.meta.json",
+                    &manifest("geofeed-2026-12-14.csv", "2026-12-14", 5757),
+                ),
+            ],
+        );
+
+        // WHEN the newest export is resolved under a mounted base
+        let latest = latest_export(&dir, "/geofeeds")
+            .await
+            .expect("an export is published");
+
+        // THEN the newest day wins, with its row count and a mounted href
+        assert_eq!(latest.filename, "geofeed-2026-12-14.csv");
+        assert_eq!(latest.rows, 5757);
+        assert_eq!(latest.href, "/geofeeds/files/geofeed-2026-12-14.csv");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_csv_without_a_manifest_is_not_published() {
+        // GIVEN a committed CSV and no manifest
+        let dir = scratch_export_dir("csv-only", &[("geofeed-2026-12-14.csv", "x\n")]);
+        // THEN there is nothing to link
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_without_its_csv_is_not_published() {
+        // GIVEN a manifest whose CSV has gone missing
+        let dir = scratch_export_dir(
+            "csv-missing",
+            &[(
+                "geofeed-2026-12-14.meta.json",
+                &manifest("geofeed-2026-12-14.csv", "2026-12-14", 3),
+            )],
+        );
+        // THEN the link would be dead, so nothing is published
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_csv_is_not_published() {
+        // GIVEN a manifest naming a CSV that is a symlink to something else
+        let dir = scratch_export_dir("symlink", &[("elsewhere.txt", "secret\n")]);
+        std::os::unix::fs::symlink(
+            dir.join("elsewhere.txt"),
+            dir.join("geofeed-2026-12-14.csv"),
+        )
+        .expect("symlink");
+        std::fs::write(
+            dir.join("geofeed-2026-12-14.meta.json"),
+            manifest("geofeed-2026-12-14.csv", "2026-12-14", 1),
+        )
+        .expect("write manifest");
+
+        // THEN it is refused exactly as the serving path would refuse it
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_malformed_manifest_falls_through_to_the_previous_day() {
+        // GIVEN a corrupt newest manifest over a valid older one
+        let dir = scratch_export_dir(
+            "malformed",
+            &[
+                ("geofeed-2026-12-13.csv", "x\n"),
+                (
+                    "geofeed-2026-12-13.meta.json",
+                    &manifest("geofeed-2026-12-13.csv", "2026-12-13", 42),
+                ),
+                ("geofeed-2026-12-14.meta.json", "{ not json"),
+            ],
+        );
+
+        // WHEN resolved
+        let latest = latest_export(&dir, "")
+            .await
+            .expect("the previous day is still published");
+
+        // THEN one bad file does not kill the link
+        assert_eq!(latest.filename, "geofeed-2026-12-13.csv");
+        assert_eq!(latest.rows, 42);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_that_disagrees_with_itself_is_rejected() {
+        // GIVEN a manifest whose `file` names another day
+        let dir = scratch_export_dir(
+            "disagree-file",
+            &[
+                ("geofeed-2026-12-13.csv", "x\n"),
+                (
+                    "geofeed-2026-12-14.meta.json",
+                    &manifest("geofeed-2026-12-13.csv", "2026-12-14", 1),
+                ),
+            ],
+        );
+        assert!(
+            latest_export(&dir, "").await.is_none(),
+            "a cross-day file must be rejected"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        // GIVEN a manifest whose `day` field contradicts its filename
+        let dir = scratch_export_dir(
+            "disagree-day",
+            &[
+                ("geofeed-2026-12-14.csv", "x\n"),
+                (
+                    "geofeed-2026-12-14.meta.json",
+                    &manifest("geofeed-2026-12-14.csv", "2020-01-01", 1),
+                ),
+            ],
+        );
+        assert!(
+            latest_export(&dir, "").await.is_none(),
+            "a contradictory day must be rejected"
+        );
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn a_manifest_cannot_point_outside_the_export_dir() {
+        // GIVEN a manifest whose `file` is a traversal
+        let dir = scratch_export_dir(
+            "traversal",
+            &[(
+                "geofeed-2026-12-14.meta.json",
+                &manifest("../../etc/passwd", "2026-12-14", 1),
+            )],
+        );
+        // THEN it never validates, so no href is ever built for it
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn latest_export_is_none_for_an_empty_or_missing_dir() {
+        // GIVEN an export dir with nothing of ours in it
+        let dir = scratch_export_dir("empty", &[("notes.txt", "x"), ("notes.meta.json", "{}")]);
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+
+        // AND a directory that does not exist at all
+        let missing = std::env::temp_dir().join(format!(
+            "geofeeds-latest-absent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        assert!(latest_export(&missing, "").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_with_unknown_fields_still_works() {
+        // GIVEN a manifest carrying fields this app has never heard of —
+        // the forward-compatibility both READMEs promise
+        let dir = scratch_export_dir(
+            "forward-compat",
+            &[
+                ("geofeed-2026-12-14.csv", "x\n"),
+                (
+                    "geofeed-2026-12-14.meta.json",
+                    r#"{"file":"geofeed-2026-12-14.csv","day":"2026-12-14","rows":9,"bytes":12,"generated_at":"2026-12-14T06:00:00+00:00","schema_version":2,"a_future_field":"ignored"}"#,
+                ),
+            ],
+        );
+
+        // WHEN resolved
+        let latest = latest_export(&dir, "")
+            .await
+            .expect("unknown fields must not break the reader");
+
+        // THEN the known fields still drive the link
+        assert_eq!(latest.filename, "geofeed-2026-12-14.csv");
+        assert_eq!(latest.rows, 9);
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_oversized_manifest_is_refused_before_it_is_read() {
+        // GIVEN a *valid* manifest padded past the size cap — so a
+        // rejection here can only come from the cap, not the JSON parse
+        let dir = scratch_export_dir("oversized", &[("geofeed-2026-12-14.csv", "x\n")]);
+        let padding = "y".repeat(MAX_MANIFEST_BYTES as usize);
+        let json = format!(
+            r#"{{"file":"geofeed-2026-12-14.csv","day":"2026-12-14","rows":1,"bytes":1,"generated_at":"2026-12-14T06:00:00+00:00","pad":"{padding}"}}"#
+        );
+        assert!(json.len() as u64 > MAX_MANIFEST_BYTES);
+        std::fs::write(dir.join("geofeed-2026-12-14.meta.json"), json).expect("write");
+
+        // THEN it is refused
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_symlinked_manifest_is_not_read() {
+        // GIVEN a manifest that is a symlink to a valid manifest elsewhere
+        let dir = scratch_export_dir(
+            "manifest-symlink",
+            &[
+                ("geofeed-2026-12-14.csv", "x\n"),
+                (
+                    "real.json",
+                    r#"{"file":"geofeed-2026-12-14.csv","day":"2026-12-14","rows":1,"bytes":1,"generated_at":"2026-12-14T06:00:00+00:00"}"#,
+                ),
+            ],
+        );
+        std::os::unix::fs::symlink(
+            dir.join("real.json"),
+            dir.join("geofeed-2026-12-14.meta.json"),
+        )
+        .expect("symlink");
+
+        // THEN it is refused, exactly as a symlinked CSV is
+        assert!(latest_export(&dir, "").await.is_none());
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

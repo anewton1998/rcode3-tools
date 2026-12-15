@@ -104,7 +104,7 @@ pipeline.
 The `geofeed-export` task writes one RFC 8805 CSV per day — every
 distinct `claim = 'contained'` prefix — into `GEOFEED_EXPORT_DIR`, and
 this app serves those files verbatim under `/files/`. The app never
-generates them and never reads the directory: the filename is validated
+generates them. On the serving path a requested filename is validated
 *before* it touches disk (exact `geofeed-` + fixed-width `YYYY-MM-DD` +
 `.csv`, and a real calendar date), so traversal sequences and foreign
 names answer 404 without a filesystem lookup. Only a regular file is
@@ -121,6 +121,38 @@ answers 404.
 There is deliberately no stable alias (`/geofeeds.csv`) and no listing
 page: the dated URL is the published one, so a consumer pins an exact day
 and the retention window in the export task is the only lifetime knob.
+
+### The download link
+
+The **How to use** panel links the newest published export, labelled with
+its date and row count:
+
+> Download the whole feed: ⇣ `geofeed-2026-12-15.csv` — 5935 contained prefixes as RFC 8805 CSV.
+
+The link is resolved **from the manifest**, not from a listing of CSVs.
+Each daily CSV ships with a `geofeed-<date>.meta.json` written by the
+export task; on every page render the app takes the newest one and gates it
+before rendering an href — the manifest must itself be a regular file under
+64 KiB, its `file` must be a valid export name naming the same day as the
+manifest itself, that file must exist as a regular file (never a symlink
+the serving path would refuse), and the JSON must parse. Candidates are
+tried newest-first, so one unreadable manifest falls through to the
+previous day rather than killing the link. The size cap is checked against
+the stat, before the read, so a planted file with a valid name cannot be
+slurped into memory per page view. The manifest itself is never served:
+the validator admits only `.csv`.
+
+**A CSV without a valid manifest is not published** and produces no link.
+That is the strict reading of the manifest-as-publication-record, and it
+has two consequences worth knowing: on the day this ships, an export
+written before the change shows no link until the next run writes its
+manifest, and a failed manifest write leaves a committed day unlinked until
+a `--force` rerun. Both are logged by the export task. When nothing is
+published the line is hidden entirely rather than shown greyed out.
+
+The row count comes from the manifest rather than the live database on
+purpose: the contained set moves while the worker runs, so a live count
+would describe a different file than the one being downloaded.
 
 ## Running
 

@@ -191,12 +191,13 @@ fn detail_json(report: &ExportReport, config: &ExportConfig) -> serde_json::Valu
         "already_present": report.already_present,
         "pruned": report.pruned,
         "prune_errors": report.prune_errors,
+        "sidecar_error": report.sidecar_error,
     })
 }
 
 /// Print the outcome lines: what was written (or counted) and what was
-/// pruned. A prune failure that did not abort the committed run is logged
-/// at `warn` rather than printed, so it carries a level and a timestamp.
+/// pruned. Failures that did not abort the committed run are logged at
+/// `warn` rather than printed, so they carry a level and a timestamp.
 fn print_summary(report: &ExportReport, dry_run: bool) {
     if report.already_present {
         if dry_run {
@@ -230,6 +231,14 @@ fn print_summary(report: &ExportReport, dry_run: bool) {
             "geofeed-export: {verb} {} old file(s): {}",
             report.pruned.len(),
             report.pruned.join(", ")
+        );
+    }
+
+    if let Some(err) = &report.sidecar_error {
+        tracing::warn!(
+            error = %err,
+            file = %report.filename,
+            "manifest not written — the Geofeeds app will not link this day until a --force rerun"
         );
     }
 

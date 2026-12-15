@@ -488,6 +488,23 @@ is deduped and stable without a sort in this process.
   `.part` suffix carries the pid so two overlapping runs cannot collide.
   A `TempGuard` deletes the temp file on every early-exit path and is
   disarmed by the rename, so a failed run leaks nothing.
+- **The manifest is the publication record.** Each committed CSV gets a
+  `geofeed-<date>.meta.json` — `{file, day, rows, bytes, generated_at}` —
+  staged and renamed the same atomic way. The Geofeeds app reads it to
+  decide which day to link in its How-to-use panel and how to label it,
+  so a CSV without a readable manifest is *not published* and gets no
+  link. The row count lives here because recovering it means reading the
+  whole file, which the app must not do per page view. The suffix is
+  deliberately not `.csv`, so the app's export validator can never serve
+  the manifest itself; field names are a contract with that reader, which
+  ignores unknown fields so the format can grow. A manifest write that
+  fails is collected in `sidecar_error` and logged at `warn` — the CSV is
+  already committed, so the run succeeds — but under this rule the day
+  stays unlinked until a `--force` rerun repairs it. A later unforced run
+  that finds the day committed and its manifest gone re-reports the same
+  `sidecar_error`, so a broken publication cannot go quiet after one log
+  line. `bytes` is recorded as `null` when the size could not be read
+  after the commit, rather than a false zero.
 - **A committed day is not rewritten.** If today's file already exists the
   run stops and reports `already_present` — without even reading the
   contained set — because the app serves these URLs `immutable` and a
@@ -498,13 +515,18 @@ is deduped and stable without a sort in this process.
   day's file as the newest artifact. An empty CSV would be a valid file
   shape and a wrong answer.
 - **Retention reads the filename, not the mtime.** Only names that parse
-  as `geofeed-YYYY-MM-DD.csv` are candidates, so a foreign file in the
-  export directory is never touched, and a re-run or a clock change cannot
-  make mtime churn decide what dies. `keep_days` counts calendar days back
-  from the export date, is clamped to at least 1 so the newest file always
-  survives, and is applied with checked date arithmetic — an absurd value
-  expires nothing rather than wrapping into a cutoff that deletes the
-  newest file.
+  as `geofeed-YYYY-MM-DD.csv` or `geofeed-YYYY-MM-DD.meta.json` are
+  candidates, so a foreign file in the export directory is never touched,
+  and a re-run or a clock change cannot make mtime churn decide what dies.
+  The width is part of the identity: chrono's `%Y-%m-%d` would happily
+  parse `geofeed-2026-1-2.csv`, but that is not one of ours and the app
+  would never link it, so unpadded look-alikes survive. Both halves of a
+  day age together, and an orphaned manifest whose CSV was deleted by hand
+  is still ours, so it cannot linger past the window either.
+  `keep_days` counts calendar days back from the export date, is clamped
+  to at least 1 so the newest file always survives, and is applied with
+  checked date arithmetic — an absurd value expires nothing rather than
+  wrapping into a cutoff that deletes the newest file.
 - **Retention never fails the run.** Past the commit point the artifact is
   published, so a file that cannot be removed is collected in
   `prune_errors` and reported, not propagated: housekeeping is not a

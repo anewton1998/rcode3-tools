@@ -465,3 +465,234 @@ async fn dry_run_reports_an_already_committed_day_instead_of_counting() {
     );
     std::fs::remove_dir_all(&dir).expect("cleanup");
 }
+
+// --- the publication manifest -----------------------------------------
+
+/// Read the day's manifest from disk and parse it.
+fn read_manifest(dir: &Path, day: &str) -> task_bin::geofeed_export::ExportManifest {
+    let text = std::fs::read_to_string(dir.join(format!("geofeed-{day}.meta.json")))
+        .expect("read manifest");
+    serde_json::from_str(&text).expect("parse manifest")
+}
+
+#[tokio::test]
+async fn export_publishes_a_manifest_that_matches_the_csv() {
+    let ctx = db::testutil::fresh_db().await;
+    store_result(&ctx.db, "198.51.100.1").await;
+    attach(
+        &ctx.db,
+        "198.51.100.1",
+        &[
+            ("192.0.2.0/24", GeofeedClaim::Contained),
+            ("192.0.2.128/25", GeofeedClaim::Contained),
+        ],
+    )
+    .await;
+
+    let dir = scratch_dir("manifest");
+    let report = geofeed_export::run_export(&ctx.db, &config(dir.clone()), now())
+        .await
+        .expect("export");
+    assert_eq!(report.sidecar_error, None);
+
+    // THEN the manifest names the CSV it describes and agrees with it on
+    // both row count and size
+    let manifest = read_manifest(&dir, "2026-12-14");
+    assert_eq!(manifest.file, "geofeed-2026-12-14.csv");
+    assert_eq!(manifest.day, "2026-12-14");
+    assert_eq!(manifest.rows, 2);
+    assert_eq!(manifest.rows, report.rows);
+    assert_eq!(manifest.bytes, Some(report.bytes));
+    assert_eq!(
+        manifest.bytes,
+        Some(
+            std::fs::metadata(dir.join("geofeed-2026-12-14.csv"))
+                .expect("stat csv")
+                .len()
+        ),
+        "the manifest must describe the bytes actually on disk"
+    );
+    assert_eq!(
+        manifest.rows,
+        export_lines(&dir, "geofeed-2026-12-14.csv").len() as u64,
+        "the manifest must match the CSV's line count"
+    );
+    assert!(
+        manifest.generated_at.starts_with("2026-12-14T06:00:00"),
+        "generated_at: {}",
+        manifest.generated_at
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_blocked_manifest_write_warns_without_losing_the_csv() {
+    let ctx = db::testutil::fresh_db().await;
+    store_result(&ctx.db, "198.51.100.1").await;
+    attach(
+        &ctx.db,
+        "198.51.100.1",
+        &[("192.0.2.0/24", GeofeedClaim::Contained)],
+    )
+    .await;
+
+    // GIVEN the manifest path is occupied by a directory, so the commit
+    // rename onto it fails with EISDIR for any user (root included)
+    let dir = scratch_dir("manifest-blocked");
+    std::fs::create_dir(dir.join("geofeed-2026-12-14.meta.json")).expect("plant dir");
+
+    // WHEN exporting
+    let report = geofeed_export::run_export(&ctx.db, &config(dir.clone()), now())
+        .await
+        .expect("a manifest failure must not fail the run");
+
+    // THEN the CSV is committed and the failure is reported, not swallowed
+    assert_eq!(report.rows, 1);
+    assert!(report.bytes > 0);
+    assert!(dir.join("geofeed-2026-12-14.csv").is_file());
+    let err = report.sidecar_error.expect("the failure must be reported");
+    assert!(err.contains("manifest"), "{err}");
+    assert!(err.contains("geofeed-2026-12-14.meta.json"), "{err}");
+
+    // AND no temp file leaked
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .expect("list")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".part-"))
+        .collect();
+    assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn force_rerun_refreshes_the_manifest() {
+    let ctx = db::testutil::fresh_db().await;
+    store_result(&ctx.db, "198.51.100.1").await;
+    attach(
+        &ctx.db,
+        "198.51.100.1",
+        &[("192.0.2.0/24", GeofeedClaim::Contained)],
+    )
+    .await;
+
+    let dir = scratch_dir("manifest-force");
+    geofeed_export::run_export(&ctx.db, &config(dir.clone()), now())
+        .await
+        .expect("first export");
+    assert_eq!(read_manifest(&dir, "2026-12-14").rows, 1);
+
+    // GIVEN the contained set has since grown
+    store_result(&ctx.db, "198.51.100.2").await;
+    attach(
+        &ctx.db,
+        "198.51.100.2",
+        &[("192.0.9.0/24", GeofeedClaim::Contained)],
+    )
+    .await;
+
+    // WHEN re-exporting with force
+    let mut forced = config(dir.clone());
+    forced.force = true;
+    let report = geofeed_export::run_export(&ctx.db, &forced, now())
+        .await
+        .expect("forced export");
+
+    // THEN the manifest is rewritten to match the new file
+    assert_eq!(report.rows, 2);
+    let manifest = read_manifest(&dir, "2026-12-14");
+    assert_eq!(manifest.rows, 2);
+    assert_eq!(
+        manifest.bytes,
+        Some(
+            std::fs::metadata(dir.join("geofeed-2026-12-14.csv"))
+                .expect("stat csv")
+                .len()
+        )
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn nothing_is_published_without_a_committed_csv() {
+    let ctx = db::testutil::fresh_db().await;
+    store_result(&ctx.db, "198.51.100.1").await;
+    attach(
+        &ctx.db,
+        "198.51.100.1",
+        &[("192.0.2.0/24", GeofeedClaim::Contained)],
+    )
+    .await;
+
+    // GIVEN a dry run
+    let dir = scratch_dir("manifest-dry");
+    let mut dry = config(dir.clone());
+    dry.dry_run = true;
+    let report = geofeed_export::run_export(&ctx.db, &dry, now())
+        .await
+        .expect("dry run");
+
+    // THEN no manifest exists without a committed CSV
+    assert_eq!(report.rows, 1);
+    assert!(
+        !dir.join("geofeed-2026-12-14.meta.json").exists(),
+        "a dry run must not publish"
+    );
+
+    // AND an empty contained set publishes nothing either
+    let empty_ctx = db::testutil::fresh_db().await;
+    let empty_dir = scratch_dir("manifest-empty");
+    let report = geofeed_export::run_export(&empty_ctx.db, &config(empty_dir.clone()), now())
+        .await
+        .expect("empty export");
+    assert!(report.skipped_empty);
+    assert_eq!(report.sidecar_error, None);
+    assert!(!empty_dir.join("geofeed-2026-12-14.meta.json").exists());
+
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    std::fs::remove_dir_all(&empty_dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn a_committed_day_with_a_missing_manifest_keeps_warning() {
+    let ctx = db::testutil::fresh_db().await;
+    store_result(&ctx.db, "198.51.100.1").await;
+    attach(
+        &ctx.db,
+        "198.51.100.1",
+        &[("192.0.2.0/24", GeofeedClaim::Contained)],
+    )
+    .await;
+
+    let dir = scratch_dir("missing-manifest");
+    let first = geofeed_export::run_export(&ctx.db, &config(dir.clone()), now())
+        .await
+        .expect("first export");
+    assert_eq!(first.sidecar_error, None);
+
+    // GIVEN the manifest is deleted, leaving a committed but unpublished day
+    std::fs::remove_file(dir.join("geofeed-2026-12-14.meta.json")).expect("remove manifest");
+
+    // WHEN the ordinary (unforced) daily run happens again
+    let second = geofeed_export::run_export(&ctx.db, &config(dir.clone()), now())
+        .await
+        .expect("a broken publication must not fail the run");
+
+    // THEN it still refuses to rewrite the committed day, but the failure
+    // stays reported instead of going silent after the first run
+    assert!(second.already_present);
+    assert_eq!(second.rows, 0, "the contained set must not be read");
+    let err = second
+        .sidecar_error
+        .expect("the broken publication must stay reported");
+    assert!(err.contains("--force"), "{err}");
+
+    // AND --force repairs it
+    let mut forced = config(dir.clone());
+    forced.force = true;
+    let third = geofeed_export::run_export(&ctx.db, &forced, now())
+        .await
+        .expect("forced export");
+    assert_eq!(third.sidecar_error, None);
+    assert!(dir.join("geofeed-2026-12-14.meta.json").is_file());
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

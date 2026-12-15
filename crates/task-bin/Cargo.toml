@@ -23,8 +23,12 @@ idna = "1"
 # `governor` provides the per-host token-bucket (GCRA) rate limiting used by
 # the dequeue pipeline; keyed in-memory state, async `until_key_ready`.
 governor = "0.10.4"
-# `serde_json::Value` is enough to walk the bootstrap file; no derive models.
+# `serde_json::Value` is enough to walk the bootstrap file; the derive side
+# lives in the `serde` entry below.
 serde_json = "1"
+# Derives the `geofeed-export` manifest (`ExportManifest`) that the Geofeeds
+# app reads back as its publication record.
+serde = { version = "1", features = ["derive"] }
 # `csv` splits RFC 8805 feed lines with RFC 4180 quoting semantics; `ipnet`
 # parses the required IP-prefix field (bare address or CIDR, v4 + v6).
 csv = "1"

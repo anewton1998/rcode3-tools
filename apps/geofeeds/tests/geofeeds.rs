@@ -645,3 +645,96 @@ async fn export_route_refuses_a_symlinked_file() {
     std::fs::remove_dir_all(&dir).expect("cleanup");
     std::fs::remove_file(&outside).expect("cleanup target");
 }
+
+// --- How-to-use download link (resolved from the export manifest) -----
+
+/// A well-formed manifest body for the given file/day/count.
+fn manifest(file: &str, day: &str, rows: u64) -> String {
+    format!(
+        r#"{{"file":"{file}","day":"{day}","rows":{rows},"bytes":207341,"generated_at":"2026-12-14T06:00:00+00:00"}}"#
+    )
+}
+
+/// Issue a GET / and return the rendered page body.
+async fn fetch_index(db: Option<db::Db>, export_dir: Option<std::path::PathBuf>) -> String {
+    let app = geofeeds::router("/", db, "/rdap-explorer", export_dir);
+    let resp = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8_lossy(&body).to_string()
+}
+
+#[tokio::test]
+async fn page_links_the_newest_published_export() {
+    let ctx = fresh_db().await;
+    // GIVEN two published days
+    let dir = export_dir(&[
+        ("geofeed-2026-12-12.csv", "192.0.2.0/24,US,,,\n"),
+        (
+            "geofeed-2026-12-12.meta.json",
+            &manifest("geofeed-2026-12-12.csv", "2026-12-12", 111),
+        ),
+        ("geofeed-2026-12-14.csv", "198.51.100.0/24,DE,,,\n"),
+        (
+            "geofeed-2026-12-14.meta.json",
+            &manifest("geofeed-2026-12-14.csv", "2026-12-14", 5757),
+        ),
+    ]);
+
+    // WHEN the page is rendered
+    let body = fetch_index(Some(ctx.db), Some(dir.clone())).await;
+
+    // THEN the How-to-use panel links the newest dated file, labelled with
+    // its row count
+    assert!(
+        body.contains("href=\"/files/geofeed-2026-12-14.csv\""),
+        "expected the newest export href in the page"
+    );
+    assert!(body.contains("5757 contained prefixes"), "{body}");
+    // AND the older day is not linked
+    assert!(
+        !body.contains("geofeed-2026-12-12"),
+        "the older export must not be linked"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn page_hides_the_download_line_without_a_manifest() {
+    let ctx = fresh_db().await;
+    // GIVEN a committed CSV that was never published (no manifest)
+    let dir = export_dir(&[("geofeed-2026-12-14.csv", "192.0.2.0/24,US,,,\n")]);
+
+    // WHEN the page is rendered
+    let body = fetch_index(Some(ctx.db), Some(dir.clone())).await;
+
+    // THEN there is no download link at all
+    assert!(
+        !body.contains("/files/"),
+        "an unpublished CSV must not produce a link"
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+#[tokio::test]
+async fn not_configured_page_shows_no_download_link() {
+    // GIVEN a published export but no database
+    let dir = export_dir(&[
+        ("geofeed-2026-12-14.csv", "192.0.2.0/24,US,,,\n"),
+        (
+            "geofeed-2026-12-14.meta.json",
+            &manifest("geofeed-2026-12-14.csv", "2026-12-14", 1),
+        ),
+    ]);
+
+    // WHEN the page is rendered
+    let body = fetch_index(None, Some(dir.clone())).await;
+
+    // THEN the not-configured page renders and carries no export link
+    assert!(body.contains("Not configured"));
+    assert!(!body.contains("/files/"), "{body}");
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+}

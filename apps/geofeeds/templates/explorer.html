@@ -228,6 +228,9 @@
                     <li>Or a CIDR block: <a href="#" class="example_link" @click.prevent="runExample('192.0.32.0/20')"><code>192.0.32.0/20</code></a></li>
                     <li>Results show geofeed entries whose prefix <em>contains</em> your queried address or block (and were not overclaiming) — with country/region names, repair flags, and provenance.</li>
                     <li>No entries? The result shows the recorded geofeed / RDAP errors and RDAP result context instead.</li>
+                    {%- if let Some(latest) = &latest_export %}
+                    <li>Download the whole feed: <a class="example_link" href="{{ latest.href }}">&#x21E3; {{ latest.filename }}</a> &mdash; {{ latest.rows }} contained prefixes as RFC 8805 CSV.</li>
+                    {%- endif %}
                     <li><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon info_text"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> share &nbsp; <span class="info_text">&#x21E3;</span> download</li>
                 </ul>
             </section>

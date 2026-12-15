@@ -5,13 +5,20 @@
 //! export directory, then prunes dated files past the retention window.
 //! The body streams to a per-process `.part` file and the rename into place
 //! is the commit point, so a reader (the Geofeeds app) never sees a
-//! partial file. Commentary: `crates/task-bin/src/README.md#geofeed-export`.
+//! partial file.
+//!
+//! Each committed CSV is paired with a `geofeed-YYYY-MM-DD.meta.json`
+//! manifest — the publication record the Geofeeds app reads to decide
+//! what to link and how to label it. A day without a readable manifest is
+//! not published. Commentary: `crates/task-bin/src/README.md#geofeed-export`.
 
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Days, NaiveDate, Utc};
 use ipnet::IpNet;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use db::Db;
@@ -22,6 +29,10 @@ pub const EXPORT_BASE: &str = "geofeed";
 
 /// File extension of the exported file.
 pub const EXPORT_SUFFIX: &str = ".csv";
+
+/// Suffix of the manifest written beside each daily CSV. Deliberately not
+/// a `.csv`, so the app's export validator can never serve it over HTTP.
+pub const SIDECAR_SUFFIX: &str = ".meta.json";
 
 /// On-disk date format in the filename (ISO calendar date, filesystem-safe).
 pub const DATE_FORMAT: &str = "%Y-%m-%d";
@@ -92,6 +103,32 @@ pub struct PruneOutcome {
     pub errors: Vec<String>,
 }
 
+/// The publication manifest written beside each daily CSV.
+///
+/// The Geofeeds app reads this to decide which day is published and how
+/// to label its download link — the CSV alone is not enough because the
+/// row count cannot be recovered without reading the whole file. Field
+/// names are a contract with that reader: it ignores unknown fields, so
+/// the format can grow without breaking it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportManifest {
+    /// The CSV this manifest describes (`geofeed-YYYY-MM-DD.csv`).
+    pub file: String,
+
+    /// The export day as [`DATE_FORMAT`].
+    pub day: String,
+
+    /// Distinct contained prefixes in the file.
+    pub rows: u64,
+
+    /// Bytes in the file; `None` when the size could not be read after the
+    /// commit, rather than a zero that would be a lie.
+    pub bytes: Option<u64>,
+
+    /// When the export ran, RFC 3339.
+    pub generated_at: String,
+}
+
 /// The outcome of one export run.
 #[derive(Debug, Clone, Default)]
 pub struct ExportReport {
@@ -119,6 +156,12 @@ pub struct ExportReport {
     /// `true` when today's file was already committed and the run did
     /// nothing (no contained-set read, no write).
     pub already_present: bool,
+
+    /// The day's manifest could not be written. The CSV is still committed,
+    /// so this does not fail the run — but under the manifest-is-publication
+    /// rule the day stays invisible to the app's download link until a
+    /// `--force` rerun repairs it.
+    pub sidecar_error: Option<String>,
 }
 
 /// The committed filename for `day`: `geofeed-YYYY-MM-DD.csv`.
@@ -127,22 +170,62 @@ pub fn export_filename(day: NaiveDate) -> String {
     format!("{EXPORT_BASE}-{}{EXPORT_SUFFIX}", day.format(DATE_FORMAT))
 }
 
+/// The manifest filename for `day`: `geofeed-YYYY-MM-DD.meta.json`.
+#[must_use]
+pub fn sidecar_filename(day: NaiveDate) -> String {
+    format!("{EXPORT_BASE}-{}{SIDECAR_SUFFIX}", day.format(DATE_FORMAT))
+}
+
+/// Validate and parse the `YYYY-MM-DD` between `geofeed-` and a suffix:
+/// fixed-width digits, dashes in place, and a real calendar date.
+///
+/// The width check is not redundant with the parse — chrono's `%Y-%m-%d`
+/// accepts unpadded dates like `2026-1-2`, so without it a prune would
+/// treat an unpadded look-alike as one of ours and delete it, even though
+/// the app's validator would never link it. Both sides demand the same
+/// fixed shape.
+fn dated_stem(stem: &str) -> Option<NaiveDate> {
+    let fixed_shape = stem.len() == 10
+        && stem.bytes().enumerate().all(|(i, b)| match i {
+            4 | 7 => b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if !fixed_shape {
+        return None;
+    }
+    NaiveDate::parse_from_str(stem, DATE_FORMAT).ok()
+}
+
 /// Parse the date out of an export filename; `None` for any foreign name.
 #[must_use]
 pub fn parse_export_date(name: &str) -> Option<NaiveDate> {
     let stem = name
         .strip_prefix(&format!("{EXPORT_BASE}-"))?
         .strip_suffix(EXPORT_SUFFIX)?;
-    NaiveDate::parse_from_str(stem, DATE_FORMAT).ok()
+    dated_stem(stem)
 }
 
-/// Whether `name` is an export file older than the retention window ending
-/// at `today` (the window keeps `keep_days` daily files including today's).
-/// Foreign names are never expired — only our own dated artifacts are
-/// eligible for removal.
+/// Parse the date out of a manifest filename; `None` for any foreign name
+/// (the daily CSV included — the two suffixes never overlap).
+#[must_use]
+pub fn parse_sidecar_date(name: &str) -> Option<NaiveDate> {
+    let stem = name
+        .strip_prefix(&format!("{EXPORT_BASE}-"))?
+        .strip_suffix(SIDECAR_SUFFIX)?;
+    dated_stem(stem)
+}
+
+/// Whether `name` is one of our own dated artifacts older than the
+/// retention window ending at `today` (the window keeps `keep_days` daily
+/// files including today's). Foreign names are never expired — only our
+/// own dated artifacts are eligible for removal.
+///
+/// Both halves of a day's pair age together: the CSV and its manifest. A
+/// manifest whose CSV was deleted by hand is still ours, so it cannot
+/// linger past the window either.
 #[must_use]
 pub fn is_expired(name: &str, today: NaiveDate, keep_days: u64) -> bool {
-    let Some(day) = parse_export_date(name) else {
+    let Some(day) = parse_export_date(name).or_else(|| parse_sidecar_date(name)) else {
         return false;
     };
     // A zero-day window would delete the newest file too; clamp to 1. The
@@ -247,6 +330,52 @@ fn write_row<W: std::io::Write>(
     Ok(())
 }
 
+/// The staged temp filename for `name` (per-process, so concurrent runs
+/// never collide). A bare filename on purpose: the caller joins it onto the
+/// export dir exactly once.
+fn temp_name(name: &str) -> String {
+    format!("{name}.part-{}", std::process::id())
+}
+
+/// Write the day's manifest beside its CSV, atomically: a `.part-<pid>`
+/// temp file, `fsync`, then rename. A reader therefore sees either no
+/// manifest or a complete one, never a half-written JSON document.
+///
+/// `bytes` is `None` when the committed file's size could not be read — a
+/// publication record records that honestly rather than persisting a
+/// known-wrong zero.
+fn write_sidecar(
+    dir: &Path,
+    day: NaiveDate,
+    csv_name: &str,
+    rows: u64,
+    bytes: Option<u64>,
+    now: DateTime<Utc>,
+) -> Result<(), std::io::Error> {
+    let name = sidecar_filename(day);
+    let path = dir.join(&name);
+    let tmp_path = dir.join(temp_name(&name));
+    let manifest = ExportManifest {
+        file: csv_name.to_string(),
+        day: day.format(DATE_FORMAT).to_string(),
+        rows,
+        bytes,
+        generated_at: now.to_rfc3339(),
+    };
+    let json = serde_json::to_vec_pretty(&manifest)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
+
+    let mut guard = TempGuard::new(tmp_path.clone());
+    let mut file = File::create(&tmp_path).map_err(|err| io_at(&tmp_path, err))?;
+    file.write_all(&json).map_err(|err| io_at(&tmp_path, err))?;
+    file.sync_all().map_err(|err| io_at(&tmp_path, err))?;
+    // Annotated with the destination, not the temp file: the realistic
+    // failure (EISDIR / ENOTEMPTY) is about what already sits at `path`.
+    fs::rename(&tmp_path, &path).map_err(|err| io_at(&path, err))?;
+    guard.disarm();
+    Ok(())
+}
+
 /// Export every distinct contained prefix to `out_dir/geofeed-<day>.csv`
 /// (`day` taken from `now`), then prune files older than the retention
 /// window.
@@ -275,13 +404,24 @@ pub async fn run_export(
     // spending the contained-set read.
     if !config.force && final_path.try_exists().unwrap_or(false) {
         report.already_present = true;
+        // Keep a broken publication loud on every run, not just the one
+        // that broke it: without this the daily cron reports a healthy
+        // "already present" forever while the day stays unlinked.
+        if !config
+            .out_dir
+            .join(sidecar_filename(day))
+            .try_exists()
+            .unwrap_or(false)
+        {
+            report.sidecar_error = Some(
+                "manifest missing for a committed day — run with --force to repair".to_string(),
+            );
+        }
         retain(config, day, &mut report);
         return Ok(report);
     }
 
-    let tmp_path = config
-        .out_dir
-        .join(format!("{final_name}.part-{}", std::process::id()));
+    let tmp_path = config.out_dir.join(temp_name(&final_name));
 
     // A dry run creates nothing at all — not even the export directory.
     if !config.dry_run {
@@ -328,8 +468,18 @@ pub async fn run_export(
         fs::rename(&tmp_path, &final_path).map_err(|err| io_at(&tmp_path, err))?;
         guard.disarm();
         // Past the commit point: a failed size read must not un-publish the
-        // file, so it reports 0 bytes rather than an error.
-        report.bytes = fs::metadata(&final_path).map(|m| m.len()).unwrap_or(0);
+        // file, so the report says 0 bytes and the manifest records the
+        // size as unknown rather than persisting a false zero.
+        let size = fs::metadata(&final_path).ok().map(|m| m.len());
+        report.bytes = size.unwrap_or(0);
+
+        // Publish the manifest. The CSV is already committed, so a
+        // manifest failure is reported rather than fatal — but because the
+        // manifest *is* the publication record, it does leave the day
+        // unlinked by the app until a `--force` rerun repairs it.
+        if let Err(err) = write_sidecar(&config.out_dir, day, &final_name, report.rows, size, now) {
+            report.sidecar_error = Some(format!("write manifest: {err}"));
+        }
     }
 
     retain(config, day, &mut report);
@@ -405,6 +555,160 @@ mod tests {
             // THEN none decode to a date
             assert_eq!(parse_export_date(name), None, "{name} must not parse");
         }
+    }
+
+    #[test]
+    fn sidecar_filename_pairs_the_daily_csv() {
+        // GIVEN a calendar day
+        let day = date(2026, 12, 14);
+        // WHEN the manifest name is built
+        // THEN it is the CSV's name with the manifest suffix, and is not
+        // itself a valid CSV name (so the app can never serve it)
+        assert_eq!(sidecar_filename(day), "geofeed-2026-12-14.meta.json");
+        assert_eq!(parse_export_date(&sidecar_filename(day)), None);
+    }
+
+    #[test]
+    fn parse_sidecar_date_round_trips_and_rejects_the_csv() {
+        // GIVEN a manifest name built by sidecar_filename
+        let name = sidecar_filename(date(2026, 1, 2));
+        // WHEN parsed
+        // THEN it round-trips
+        assert_eq!(parse_sidecar_date(&name), Some(date(2026, 1, 2)));
+
+        // AND the daily CSV and foreign names do not decode
+        for foreign in [
+            "geofeed-2026-12-14.csv",
+            "readme.meta.json",
+            "geofeed-2026-12.meta.json",
+            "geofeed-2026-13-01.meta.json",
+            "geofeed-2026-12-14.json",
+            "",
+        ] {
+            assert_eq!(
+                parse_sidecar_date(foreign),
+                None,
+                "{foreign} must not parse"
+            );
+        }
+    }
+
+    #[test]
+    fn unpadded_lookalikes_are_not_ours_to_delete() {
+        // GIVEN names chrono's `%Y-%m-%d` would happily parse but that are
+        // not our fixed-width artifacts — the app would never link them, so
+        // a prune must not claim them either
+        for name in [
+            "geofeed-2026-1-2.csv",
+            "geofeed-2026-1-2.meta.json",
+            "geofeed-26-12-02.csv",
+            "geofeed-2026-12-2.csv",
+        ] {
+            // WHEN inspected by every name parser
+            // THEN none of them claims the name
+            assert_eq!(parse_export_date(name), None, "{name} must not parse");
+            assert_eq!(parse_sidecar_date(name), None, "{name} must not parse");
+            assert!(
+                !is_expired(name, date(2026, 12, 14), 1),
+                "{name} must survive a prune"
+            );
+        }
+    }
+
+    #[test]
+    fn is_expired_ages_the_manifest_with_its_csv() {
+        let today = date(2026, 12, 14);
+        // GIVEN both halves of a day inside and outside the window
+        // THEN they age identically
+        assert!(!is_expired("geofeed-2026-12-14.meta.json", today, 7));
+        assert!(!is_expired("geofeed-2026-12-08.meta.json", today, 7));
+        assert!(is_expired("geofeed-2026-12-07.meta.json", today, 7));
+        assert!(is_expired("geofeed-2025-12-14.meta.json", today, 7));
+
+        // AND a foreign manifest-shaped name is never ours to delete
+        assert!(!is_expired("other-2020-01-01.meta.json", today, 1));
+    }
+
+    #[test]
+    fn write_sidecar_writes_a_readable_manifest() {
+        // GIVEN an export dir and a committed day
+        let dir = scratch_dir("sidecar");
+        // WHEN the manifest is written
+        write_sidecar(
+            &dir,
+            date(2026, 12, 14),
+            "geofeed-2026-12-14.csv",
+            5757,
+            Some(207_341),
+            DateTime::parse_from_rfc3339("2026-12-14T06:00:03Z")
+                .expect("ts")
+                .with_timezone(&Utc),
+        )
+        .expect("write sidecar");
+        // THEN it parses back into the exact manifest, with no temp file left
+        let text = fs::read_to_string(dir.join("geofeed-2026-12-14.meta.json")).expect("read");
+        let manifest: ExportManifest = serde_json::from_str(&text).expect("parse manifest");
+        assert_eq!(
+            manifest,
+            ExportManifest {
+                file: "geofeed-2026-12-14.csv".to_string(),
+                day: "2026-12-14".to_string(),
+                rows: 5757,
+                bytes: Some(207_341),
+                generated_at: "2026-12-14T06:00:03+00:00".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_export_date(&manifest.file),
+            Some(date(2026, 12, 14)),
+            "the manifest must name a valid export file"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".part-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn write_sidecar_honours_a_relative_export_dir() {
+        // GIVEN a *relative* export dir — the shape a justfile passes, and
+        // exactly what the original double-join bug broke on. Cargo runs
+        // tests from the package root, so this path stays relative.
+        let dir = Path::new("target/geofeed-export-relative-sidecar");
+        fs::create_dir_all(dir).expect("mkdir");
+
+        // WHEN the manifest is written through the real function
+        write_sidecar(
+            dir,
+            date(2026, 12, 14),
+            "geofeed-2026-12-14.csv",
+            7,
+            Some(42),
+            DateTime::parse_from_rfc3339("2026-12-14T06:00:00Z")
+                .expect("ts")
+                .with_timezone(&Utc),
+        )
+        .expect("a relative export dir must work");
+
+        // THEN the manifest sits directly inside it, not nested under a
+        // second copy of the dir's own path
+        assert!(dir.join("geofeed-2026-12-14.meta.json").is_file());
+        assert!(
+            !Path::new("target/geofeed-export-relative-sidecar/target").exists(),
+            "the export dir was nested into itself"
+        );
+
+        // AND no temp file leaked
+        let leftovers: Vec<String> = fs::read_dir(dir)
+            .expect("list")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".part-"))
+            .collect();
+        assert!(leftovers.is_empty(), "temp file leaked: {leftovers:?}");
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -503,6 +807,38 @@ mod tests {
         assert!(outcome.errors.is_empty());
         assert!(dir.join("geofeed-2026-12-14.csv").exists());
         assert!(dir.join("notes.txt").exists());
+        fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn prune_removes_an_expired_manifest_even_without_its_csv() {
+        // GIVEN an expired manifest whose CSV is already gone, an expired
+        // pair, and a manifest inside the window
+        let dir = scratch_dir("prune-sidecar");
+        let today = date(2026, 12, 14);
+        for name in [
+            "geofeed-2026-12-01.csv",
+            "geofeed-2026-12-01.meta.json",
+            "geofeed-2026-11-30.meta.json",
+            "geofeed-2026-12-14.csv",
+            "geofeed-2026-12-14.meta.json",
+        ] {
+            fs::write(dir.join(name), "{}").expect("write");
+        }
+        // WHEN pruning with a 7-day window
+        let outcome = prune_old_exports(&dir, today, 7).expect("prune");
+        // THEN every expired artifact of ours goes, and today's pair stays
+        assert_eq!(
+            outcome.removed,
+            vec![
+                "geofeed-2026-11-30.meta.json".to_string(),
+                "geofeed-2026-12-01.csv".to_string(),
+                "geofeed-2026-12-01.meta.json".to_string(),
+            ]
+        );
+        assert!(outcome.errors.is_empty());
+        assert!(dir.join("geofeed-2026-12-14.csv").exists());
+        assert!(dir.join("geofeed-2026-12-14.meta.json").exists());
         fs::remove_dir_all(&dir).expect("cleanup");
     }
 
