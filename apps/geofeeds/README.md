@@ -127,7 +127,7 @@ and the retention window in the export task is the only lifetime knob.
 The **How to use** panel links the newest published export, labelled with
 its date and row count:
 
-> Download the whole feed: ⇣ `geofeed-2026-12-15.csv` — 5935 contained prefixes as RFC 8805 CSV.
+> Download the whole feed:  `geofeed-2026-12-15.csv` ⇣ — 5935 contained prefixes as RFC 8805 CSV.
 
 The link is resolved **from the manifest**, not from a listing of CSVs.
 Each daily CSV ships with a `geofeed-<date>.meta.json` written by the
