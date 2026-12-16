@@ -439,70 +439,171 @@ pub async fn list_countries(db: &Db) -> Result<Vec<CountrySummary>> {
     Ok(rows.into_iter().map(CountryRow::into_summary).collect())
 }
 
-/// Replace every geofeed entry belonging to `rdap_address` with `entries`.
+/// Outcome of [`replace_entries`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplaceOutcome {
+    /// The derived set differed from the stored one; `rows` rows were written.
+    Replaced {
+        /// Rows written by the bulk insert.
+        rows: u64,
+    },
+    /// The derived set hashed identically to the stored one; nothing was
+    /// written, so the `DELETE` + bulk `INSERT` was skipped.
+    Unchanged,
+}
+
+/// SHA-256 over the canonical serialization of a derived entry set.
 ///
-/// Runs inside the caller's transaction: a `DELETE` of the address's current
-/// rows followed by a bulk `INSERT` (one `UNNEST` statement). Passing an empty
-/// `entries` slice clears the address's entries without inserting — used when a
-/// feed is absent or became invalid, so stale rows never linger.
+/// Covers exactly the columns [`replace_entries`] writes, in slice order, with
+/// the same normalisation the write path applies (`alpha2code` folded to ASCII
+/// uppercase). A `v1` domain tag prefixes the digest so the encoding can be
+/// changed later without old hashes masquerading as new ones.
+#[must_use]
+pub fn entries_hash(entries: &[NewGeofeedEntry]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    fn opt_str(h: &mut Sha256, v: &Option<String>) {
+        match v {
+            None => h.update([0u8]),
+            Some(s) => {
+                h.update([1u8]);
+                h.update((s.len() as u32).to_le_bytes());
+                h.update(s.as_bytes());
+            }
+        }
+    }
+
+    // Length-prefixed so adjacent fields can never shift bytes into each other
+    // (a future claim variant that prefixes another would otherwise collide).
+    fn tagged(h: &mut Sha256, s: &str) {
+        h.update((s.len() as u32).to_le_bytes());
+        h.update(s.as_bytes());
+    }
+
+    let mut h = Sha256::new();
+    h.update(b"geofeed_entries:v1");
+    h.update((entries.len() as u64).to_le_bytes());
+    for e in entries {
+        match e.prefix {
+            IpNet::V4(n) => {
+                h.update([4u8]);
+                h.update(n.network().octets());
+                h.update([n.prefix_len()]);
+            }
+            IpNet::V6(n) => {
+                h.update([6u8]);
+                h.update(n.network().octets());
+                h.update([n.prefix_len()]);
+            }
+        }
+        tagged(&mut h, e.claim.as_ref());
+        tagged(&mut h, e.sig_claim.as_ref());
+        let folded = e.alpha2code.as_deref().map(str::to_ascii_uppercase);
+        opt_str(&mut h, &folded);
+        opt_str(&mut h, &e.region);
+        opt_str(&mut h, &e.city);
+        opt_str(&mut h, &e.postal_code);
+        h.update(e.line_number.to_le_bytes());
+        h.update([u8::from(e.repaired)]);
+    }
+    h.finalize().into()
+}
+
+/// Replace every geofeed entry belonging to `rdap_address` with `entries`,
+/// unless the set is unchanged.
+///
+/// Runs inside the caller's transaction. The derived set is hashed first
+/// ([`entries_hash`]) and compared against the hash stored on the address's
+/// `rdap_results` row; when they match, the `DELETE` + bulk `INSERT` is
+/// skipped entirely and [`ReplaceOutcome::Unchanged`] is returned — the rows
+/// already in the table are byte-identical to what would be written. On any
+/// difference the replace runs as before (one `DELETE` plus one bulk `INSERT`
+/// via `UNNEST`) and the new hash is stored on the result row in the same
+/// transaction. Passing an empty `entries` slice clears the address's entries
+/// without inserting — used when a feed is absent or became invalid, so stale
+/// rows never linger.
+///
+/// The hash covers the *derived* set, not the raw feed bytes: `claim` and
+/// `sig_claim` depend on the per-dequeue query network and signature range,
+/// so the same bytes can legitimately produce different rows.
 ///
 /// Every `alpha2code` is folded to ASCII uppercase before it is bound (see the
-/// README for the invariant this keeps and the batch-failure behaviour). Returns
-/// the number of rows inserted.
+/// README for the invariant this keeps and the batch-failure behaviour).
 pub async fn replace_entries(
     tx: &mut Transaction<'_, Postgres>,
     rdap_address: IpAddr,
     entries: &[NewGeofeedEntry],
-) -> Result<u64> {
+) -> Result<ReplaceOutcome> {
     let addr = IpNet::from(rdap_address);
+    let new_hash = entries_hash(entries);
+    // The scalar is `Option<Vec<u8>>` (the column is nullable); `fetch_optional`
+    // adds the row-existence layer, hence the `flatten` to one `Option<&[u8]>`.
+    let stored = sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT geofeed_entries_hash FROM rdap_results WHERE address = $1",
+    )
+    .bind(addr)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if stored.flatten().as_deref() == Some(new_hash.as_slice()) {
+        return Ok(ReplaceOutcome::Unchanged);
+    }
+
     sqlx::query("DELETE FROM geofeed_entries WHERE rdap_result_address = $1")
         .bind(addr)
         .execute(&mut **tx)
         .await?;
 
-    if entries.is_empty() {
-        return Ok(0);
-    }
+    let rows = if entries.is_empty() {
+        0
+    } else {
+        let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
+        let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
+        let sig_claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.sig_claim).collect();
+        // Fold the country code to its canonical case on the way in (RFC 8805
+        // accepts it case-insensitively, so `us` and `US` must not index as two).
+        // Doing it here — the one write path — keeps the invariant the country index
+        // is keyed on rather than leaving it to every caller; the schema's CHECK is
+        // the backstop. Note the asymmetry: the caller's own `NewGeofeedEntry`
+        // keeps the case it was handed.
+        let alpha2: Vec<Option<String>> = entries
+            .iter()
+            .map(|e| e.alpha2code.as_deref().map(str::to_ascii_uppercase))
+            .collect();
+        let region: Vec<Option<String>> = entries.iter().map(|e| e.region.clone()).collect();
+        let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
+        let postal: Vec<Option<String>> = entries.iter().map(|e| e.postal_code.clone()).collect();
+        let lines: Vec<i64> = entries.iter().map(|e| e.line_number).collect();
+        let repaired: Vec<bool> = entries.iter().map(|e| e.repaired).collect();
 
-    let prefixes: Vec<IpNet> = entries.iter().map(|e| e.prefix).collect();
-    let claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.claim).collect();
-    let sig_claims: Vec<GeofeedClaim> = entries.iter().map(|e| e.sig_claim).collect();
-    // Fold the country code to its canonical case on the way in (RFC 8805
-    // accepts it case-insensitively, so `us` and `US` must not index as two).
-    // Doing it here — the one write path — keeps the invariant the country index
-    // is keyed on rather than leaving it to every caller; the schema's CHECK is
-    // the backstop. Note the asymmetry: the caller's own `NewGeofeedEntry`
-    // keeps the case it was handed.
-    let alpha2: Vec<Option<String>> = entries
-        .iter()
-        .map(|e| e.alpha2code.as_deref().map(str::to_ascii_uppercase))
-        .collect();
-    let region: Vec<Option<String>> = entries.iter().map(|e| e.region.clone()).collect();
-    let city: Vec<Option<String>> = entries.iter().map(|e| e.city.clone()).collect();
-    let postal: Vec<Option<String>> = entries.iter().map(|e| e.postal_code.clone()).collect();
-    let lines: Vec<i64> = entries.iter().map(|e| e.line_number).collect();
-    let repaired: Vec<bool> = entries.iter().map(|e| e.repaired).collect();
+        let res = sqlx::query(
+            "INSERT INTO geofeed_entries
+                 (rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)
+             SELECT $1, v.prefix, v.claim, v.sig_claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number, v.repaired
+             FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::geofeed_claim[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::boolean[])
+                 AS v(prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)",
+        )
+        .bind(addr)
+        .bind(&prefixes)
+        .bind(&claims)
+        .bind(&sig_claims)
+        .bind(&alpha2)
+        .bind(&region)
+        .bind(&city)
+        .bind(&postal)
+        .bind(&lines)
+        .bind(&repaired)
+        .execute(&mut **tx)
+        .await?;
+        res.rows_affected()
+    };
 
-    let res = sqlx::query(
-        "INSERT INTO geofeed_entries
-             (rdap_result_address, prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)
-         SELECT $1, v.prefix, v.claim, v.sig_claim, v.alpha2code, v.region, v.city, v.postal_code, v.line_number, v.repaired
-         FROM UNNEST($2::inet[], $3::geofeed_claim[], $4::geofeed_claim[], $5::text[], $6::text[], $7::text[], $8::text[], $9::bigint[], $10::boolean[])
-             AS v(prefix, claim, sig_claim, alpha2code, region, city, postal_code, line_number, repaired)",
-    )
-    .bind(addr)
-    .bind(&prefixes)
-    .bind(&claims)
-    .bind(&sig_claims)
-    .bind(&alpha2)
-    .bind(&region)
-    .bind(&city)
-    .bind(&postal)
-    .bind(&lines)
-    .bind(&repaired)
-    .execute(&mut **tx)
-    .await?;
-    Ok(res.rows_affected())
+    sqlx::query("UPDATE rdap_results SET geofeed_entries_hash = $2 WHERE address = $1")
+        .bind(addr)
+        .bind(new_hash.as_slice())
+        .execute(&mut **tx)
+        .await?;
+
+    Ok(ReplaceOutcome::Replaced { rows })
 }
 
 /// Find every entry whose network equals or contains `query` (`prefix >>= $1`):

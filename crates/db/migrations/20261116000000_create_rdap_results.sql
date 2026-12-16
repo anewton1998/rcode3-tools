@@ -44,6 +44,7 @@ CREATE TABLE rdap_results (
     -- `results::upsert_exec` from the signature range and the query network, so
     -- it can never contradict the columns it is derived from.
     geofeed_sig_query_claim geofeed_claim NOT NULL DEFAULT 'not_applicable',
+    geofeed_entries_hash bytea CHECK (geofeed_entries_hash IS NULL OR octet_length(geofeed_entries_hash) = 32),
     queried_at   timestamptz NOT NULL DEFAULT now()
 );
 

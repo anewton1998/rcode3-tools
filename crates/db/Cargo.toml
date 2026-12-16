@@ -24,6 +24,9 @@ idna = "1"
 # `ipnet::IpNet` binds to the `inet` column type (via sqlx's `ipnet` feature);
 # the results API keeps a std-only surface and converts internally.
 ipnet = "2"
+# `sha2` fingerprints the derived geofeed entry set so `replace_entries` can
+# skip a rewrite that would store byte-identical rows.
+sha2 = "0.11"
 # Runtime queries only (no compile-time DATABASE_URL needed). rustls TLS keeps the
 # workspace off native-tls/openssl for this crate. `ipnet` adds the inet mapping.
 sqlx = { workspace = true, features = ["ipnet"] }

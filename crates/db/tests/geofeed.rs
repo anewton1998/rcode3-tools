@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 
-use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry};
+use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry, ReplaceOutcome};
 use db::results::{self, Registry};
 use db::testutil::{TestDb, fresh_db};
 use ipnet::IpNet;
@@ -80,13 +80,20 @@ async fn seed_result(ctx: &TestDb, addr: IpAddr) {
     seed_result_with_registry(ctx, addr, Registry::Arin).await;
 }
 
-async fn store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> u64 {
+async fn store_outcome(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> ReplaceOutcome {
     let mut tx = ctx.db.pool().begin().await.expect("begin");
-    let n = geofeed::replace_entries(&mut tx, addr, entries)
+    let outcome = geofeed::replace_entries(&mut tx, addr, entries)
         .await
         .expect("replace entries");
     tx.commit().await.expect("commit");
-    n
+    outcome
+}
+
+async fn store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> u64 {
+    match store_outcome(ctx, addr, entries).await {
+        ReplaceOutcome::Replaced { rows } => rows,
+        ReplaceOutcome::Unchanged => 0,
+    }
 }
 
 /// A distinct, schema-valid alpha-2 code per index: `AA`, `AB`, … `AZ`, `BA`, …
@@ -103,9 +110,22 @@ fn alpha2_for(i: i64) -> String {
 /// the replace fails, so a rejected write leaves nothing behind.
 async fn try_store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> db::Result<u64> {
     let mut tx = ctx.db.pool().begin().await.expect("begin");
-    let n = geofeed::replace_entries(&mut tx, addr, entries).await?;
+    let outcome = geofeed::replace_entries(&mut tx, addr, entries).await?;
     tx.commit().await.expect("commit");
-    Ok(n)
+    Ok(match outcome {
+        ReplaceOutcome::Replaced { rows } => rows,
+        ReplaceOutcome::Unchanged => 0,
+    })
+}
+
+/// The `id`s of `addr`'s entry rows, ascending. A rewrite mints new ids; a
+/// skipped rewrite leaves them untouched — the physical-row witness.
+async fn entry_ids(ctx: &TestDb, addr: IpAddr) -> Vec<i64> {
+    sqlx::query_scalar("SELECT id FROM geofeed_entries WHERE rdap_result_address = $1 ORDER BY id")
+        .bind(IpNet::from(addr))
+        .fetch_all(ctx.db.pool())
+        .await
+        .expect("entry ids")
 }
 
 #[tokio::test]
@@ -222,6 +242,220 @@ async fn empty_replace_clears_all_rows() {
 }
 
 #[tokio::test]
+async fn replace_entries_skips_when_set_unchanged() {
+    // GIVEN a stored two-entry set
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let entries = [entry("192.0.2.0/24", 1), entry("192.0.3.0/24", 2)];
+    store(&ctx, addr, &entries).await;
+    let before = entry_ids(&ctx, addr).await;
+    assert_eq!(before.len(), 2);
+    // WHEN the identical set is replaced again
+    let outcome = store_outcome(&ctx, addr, &entries).await;
+    // THEN the rewrite is skipped
+    assert_eq!(outcome, ReplaceOutcome::Unchanged);
+    // AND the rows are the same physical rows — no DELETE+INSERT happened
+    assert_eq!(entry_ids(&ctx, addr).await, before);
+}
+
+#[tokio::test]
+async fn replace_entries_rewrites_when_a_field_changes() {
+    // GIVEN a stored set
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(&ctx, addr, &[entry("192.0.2.0/24", 1)]).await;
+    let before = entry_ids(&ctx, addr).await;
+    // WHEN the same line comes back with a changed city
+    let mut changed = entry("192.0.2.0/24", 1);
+    changed.city = Some("Changed".into());
+    let outcome = store_outcome(&ctx, addr, &[changed]).await;
+    // THEN the set is rewritten
+    assert!(matches!(outcome, ReplaceOutcome::Replaced { rows: 1 }));
+    // AND it is a different physical row
+    assert_ne!(entry_ids(&ctx, addr).await, before);
+}
+
+#[tokio::test]
+async fn replace_entries_rewrites_when_claim_axis_changes() {
+    // GIVEN a stored set whose lines are `contained`
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[entry_with_claim("192.0.2.0/24", 1, GeofeedClaim::Contained)],
+    )
+    .await;
+    // WHEN the same raw line arrives with a different claim (a different query
+    // network would classify it so)
+    let outcome = store_outcome(
+        &ctx,
+        addr,
+        &[entry_with_claim(
+            "192.0.2.0/24",
+            1,
+            GeofeedClaim::Overclaimed,
+        )],
+    )
+    .await;
+    // THEN the set is rewritten — the hash covers the derived set, not the
+    // raw feed bytes
+    assert!(matches!(outcome, ReplaceOutcome::Replaced { rows: 1 }));
+}
+
+#[tokio::test]
+async fn replace_entries_treats_case_folded_country_as_unchanged() {
+    // GIVEN a set stored with a lowercase country code
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(
+        &ctx,
+        addr,
+        &[entry_country("198.51.100.0/24", 1, Some("us"))],
+    )
+    .await;
+    // WHEN the same line arrives with the canonical case
+    let outcome = store_outcome(
+        &ctx,
+        addr,
+        &[entry_country("198.51.100.0/24", 1, Some("US"))],
+    )
+    .await;
+    // THEN the fold makes the derived set identical, so the rewrite is skipped
+    assert_eq!(outcome, ReplaceOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn empty_set_stores_its_hash_then_stays_unchanged() {
+    // GIVEN a result whose entries were never replaced (hash NULL)
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    // WHEN an empty set is stored
+    let first = store_outcome(&ctx, addr, &[]).await;
+    // THEN it counts as a replace (zero rows) and records the empty-set hash
+    assert!(matches!(first, ReplaceOutcome::Replaced { rows: 0 }));
+    // AND a second empty replace is skipped
+    let second = store_outcome(&ctx, addr, &[]).await;
+    assert_eq!(second, ReplaceOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn rewrite_records_the_new_hash() {
+    // GIVEN a stored set A
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(&ctx, addr, &[entry("192.0.2.0/24", 1)]).await;
+    // WHEN a changed set B is stored
+    let b = [entry("192.0.3.0/24", 2)];
+    let first = store_outcome(&ctx, addr, &b).await;
+    assert!(matches!(first, ReplaceOutcome::Replaced { rows: 1 }));
+    // AND storing B again
+    let second = store_outcome(&ctx, addr, &b).await;
+    // THEN the rewrite recorded B's hash, so the second B is skipped
+    assert_eq!(second, ReplaceOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn result_upsert_preserves_the_entries_hash() {
+    // GIVEN a stored entry set (hash recorded on the result row)
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    let entries = [entry("192.0.2.0/24", 1)];
+    store(&ctx, addr, &entries).await;
+    // WHEN a fresh transaction upserts the result row and then replaces the
+    // same entries — the exact shape of the dequeue store path
+    let mut tx = ctx.db.pool().begin().await.expect("begin");
+    results::upsert_rdap_result_tx(
+        &mut tx,
+        addr,
+        Registry::Arin,
+        Some(9),
+        None,
+        "{}",
+        None,
+        None,
+        None,
+        None,
+    )
+    .await
+    .expect("upsert result tx");
+    let outcome = geofeed::replace_entries(&mut tx, addr, &entries)
+        .await
+        .expect("replace entries");
+    tx.commit().await.expect("commit");
+    // THEN the upsert left the hash column untouched, so the replace still
+    // skips — the invariant the whole skip mechanism depends on
+    assert_eq!(outcome, ReplaceOutcome::Unchanged);
+}
+
+#[test]
+fn entries_hash_is_deterministic_and_field_sensitive() {
+    // GIVEN two identical entry sets
+    let a = entry("192.0.2.0/24", 1);
+    let b = entry("192.0.2.0/24", 1);
+    // WHEN hashing them
+    // THEN equal sets hash equal
+    assert_eq!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&b))
+    );
+    // AND a changed field changes the hash
+    let mut city_changed = entry("192.0.2.0/24", 1);
+    city_changed.city = Some("X".into());
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&city_changed))
+    );
+    // AND a changed claim changes the hash
+    let claim_changed = entry_with_claim("192.0.2.0/24", 1, GeofeedClaim::Overclaimed);
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&claim_changed))
+    );
+    // AND order is part of the hash
+    let s1 = [entry("10.0.0.0/24", 1), entry("10.1.0.0/24", 2)];
+    let s2 = [entry("10.1.0.0/24", 2), entry("10.0.0.0/24", 1)];
+    assert_ne!(geofeed::entries_hash(&s1), geofeed::entries_hash(&s2));
+    // AND the folded country case does not change the hash
+    assert_eq!(
+        geofeed::entries_hash(&[entry_country("198.51.100.0/24", 1, Some("us"))]),
+        geofeed::entries_hash(&[entry_country("198.51.100.0/24", 1, Some("US"))])
+    );
+    // AND every remaining field participates in the hash
+    let mut sig_changed = entry("192.0.2.0/24", 1);
+    sig_changed.sig_claim = GeofeedClaim::Overclaimed;
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&sig_changed))
+    );
+    let line_changed = entry("192.0.2.0/24", 2);
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&line_changed))
+    );
+    let mut repaired = entry("192.0.2.0/24", 1);
+    repaired.repaired = true;
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&repaired))
+    );
+    let mask_changed = entry("192.0.2.0/25", 1);
+    assert_ne!(
+        geofeed::entries_hash(std::slice::from_ref(&a)),
+        geofeed::entries_hash(std::slice::from_ref(&mask_changed))
+    );
+    // AND the empty set hashes stably
+    assert_eq!(geofeed::entries_hash(&[]), geofeed::entries_hash(&[]));
+}
+
+#[tokio::test]
 async fn deleting_the_result_cascades_to_entries() {
     // GIVEN a result with entries
     let ctx = fresh_db().await;
@@ -300,7 +534,7 @@ async fn combined_tx_stores_result_and_entries_atomically() {
         .expect("replace entries tx");
     tx.commit().await.expect("commit");
     // THEN both writes landed and the entry maps back to the result
-    assert_eq!(n, 1);
+    assert_eq!(n, ReplaceOutcome::Replaced { rows: 1 });
     let q: IpAddr = "192.0.2.9".parse().unwrap();
     let hits = geofeed::find_containing(&ctx.db, IpNet::from(q))
         .await

@@ -62,6 +62,13 @@ pub struct DequeueStats {
     pub geofeeds: usize,
     /// Geofeed entry rows persisted (valid lines across all stored feeds).
     pub geofeed_rows: usize,
+    /// Stored feeds whose derived entry set hashed identically to the set
+    /// already on the result row, so the entry rewrite was skipped.
+    ///
+    /// The `geofeed_*`/`sig_*` claim counters are tallied from the derived set
+    /// at parse time, so on a skip they still reflect the feed's lines while
+    /// `geofeed_rows` counts only rows actually written.
+    pub geofeed_unchanged: usize,
     /// Persisted lines whose prefix is wholly inside the query network.
     pub geofeed_contained: usize,
     /// Persisted lines whose prefix overlaps the query network but spills out.
@@ -229,6 +236,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.saved += o.saved;
         self.geofeeds += o.geofeeds;
         self.geofeed_rows += o.geofeed_rows;
+        self.geofeed_unchanged += o.geofeed_unchanged;
         self.geofeed_contained += o.geofeed_contained;
         self.geofeed_partially_overclaimed += o.geofeed_partially_overclaimed;
         self.geofeed_overclaimed += o.geofeed_overclaimed;
@@ -1646,7 +1654,7 @@ async fn process_item(
     //
     // The whole store is one fallible unit so any of its failures can be
     // reported with the query URL that produced the data being stored.
-    let (inserted, error_rows) = async {
+    let (outcome, error_rows) = async {
         let mut tx = db.pool().begin().await?;
         results::upsert_rdap_result_tx(
             &mut tx,
@@ -1661,17 +1669,25 @@ async fn process_item(
             qnet,
         )
         .await?;
-        let inserted = geofeed::replace_entries(&mut tx, addr, &entries).await?;
+        let outcome = geofeed::replace_entries(&mut tx, addr, &entries).await?;
         let error_rows =
             geofeed_errors::replace_errors_tx(&mut tx, addr, registry, Some(job_id), qnet, &errors)
                 .await?;
         tx.commit().await?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((inserted, error_rows))
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((outcome, error_rows))
     }
     .await
     .map_err(|err| ItemFailure::at(FailureStage::Store, &url, err))?;
     stats.saved += 1;
-    stats.geofeed_rows += usize::try_from(inserted).unwrap_or(usize::MAX);
+    match outcome {
+        geofeed::ReplaceOutcome::Replaced { rows } => {
+            stats.geofeed_rows += usize::try_from(rows).unwrap_or(usize::MAX);
+        }
+        geofeed::ReplaceOutcome::Unchanged => {
+            tracing::debug!(%url, %addr, "geofeed entries unchanged, rewrite skipped");
+            stats.geofeed_unchanged += 1;
+        }
+    }
     stats.geofeed_error_rows += usize::try_from(error_rows).unwrap_or(usize::MAX);
     tracing::info!(%url, %addr, "rdap result stored");
     Ok(ItemOutcome::Stored)

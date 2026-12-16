@@ -186,6 +186,20 @@ fold is ASCII-only, so a non-ASCII code reaches the `CHECK` unchanged and is
 rejected (unreachable via the task pipeline's RFC 8805 validator, but a direct
 caller should validate).
 
+**Conditional replace.** `replace_entries` first hashes the derived set
+(`entries_hash`: SHA-256 over a canonical `v1` serialization of the exact
+tuples it would write, with the same `alpha2code` fold) and compares it against
+`rdap_results.geofeed_entries_hash`. Equal → `ReplaceOutcome::Unchanged`, and
+the `DELETE` + bulk `INSERT` is skipped: the stored rows are byte-identical to
+what a rewrite would produce, so a re-dequeue of an unchanged feed costs one
+column read instead of tens of thousands of index writes. Different → the
+replace runs and the new hash is stored in the same transaction. The hash
+covers the *derived* set, not the raw feed bytes, because `claim`/`sig_claim`
+depend on the per-dequeue query network and signature range. The hash column
+is owned by this path, not by the result upsert, so the old hash survives the
+upsert that precedes the replace. `Unchanged` reports zero rows written —
+callers that count stored rows should count the `Replaced` arm only.
+
 **Pagination.** Keyset-paginated by prefix: `after = None` for the first page,
 then the last row's `prefix`. The cursor is exclusive; a page shorter than
 `limit` means the end. Order is Postgres `inet`: all v4 before all v6, then by

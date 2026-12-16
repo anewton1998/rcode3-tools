@@ -143,6 +143,21 @@ sourced — either the feed is unsigned, or it is signed but the RDAP response
 carried no comparable network — and the two stay distinguishable via
 `geofeed_sig_start IS NULL`.
 
+**`geofeed_entries_hash` makes the entry replace conditional.** `geofeed::replace_entries`
+hashes the *derived* entry set (SHA-256 over a canonical serialization of the
+exact tuples it would write — see `db::geofeed::entries_hash`) and compares it
+against this column before touching `geofeed_entries`. Equal means the rows
+already stored are byte-identical to what a rewrite would produce, so the
+`DELETE` + bulk `INSERT` is skipped — in steady state (feeds rarely change
+between re-dequeues) the 25k-row churn, WAL volume and index maintenance
+disappear. The hash covers the derived set rather than the raw `geofeed_csv`
+bytes because `claim`/`sig_claim` depend on the per-dequeue query network and
+signature range: the same bytes can legitimately produce different rows. The
+column is owned by the entry-replace path, not the result upsert, so the old
+hash is still readable after the upsert runs in the same transaction. NULL
+until the first replace after the column exists; that first replace always
+writes.
+
 **Shared enum.** `geofeed_claim` (the four-way `contained` /
 `partially_overclaimed` / `overclaimed` / `not_applicable` partition) is created
 here because this is the first table that needs it, and is reused by

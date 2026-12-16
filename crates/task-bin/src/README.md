@@ -301,6 +301,13 @@ link — downloads that geofeed and stores it alongside.
   `sig_query_*` counters). The signature axis catches what per-line
   claims cannot: a signature broader than the queried resource leaves
   every line `contained` while the authenticator itself overclaims.
+- **Unchanged feeds skip the entry rewrite.** `db::geofeed::replace_entries`
+  hashes the derived entry set and compares it against the hash on the
+  `rdap_results` row before writing; when they match the whole
+  `DELETE` + bulk `INSERT` is skipped (counted as `geofeed_unchanged`,
+  once per feed). In steady state — feeds rarely change between
+  re-dequeues — the large per-address entry churn disappears, and the
+  slow-statement warning only fires when a feed genuinely changed.
 - **Geofeed problems are recorded, not just logged.** Every fetch
   failure and every validation report (dropped lines as errors, repairs
   as warnings) is persisted to `db::geofeed_errors`, keyed by the RDAP
