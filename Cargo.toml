@@ -37,6 +37,9 @@ clap = { version = "4", features = ["derive", "env"] }
 dotenvy = "0.15"
 hickory-proto = "0.26"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# Env-touching tests must not run concurrently (edition 2024 makes env mutation
+# unsafe; `serial(env)` is the safety invariant).
+serial_test = "3"
 icann-rdap-client = { git = "https://github.com/icann/icann-rdap.git", branch = "dev" }
 icann-rdap-common = { git = "https://github.com/icann/icann-rdap.git", branch = "dev" }
 js-sys = "0.3"

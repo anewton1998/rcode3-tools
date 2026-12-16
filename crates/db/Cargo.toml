@@ -45,6 +45,9 @@ testcontainers = { workspace = true, optional = true }
 testcontainers-modules = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Env-touching tests must not run concurrently (edition 2024 makes env mutation
+# unsafe; `serial(env)` is the safety invariant).
+serial_test = { workspace = true }
 # Integration tests drive the async runner under tokio.
 tokio = { workspace = true }
 # Tests build `IpNet` query values for the geofeed containment store.

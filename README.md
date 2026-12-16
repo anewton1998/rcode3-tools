@@ -73,12 +73,11 @@ explorer's `Router` and merges them under a single listener:
 Each explorer is also a standalone binary (`cargo run -p <app>`) exposing the same
 routes under its own `BASE_PATH`; the gateway simply nests them. The gateway
 awaits the rdap-explorer IANA warm-up before binding, so the first request is
-answered with a populated server list. The psl-explorer is always mounted (it
-resolves against `psl_entries`); when no usable `DATABASE_URL` is configured it
-renders a "not configured" page instead of a 404. The rdap-explorer shares the
-same database handle for its eTLD+1 suggestion endpoint, and likewise degrades
-gracefully (no suggestions) without one. The rest of the gateway runs fine
-without a database.
+answered with a populated server list. Because the gateway mounts the DB-backed
+apps, it refuses to start unless `DATABASE_URL` is set and reachable — a
+misconfigured deploy never serves a half-configured site. The rdap-explorer
+shares the same database handle for its eTLD+1 suggestion endpoint; standalone,
+it still works without a database and simply offers no suggestion.
 
 Conventions: full pages live at `/…`, HTMX fragment responses under `/api/…`.
 Requests are logged with `tower-http`'s `TraceLayer`; all logging goes through
@@ -153,8 +152,10 @@ panel — the public suffix (eTLD), the registrable domain (eTLD+1), the
 verbatim matched rule, its type (plain / wildcard / exception), a
 plain-language explanation, and the list's version/commit provenance. The
 Summary history panel stays client-side (Alpine + localStorage), as in the
-other explorers. Requires `DATABASE_URL`; without it the gateway still mounts
-the app but it renders a "not configured" page. See
+other explorers. Requires `DATABASE_URL`: the standalone binary refuses to
+start without it, and the gateway refuses to start unless the database is
+reachable. (The router itself still renders a "not configured" page when
+built without a database handle.) See
 [`apps/psl-explorer/README.md`](apps/psl-explorer/README.md).
 
 ### apps/asn-ip-mapper
@@ -173,8 +174,10 @@ link back into the mapper. It queries the
 `nro-extended-stats` task) via `db::nro`. Because one query can resolve to a
 large set, the answer is capped (≤ 8 orgs, ≤ 1000 rows per category, with a
 truncation note). The Summary history panel stays client-side (Alpine +
-localStorage), as in the other explorers. Requires `DATABASE_URL`; without it
-the gateway still mounts the app but it renders a "not configured" page. See
+localStorage), as in the other explorers. Requires `DATABASE_URL`: the
+standalone binary refuses to start without it, and the gateway refuses to
+start unless the database is reachable. (The router itself still renders a
+"not configured" page when built without a database handle.) See
 [`apps/asn-ip-mapper/README.md`](apps/asn-ip-mapper/README.md).
 
 ### crates/ui-components
@@ -388,7 +391,7 @@ use `scripts/build-wasm.sh`.
 | `EXTS_LIST` | *(empty)* | RDAP `exts_list` media-type parameter: unset/empty uses the library's default extension-id set, `__none` omits the parameter entirely, `default` sets it explicitly, or a comma/space-separated list of IANA ids (e.g. `cidr0 jscontact`) |
 | `DOH_URL` | `https://cloudflare-dns.com/dns-query` | DoH server for dns-explorer lookups; a value not among the built-in providers is prepended to the dropdown so it stays selectable |
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
-| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer, the asn-ip-mapper, and the rdap-explorer's eTLD+1 suggestion; the gateway always mounts `/psl-explorer` and `/asn-ip-mapper`, but without a reachable URL they render a "not configured" page and the rdap-explorer offers no suggestions |
+| `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer, the asn-ip-mapper, the geofeeds app, and the rdap-explorer's eTLD+1 suggestion. The gateway refuses to start if it is missing, blank, or unreachable; the standalone psl-explorer / asn-ip-mapper / geofeeds binaries refuse to start if it is missing or blank (and fail if unreachable); the standalone rdap-explorer treats it as optional (no suggestions without it) |
 | `RDAP_EXPLORER_BASE` | `/rdap-explorer` | Same-origin mount base the psl-explorer's and asn-ip-mapper's inline `( RDAP )` links point at (not a full URL); the gateway passes the same base it mounts the RDAP Explorer at so they can't drift |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool

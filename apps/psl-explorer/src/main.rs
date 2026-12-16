@@ -23,11 +23,13 @@ async fn main() {
 
     // The extractor's whole job is the database query, so it fails without a
     // connection string rather than silently answering nothing.
-    let url = std::env::var("DATABASE_URL").unwrap_or_default();
-    if url.trim().is_empty() {
-        eprintln!("DATABASE_URL must be set (the PSL Extractor resolves against psl_entries)");
-        std::process::exit(1);
-    }
+    let url = match db::database_url_from_env() {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("psl-explorer: {e} — the PSL Extractor resolves against psl_entries");
+            std::process::exit(1);
+        }
+    };
     let config = DbConfig {
         url,
         ..DbConfig::default()
@@ -35,7 +37,7 @@ async fn main() {
     let db = match Db::connect(&config).await {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("failed to connect to the database: {e}");
+            eprintln!("psl-explorer: failed to connect to the database: {e}");
             std::process::exit(1);
         }
     };

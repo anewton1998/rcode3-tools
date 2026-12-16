@@ -17,10 +17,10 @@ client-side (Alpine + `localStorage`), exactly like the other explorers.
 
 Because it queries the database, the app needs `DATABASE_URL` pointing at a
 Postgres whose `psl_entries` table is populated by the `psl-extract` task
-(the daily cron job). The gateway always mounts the app so the app-switcher
-link resolves; without a usable `DATABASE_URL` it renders a "not configured"
-page instead of a 404, and the rest of the gateway runs fine without a
-database.
+(the daily cron job). The standalone binary refuses to start without it, and
+the gateway refuses to start unless the database is reachable. (The router
+itself still renders a "not configured" page when built without a database
+handle.)
 
 [`db::psl::resolve`]: ../../crates/db/src/psl.rs
 

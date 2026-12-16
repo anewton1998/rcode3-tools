@@ -19,34 +19,31 @@ async fn main() {
         Err(_) => 8080,
     };
 
-    // The PSL Extractor, the ASN-IP Mapper, and the rdap-explorer's eTLD+1
-    // suggestion all resolve against Postgres; the rest of the gateway does
-    // not need it. The routers are always mounted so the app-switcher links
-    // resolve — without a usable DATABASE_URL the psl-explorer and the
-    // asn-ip-mapper report "not configured" and the rdap-explorer simply
-    // offers no suggestions.
-    let db_url = std::env::var("DATABASE_URL").unwrap_or_default();
-    let shared_db = if db_url.trim().is_empty() {
-        tracing::warn!(
-            "DATABASE_URL unset: psl-explorer and asn-ip-mapper report 'not configured', rdap eTLD+1 suggestions disabled"
-        );
-        None
-    } else {
-        let config = db::DbConfig {
-            url: db_url,
-            ..db::DbConfig::default()
-        };
-        match db::Db::connect(&config).await {
-            Ok(database) => {
-                tracing::info!(
-                    "connected to Postgres (psl-explorer + asn-ip-mapper + rdap eTLD+1 suggestions)"
-                );
-                Some(database)
-            }
-            Err(e) => {
-                tracing::warn!(%e, "DATABASE_URL set but unreachable: psl-explorer and asn-ip-mapper report 'not configured', rdap eTLD+1 suggestions disabled");
-                None
-            }
+    // The gateway mounts the DB-backed apps (psl-explorer, asn-ip-mapper,
+    // geofeeds) and the rdap-explorer's eTLD+1 suggestion, so it refuses
+    // to start without a reachable database rather than serving a
+    // half-configured site.
+    let db_url = match db::database_url_from_env() {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!("rcode3-gateway: {e}");
+            std::process::exit(1);
+        }
+    };
+    let config = db::DbConfig {
+        url: db_url,
+        ..db::DbConfig::default()
+    };
+    let shared_db = match db::Db::connect(&config).await {
+        Ok(database) => {
+            tracing::info!(
+                "connected to Postgres (psl-explorer + asn-ip-mapper + geofeeds + rdap eTLD+1 suggestions)"
+            );
+            Some(database)
+        }
+        Err(e) => {
+            eprintln!("rcode3-gateway: {e}");
+            std::process::exit(1);
         }
     };
 
@@ -88,7 +85,7 @@ async fn main() {
     tracing::info!(
         %host,
         port,
-        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer, asn-ip-mapper at /asn-ip-mapper and geofeeds at /geofeeds when configured)"
+        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer, asn-ip-mapper at /asn-ip-mapper and geofeeds at /geofeeds)"
     );
     axum::serve(listener, app).await.unwrap();
 }

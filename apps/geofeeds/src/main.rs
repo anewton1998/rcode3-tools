@@ -23,14 +23,16 @@ async fn main() {
 
     // The app's whole job is the geofeed-table query, so it fails without a
     // connection string rather than silently answering nothing.
-    let url = std::env::var("DATABASE_URL").unwrap_or_default();
-    if url.trim().is_empty() {
-        eprintln!(
-            "DATABASE_URL must be set (the Geofeeds app resolves against \
-             geofeed_entries / geofeed_errors / rdap_errors / rdap_results)"
-        );
-        std::process::exit(1);
-    }
+    let url = match db::database_url_from_env() {
+        Ok(url) => url,
+        Err(e) => {
+            eprintln!(
+                "geofeeds: {e} — the Geofeeds app resolves against \
+                 geofeed_entries / geofeed_errors / rdap_errors / rdap_results"
+            );
+            std::process::exit(1);
+        }
+    };
     let config = DbConfig {
         url,
         ..DbConfig::default()
@@ -38,7 +40,7 @@ async fn main() {
     let db = match Db::connect(&config).await {
         Ok(db) => db,
         Err(e) => {
-            eprintln!("failed to connect to the database: {e}");
+            eprintln!("geofeeds: failed to connect to the database: {e}");
             std::process::exit(1);
         }
     };

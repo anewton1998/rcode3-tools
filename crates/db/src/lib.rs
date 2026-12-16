@@ -10,6 +10,8 @@
 //! Modules:
 //! - [`error`] — the [`DbError`](error::DbError) enum and [`Result`](error::Result) alias.
 //! - [`config`] — [`DbConfig`](config::DbConfig) (explicit settings; no env reading).
+//! - [`env`] — [`database_url_from_env`](env::database_url_from_env) (fail-fast
+//!   `DATABASE_URL` reading for binaries that require a database).
 //! - [`pool`] — the [`Db`](pool::Db) handle (connect + migrate).
 //! - [`queue`] — a generic, topic-partitioned durable job queue.
 //! - [`results`] — the RDAP result store (latest-per-address `inet` upsert).
@@ -25,6 +27,7 @@
 //!   `testutil` feature).
 
 pub mod config;
+pub mod env;
 pub mod error;
 pub mod geofeed;
 pub mod geofeed_errors;
@@ -41,5 +44,6 @@ pub mod task_runs;
 pub mod testutil;
 
 pub use config::DbConfig;
+pub use env::database_url_from_env;
 pub use error::{DbError, Result};
 pub use pool::Db;

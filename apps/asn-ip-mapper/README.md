@@ -103,14 +103,15 @@ to record the Summary history entry.
 just pg-up && just db-migrate        # a local Postgres with the schema
 just nro-extended-stats             # populate the delegation tables
 just run-mapper                     # standalone on PORT (default 3000)
-# or via the gateway (mounts /asn-ip-mapper when DATABASE_URL is set):
+# or via the gateway (requires a reachable DATABASE_URL):
 just run
 ```
 
 The app needs `DATABASE_URL` pointing at a Postgres whose `nro_ip_networks` /
-`nro_asn_allocations` tables are populated. The gateway always mounts the app
-so the app-switcher link resolves; without a usable `DATABASE_URL` it renders
-a "not configured" page instead of a 404.
+`nro_asn_allocations` tables are populated. The standalone binary refuses to
+start without it, and the gateway refuses to start unless the database is
+reachable. (The router itself still renders a "not configured" page when
+built without a database handle.)
 
 Share links (`/asn-ip-mapper?query=8.8.8.8`) pre-fill and auto-run the
 lookup on page load.
