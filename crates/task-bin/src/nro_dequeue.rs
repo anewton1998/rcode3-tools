@@ -1689,7 +1689,7 @@ async fn process_item(
         }
     }
     stats.geofeed_error_rows += usize::try_from(error_rows).unwrap_or(usize::MAX);
-    tracing::info!(%url, %addr, "rdap result stored");
+    tracing::debug!(%url, %addr, "rdap result stored");
     Ok(ItemOutcome::Stored)
 }
 
