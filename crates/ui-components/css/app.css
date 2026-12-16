@@ -750,12 +750,18 @@
 	.query_label {
 		display: none;
 	}
+
+	.cols_3,
+	.cols_2,
+	.other_sites {
+		grid-template-columns: 1fr;
+	}
 }
 
 /* rcode3-tools home: content sections rendered as themed panels.
-   The feature cards sit in a responsive grid so they line up as a row of
-   panels on wide screens and stack on narrow ones. `.panel` carries no
-   margin, so the grid gap provides the spacing. */
+   Each panel spans a full row; inside a panel the tools sit in a column
+   grid (`.panel_columns` with a `.cols_N` count). `.panel` carries no
+   margin, so the gap provides the spacing. */
 .hero_panel {
 	margin-top: 1em;
 	text-align: center;
@@ -777,10 +783,47 @@
 }
 
 .home_features {
-	display: grid;
-	grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+	display: flex;
+	flex-direction: column;
 	gap: 1em;
 	margin-top: 1em;
+}
+
+/* Tools inside a panel lay out as columns; `.cols_3` / `.cols_2` set the count. */
+.panel_columns {
+	display: grid;
+	gap: 1em;
+	margin-top: .75em;
+}
+
+.cols_3 {
+	grid-template-columns: repeat(3, 1fr);
+}
+
+.cols_2 {
+	grid-template-columns: repeat(2, 1fr);
+}
+
+.panel_col {
+	min-width: 0;
+}
+
+/* Column heading: smaller than the panel title, no underline. */
+.column_title {
+	margin: 0 0 .4em;
+	font-family: var(--theme-panel-header-font-family);
+	font-size: 1.05em;
+	font-weight: var(--theme-panel-header-font-weight);
+	color: var(--theme-primary-color);
+}
+
+/* "Other Sites": external tools as a two-column list. */
+.other_sites {
+	display: grid;
+	grid-template-columns: repeat(2, 1fr);
+	gap: .5em 1.5em;
+	margin: .5em 0 0;
+	padding-left: 1.1em;
 }
 
 /* Search card: query input + "explore" button that hands off to rdap-explorer. */

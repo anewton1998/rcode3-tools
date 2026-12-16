@@ -16,84 +16,121 @@
     </section>
 
     <section class="home_features">
-        <div class="panel query_card">
-            <form class="query_form" action="/rdap-explorer" method="get" role="search">
-                <label class="query_label panel_title" for="home-query">Query RDAP</label>
-                <div class="query_row">
-                    <input type="text" id="home-query" name="query" class="rcode3_input_text query_input"
-                           placeholder="example.com or 192.0.2.1" autocomplete="off" maxlength="253">
-                    <button type="submit" class="rcode3_button explore_btn">explore</button>
+        <section class="panel home_panel">
+            <h2 class="panel_title">RDAP</h2>
+            <div class="panel_columns cols_3">
+                <div class="panel_col">
+                    <label class="column_title" for="home-query">RDAP Explorer</label>
+                    <form class="query_form" action="/rdap-explorer" method="get" role="search">
+                        <div class="query_row">
+                            <input type="text" id="home-query" name="query" class="rcode3_input_text query_input"
+                                   placeholder="example.com or 192.0.2.1" autocomplete="off" maxlength="253">
+                            <button type="submit" class="rcode3_button explore_btn">explore</button>
+                        </div>
+                        <p>
+                        Enter a domain name, IP address or CIDR, or autonomous system number.
+                        Queries to authoritative servers run in your browser.
+                        </p>
+                    </form>
                 </div>
-                <p>
-                Enter a domain name, IP address or CIDR, or autonomous system number.
-                Queries to authoritative servers run in your browser.
-                </p>
-            </form>
-        </div>
-        <div class="panel">
-            <h3 class="panel_title">Advanced RDAP Bootstrap</h3>
-            <p>
-                If you have custom RDAP clients, you can use them with out advanced RDAP bootstrap server.
-                Point your client at <code class="info_text">https://bootstrap.rcode3.com/rdap</code> and your client will
-                receive HTTP redirects to the appropriate RDAP server.
-            </p>
-            <p>
-                Or <a class="off_site_link" href="https://github.com/anewton1998/rdap-bootstrap-docker">run your own</a>.
-            </p>
-        </div>
-        <div class="panel">
-            <h3 class="panel_title">PSL Extractor</h3>
-            <p>
-                Look up the public suffix of any domain name and see the exact
-                Public Suffix List rule behind it — plain, wildcard, or exception.
-            </p>
-            <p>
-                <a class="off_site_link" href="/psl-explorer">Open the PSL Extractor</a>
-                to extract <code class="info_text">eTLD</code> and <code class="info_text">eTLD+1</code>
-                with the matched rule summary.
-            </p>
-        </div>
-        <div class="panel">
-            <h3 class="panel_title">ASN-IP Mapper</h3>
-            <p>
-                Look up any IP address, CIDR block, or ASN and see every IP
-                network and AS number held by its owning organization
-                (<code class="info_text">registry &middot; reg-id</code>).
-            </p>
-            <p>
-                <a class="off_site_link" href="/asn-ip-mapper">Open the ASN-IP Mapper</a>
-                to map a resource to its holder's full delegation set, with
-                one-click RDAP queries on every network and ASN.
-            </p>
-        </div>
-        <div class="panel">
-            <h3 class="panel_title">Geofeeds</h3>
-            <p>
-                Look up an IP address or CIDR block and see every geofeed
-                entry <em>contained</em> (not overclaiming) within the
-                RDAP-queried network behind it — with ISO 3166 country and
-                region names, repair flags, and full provenance.
-            </p>
-            <p>
-                <a class="off_site_link" href="/geofeeds">Open Geofeeds</a>
-                to inspect feed lines, or fall through to the recorded
-                geofeed / RDAP errors when a range has none.
-            </p>
-        </div>
-        <div class="panel">
-            <h3 class="panel_title">Bulk RDAP Operations</h3>
-            <p>
-                <a class="off_site_link" href="https://github.com/anewton1998/rdap-utils.git">RDAP Utils</a>
-                are a set of bulk RDAP utilities. They take input from text and CSV files and output in
-                CSV or JSON.
+                <div class="panel_col">
+                    <h3 class="column_title">Bootstrap Server</h3>
+                    <p>
+                        If you have custom RDAP clients, you can use them with out advanced RDAP bootstrap server.
+                        Point your client at <code class="info_text">https://bootstrap.rcode3.com/rdap</code> and your client will
+                        receive HTTP redirects to the appropriate RDAP server.
+                    </p>
+                    <p>
+                        Or <a class="off_site_link" href="https://github.com/anewton1998/rdap-bootstrap-docker">run your own</a>.
+                    </p>
+                </div>
+                <div class="panel_col">
+                    <h3 class="column_title">Bulk RDAP Utils</h3>
+                    <p>
+                        <a class="off_site_link" href="https://github.com/anewton1998/rdap-utils.git">RDAP Utils</a>
+                        are a set of bulk RDAP utilities. They take input from text and CSV files and output in
+                        CSV or JSON.
+                    </p>
+                    <ul>
+                        <li>Resolve IP addresses to their network.</li>
+                        <li>Verify domains are "protected".</li>
+                        <li>Find the network containing each domain's nameserver.</li>
+                    </ul>
+                </div>
+            </div>
+        </section>
 
-                <ul>
-                    <li>Resolve IP addresses to their network.</li>
-                    <li>Verify domains are "protected".</li>
-                    <li>Find the network containing each domain's nameserver.</li>
-                </ul>
-            </p>
-        </div>
+        <section class="panel home_panel">
+            <h2 class="panel_title">DNS</h2>
+            <div class="panel_columns cols_2">
+                <div class="panel_col">
+                    <h3 class="column_title">DNS Explorer</h3>
+                    <p>
+                        Run DNS queries straight from your browser over DNS-over-HTTPS.
+                        Pick a record type and a DoH provider and inspect the raw response.
+                    </p>
+                    <p>
+                        <a class="in_page_action" href="/dns-explorer">Open the DNS Explorer</a>.
+                    </p>
+                </div>
+                <div class="panel_col">
+                    <h3 class="column_title">PSL Extractor</h3>
+                    <p>
+                        Look up the public suffix of any domain name and see the exact
+                        Public Suffix List rule behind it — plain, wildcard, or exception.
+                    </p>
+                    <p>
+                        <a class="in_page_action" href="/psl-explorer">Open the PSL Extractor</a>
+                        to extract <code class="info_text">eTLD</code> and <code class="info_text">eTLD+1</code>
+                        with the matched rule summary.
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel home_panel">
+            <h2 class="panel_title">ASNs and IPs</h2>
+            <div class="panel_columns cols_2">
+                <div class="panel_col">
+                    <h3 class="column_title">ASN-IP Mapper</h3>
+                    <p>
+                        Look up any IP address, CIDR block, or ASN and see every IP
+                        network and AS number held by its owning organization
+                        (<code class="info_text">registry &middot; reg-id</code>).
+                    </p>
+                    <p>
+                        <a class="in_page_action" href="/asn-ip-mapper">Open the ASN-IP Mapper</a>
+                        to map a resource to its holder's full delegation set, with
+                        one-click RDAP queries on every network and ASN.
+                    </p>
+                </div>
+                <div class="panel_col">
+                    <h3 class="column_title">Geofeeds</h3>
+                    <p>
+                        Look up an IP address or CIDR block and see every geofeed
+                        entry <em>contained</em> (not overclaiming) within the
+                        RDAP-queried network behind it — with ISO 3166 country and
+                        region names, repair flags, and full provenance.
+                    </p>
+                    <p>
+                        <a class="in_page_action" href="/geofeeds">Open Geofeeds</a>
+                        to inspect feed lines, or fall through to the recorded
+                        geofeed / RDAP errors when a range has none.
+                    </p>
+                </div>
+            </div>
+        </section>
+
+        <section class="panel home_panel">
+            <h2 class="panel_title">Other Sites</h2>
+            <ul class="other_sites">
+                <li><a class="off_site_link" href="https://dnsviz.net">DNSViz</a> &mdash; visualize DNS delegation and DNSSEC validation problems.</li>
+                <li><a class="off_site_link" href="https://www.ssllabs.com/ssltest/">SSL Labs</a> &mdash; grade a server's TLS/SSL configuration.</li>
+                <li><a class="off_site_link" href="https://dnscheck.pingdom.com">DNSCheck</a> &mdash; broad domain and DNS health checks.</li>
+                <li><a class="off_site_link" href="https://dns.he.net">Hurricane Electric DNS Tools</a> &mdash; zone and DNS diagnostic lookups.</li>
+                <li><a class="off_site_link" href="https://mxtoolbox.com">MXToolbox</a> &mdash; DNS record lookups and blacklist checks.</li>
+            </ul>
+        </section>
     </section>
 
     <footer>
