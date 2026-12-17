@@ -439,6 +439,19 @@ pub async fn list_countries(db: &Db) -> Result<Vec<CountrySummary>> {
     Ok(rows.into_iter().map(CountryRow::into_summary).collect())
 }
 
+/// How a derived geofeed entry set changed relative to the stored hash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryChangeKind {
+    /// No previous derived-entry hash existed and the new set is non-empty.
+    New,
+    /// A previous non-empty derived-entry set existed and the new set differs.
+    Changed,
+    /// A previous non-empty derived-entry set existed and the new set is empty.
+    Cleared,
+    /// No previous derived-entry hash existed and the new set is empty.
+    FirstEmpty,
+}
+
 /// Outcome of [`replace_entries`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplaceOutcome {
@@ -446,6 +459,8 @@ pub enum ReplaceOutcome {
     Replaced {
         /// Rows written by the bulk insert.
         rows: u64,
+        /// How the derived set changed relative to the stored hash.
+        change: EntryChangeKind,
     },
     /// The derived set hashed identically to the stored one; nothing was
     /// written, so the `DELETE` + bulk `INSERT` was skipped.
@@ -519,9 +534,10 @@ pub fn entries_hash(entries: &[NewGeofeedEntry]) -> [u8; 32] {
 /// already in the table are byte-identical to what would be written. On any
 /// difference the replace runs as before (one `DELETE` plus one bulk `INSERT`
 /// via `UNNEST`) and the new hash is stored on the result row in the same
-/// transaction. Passing an empty `entries` slice clears the address's entries
-/// without inserting — used when a feed is absent or became invalid, so stale
-/// rows never linger.
+/// transaction. The returned `change` distinguishes first non-empty stores,
+/// changed non-empty sets, clears, and first empty stores. Passing an empty
+/// `entries` slice clears the address's entries without inserting — used when a
+/// feed is absent or became invalid, so stale rows never linger.
 ///
 /// The hash covers the *derived* set, not the raw feed bytes: `claim` and
 /// `sig_claim` depend on the per-dequeue query network and signature range,
@@ -544,9 +560,24 @@ pub async fn replace_entries(
     .bind(addr)
     .fetch_optional(&mut **tx)
     .await?;
-    if stored.flatten().as_deref() == Some(new_hash.as_slice()) {
+    let stored_hash = stored.flatten();
+    if stored_hash.as_deref() == Some(new_hash.as_slice()) {
         return Ok(ReplaceOutcome::Unchanged);
     }
+
+    let empty_hash = entries_hash(&[]);
+    let previous_non_empty = stored_hash.is_some_and(|hash| hash != empty_hash.as_slice());
+    let change = if entries.is_empty() {
+        if previous_non_empty {
+            EntryChangeKind::Cleared
+        } else {
+            EntryChangeKind::FirstEmpty
+        }
+    } else if previous_non_empty {
+        EntryChangeKind::Changed
+    } else {
+        EntryChangeKind::New
+    };
 
     sqlx::query("DELETE FROM geofeed_entries WHERE rdap_result_address = $1")
         .bind(addr)
@@ -603,7 +634,7 @@ pub async fn replace_entries(
         .execute(&mut **tx)
         .await?;
 
-    Ok(ReplaceOutcome::Replaced { rows })
+    Ok(ReplaceOutcome::Replaced { rows, change })
 }
 
 /// Find every entry whose network equals or contains `query` (`prefix >>= $1`):

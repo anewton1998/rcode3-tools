@@ -4,7 +4,7 @@
 
 use std::net::IpAddr;
 
-use db::geofeed::{self, GeofeedClaim, NewGeofeedEntry, ReplaceOutcome};
+use db::geofeed::{self, EntryChangeKind, GeofeedClaim, NewGeofeedEntry, ReplaceOutcome};
 use db::results::{self, Registry};
 use db::testutil::{TestDb, fresh_db};
 use ipnet::IpNet;
@@ -91,7 +91,7 @@ async fn store_outcome(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) 
 
 async fn store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> u64 {
     match store_outcome(ctx, addr, entries).await {
-        ReplaceOutcome::Replaced { rows } => rows,
+        ReplaceOutcome::Replaced { rows, .. } => rows,
         ReplaceOutcome::Unchanged => 0,
     }
 }
@@ -113,7 +113,7 @@ async fn try_store(ctx: &TestDb, addr: IpAddr, entries: &[NewGeofeedEntry]) -> d
     let outcome = geofeed::replace_entries(&mut tx, addr, entries).await?;
     tx.commit().await.expect("commit");
     Ok(match outcome {
-        ReplaceOutcome::Replaced { rows } => rows,
+        ReplaceOutcome::Replaced { rows, .. } => rows,
         ReplaceOutcome::Unchanged => 0,
     })
 }
@@ -272,7 +272,13 @@ async fn replace_entries_rewrites_when_a_field_changes() {
     changed.city = Some("Changed".into());
     let outcome = store_outcome(&ctx, addr, &[changed]).await;
     // THEN the set is rewritten
-    assert!(matches!(outcome, ReplaceOutcome::Replaced { rows: 1 }));
+    assert!(matches!(
+        outcome,
+        ReplaceOutcome::Replaced {
+            rows: 1,
+            change: EntryChangeKind::Changed
+        }
+    ));
     // AND it is a different physical row
     assert_ne!(entry_ids(&ctx, addr).await, before);
 }
@@ -303,7 +309,13 @@ async fn replace_entries_rewrites_when_claim_axis_changes() {
     .await;
     // THEN the set is rewritten — the hash covers the derived set, not the
     // raw feed bytes
-    assert!(matches!(outcome, ReplaceOutcome::Replaced { rows: 1 }));
+    assert!(matches!(
+        outcome,
+        ReplaceOutcome::Replaced {
+            rows: 1,
+            change: EntryChangeKind::Changed
+        }
+    ));
 }
 
 #[tokio::test]
@@ -338,10 +350,54 @@ async fn empty_set_stores_its_hash_then_stays_unchanged() {
     // WHEN an empty set is stored
     let first = store_outcome(&ctx, addr, &[]).await;
     // THEN it counts as a replace (zero rows) and records the empty-set hash
-    assert!(matches!(first, ReplaceOutcome::Replaced { rows: 0 }));
+    assert!(matches!(
+        first,
+        ReplaceOutcome::Replaced {
+            rows: 0,
+            change: EntryChangeKind::FirstEmpty
+        }
+    ));
     // AND a second empty replace is skipped
     let second = store_outcome(&ctx, addr, &[]).await;
     assert_eq!(second, ReplaceOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn empty_hash_to_nonempty_is_new() {
+    // GIVEN a result whose stored hash is the empty-set hash
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store_outcome(&ctx, addr, &[]).await;
+    // WHEN a non-empty set is stored over the empty-set hash
+    let outcome = store_outcome(&ctx, addr, &[entry("192.0.2.0/24", 1)]).await;
+    // THEN it is a first non-empty store, not a change
+    assert!(matches!(
+        outcome,
+        ReplaceOutcome::Replaced {
+            rows: 1,
+            change: EntryChangeKind::New
+        }
+    ));
+}
+
+#[tokio::test]
+async fn nonempty_to_empty_is_cleared() {
+    // GIVEN a stored non-empty set
+    let ctx = fresh_db().await;
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    seed_result(&ctx, addr).await;
+    store(&ctx, addr, &[entry("192.0.2.0/24", 1)]).await;
+    // WHEN an empty set replaces it
+    let outcome = store_outcome(&ctx, addr, &[]).await;
+    // THEN the previous non-empty set is reported as cleared
+    assert!(matches!(
+        outcome,
+        ReplaceOutcome::Replaced {
+            rows: 0,
+            change: EntryChangeKind::Cleared
+        }
+    ));
 }
 
 #[tokio::test]
@@ -354,7 +410,13 @@ async fn rewrite_records_the_new_hash() {
     // WHEN a changed set B is stored
     let b = [entry("192.0.3.0/24", 2)];
     let first = store_outcome(&ctx, addr, &b).await;
-    assert!(matches!(first, ReplaceOutcome::Replaced { rows: 1 }));
+    assert!(matches!(
+        first,
+        ReplaceOutcome::Replaced {
+            rows: 1,
+            change: EntryChangeKind::Changed
+        }
+    ));
     // AND storing B again
     let second = store_outcome(&ctx, addr, &b).await;
     // THEN the rewrite recorded B's hash, so the second B is skipped
@@ -534,7 +596,13 @@ async fn combined_tx_stores_result_and_entries_atomically() {
         .expect("replace entries tx");
     tx.commit().await.expect("commit");
     // THEN both writes landed and the entry maps back to the result
-    assert_eq!(n, ReplaceOutcome::Replaced { rows: 1 });
+    assert_eq!(
+        n,
+        ReplaceOutcome::Replaced {
+            rows: 1,
+            change: EntryChangeKind::New
+        }
+    );
     let q: IpAddr = "192.0.2.9".parse().unwrap();
     let hits = geofeed::find_containing(&ctx.db, IpNet::from(q))
         .await

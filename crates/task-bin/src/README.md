@@ -308,6 +308,13 @@ link — downloads that geofeed and stores it alongside.
   once per feed). In steady state — feeds rarely change between
   re-dequeues — the large per-address entry churn disappears, and the
   slow-statement warning only fires when a feed genuinely changed.
+  When the rewrite does run, the outcome classifies the transition against
+  the previous hash: `geofeeds_new` (first non-empty set for the address),
+  `geofeeds_changed` (non-empty set replaced by a different non-empty
+  set), and `geofeeds_cleared` (non-empty set replaced by an empty one).
+  The first empty-set store is not counted as a change. These are
+  per-address counts; see `crates/db/migrations/README.md#dequeue_hourly_metrics`
+  for the hourly rollup.
 - **Geofeed problems are recorded, not just logged.** Every fetch
   failure and every validation report (dropped lines as errors, repairs
   as warnings) is persisted to `db::geofeed_errors`, keyed by the RDAP

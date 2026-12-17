@@ -55,6 +55,14 @@ pub struct HourlyDelta {
     pub store_failed: i64,
     /// Geofeed files downloaded and stored.
     pub geofeeds: i64,
+    /// Geofeed entry sets first stored during this window.
+    pub geofeeds_new: i64,
+    /// Existing non-empty geofeed entry sets replaced by a different set.
+    pub geofeeds_changed: i64,
+    /// Existing non-empty geofeed entry sets replaced by an empty set.
+    pub geofeeds_cleared: i64,
+    /// Geofeed entry sets whose hash matched the stored hash.
+    pub geofeeds_unchanged: i64,
     /// Seconds of the window the worker was **not parked in the idle poll**.
     ///
     /// Read as "non-idle wall clock", not "time making RDAP requests" — so
@@ -97,6 +105,14 @@ pub struct HourlyMetric {
     pub store_failed: i64,
     /// Geofeed files downloaded and stored.
     pub geofeeds: i64,
+    /// Geofeed entry sets first stored during the hour.
+    pub geofeeds_new: i64,
+    /// Existing non-empty geofeed entry sets replaced by a different set.
+    pub geofeeds_changed: i64,
+    /// Existing non-empty geofeed entry sets replaced by an empty set.
+    pub geofeeds_cleared: i64,
+    /// Geofeed entry sets whose hash matched the stored hash.
+    pub geofeeds_unchanged: i64,
     /// Seconds spent in productive rounds.
     pub busy_secs: f64,
     /// Seconds spent parked idle.
@@ -126,8 +142,10 @@ pub async fn record(
         "INSERT INTO dequeue_hourly_metrics
              (bucket, registry, processed, saved, not_found, failed,
               rdap_failed, rdap_status_failed, geofeed_failed, store_failed,
-              geofeeds, busy_secs, idle_secs, requests_per_min, burst)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+              geofeeds, geofeeds_new, geofeeds_changed, geofeeds_cleared,
+              geofeeds_unchanged, busy_secs, idle_secs, requests_per_min, burst)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                 $11, $12, $13, $14, $15, $16, $17, $18, $19)
          ON CONFLICT (bucket, registry) DO UPDATE SET
              processed          = dequeue_hourly_metrics.processed + EXCLUDED.processed,
              saved              = dequeue_hourly_metrics.saved + EXCLUDED.saved,
@@ -138,6 +156,10 @@ pub async fn record(
              geofeed_failed     = dequeue_hourly_metrics.geofeed_failed + EXCLUDED.geofeed_failed,
              store_failed       = dequeue_hourly_metrics.store_failed + EXCLUDED.store_failed,
              geofeeds           = dequeue_hourly_metrics.geofeeds + EXCLUDED.geofeeds,
+             geofeeds_new       = dequeue_hourly_metrics.geofeeds_new + EXCLUDED.geofeeds_new,
+             geofeeds_changed   = dequeue_hourly_metrics.geofeeds_changed + EXCLUDED.geofeeds_changed,
+             geofeeds_cleared   = dequeue_hourly_metrics.geofeeds_cleared + EXCLUDED.geofeeds_cleared,
+             geofeeds_unchanged = dequeue_hourly_metrics.geofeeds_unchanged + EXCLUDED.geofeeds_unchanged,
              busy_secs          = dequeue_hourly_metrics.busy_secs + EXCLUDED.busy_secs,
              idle_secs          = dequeue_hourly_metrics.idle_secs + EXCLUDED.idle_secs,
              requests_per_min   = EXCLUDED.requests_per_min,
@@ -155,6 +177,10 @@ pub async fn record(
     .bind(delta.geofeed_failed)
     .bind(delta.store_failed)
     .bind(delta.geofeeds)
+    .bind(delta.geofeeds_new)
+    .bind(delta.geofeeds_changed)
+    .bind(delta.geofeeds_cleared)
+    .bind(delta.geofeeds_unchanged)
     .bind(delta.busy_secs)
     .bind(delta.idle_secs)
     .bind(delta.requests_per_min)
@@ -193,7 +219,9 @@ pub async fn recent(db: &Db, registry: Registry, hours: i32) -> Result<Vec<Hourl
     let rows = sqlx::query_as::<_, HourlyMetric>(
         "SELECT bucket, registry, processed, saved, not_found, failed,
                 rdap_failed, rdap_status_failed, geofeed_failed, store_failed,
-                geofeeds, busy_secs, idle_secs, requests_per_min, burst, updated_at
+                geofeeds, geofeeds_new, geofeeds_changed, geofeeds_cleared,
+                geofeeds_unchanged, busy_secs, idle_secs, requests_per_min, burst,
+                updated_at
          FROM dequeue_hourly_metrics
          WHERE registry = $1
            AND bucket >= now() - make_interval(hours => $2::int)

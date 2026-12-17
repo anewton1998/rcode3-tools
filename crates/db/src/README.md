@@ -427,6 +427,11 @@ clobbering the pre-restart ones, with no baseline read back first. The rate
 columns (`requests_per_min`, `burst`) are *replaced*, not added: they describe
 the configuration in force, so the most recent writer wins.
 
+Alongside the throughput counters the row carries the geofeed change-classification
+counters (`geofeeds_new`, `geofeeds_changed`, `geofeeds_cleared`,
+`geofeeds_unchanged`), also additive. Their semantics live in
+`crates/db/migrations/README.md#dequeue_hourly_metrics`.
+
 **Reading the rate.** Wall-clock throughput is diluted by idle time, so the row
 carries `busy_secs` — seconds the worker was *not* parked in the idle poll.
 `processed / busy_secs * 60` is throughput per non-idle second: never an

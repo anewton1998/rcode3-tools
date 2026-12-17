@@ -503,6 +503,20 @@ WHERE  bucket >= date_trunc('hour', now()) - interval '7 days'
 ORDER  BY bucket DESC, registry;
 ```
 
+The row also carries the geofeed change-classification counters, so you can see
+how often stored geofeed entry sets actually changed (full semantics in
+`crates/db/migrations/README.md#dequeue_hourly_metrics`):
+
+```sql
+SELECT bucket,
+       registry,
+       geofeeds_new + geofeeds_changed + geofeeds_cleared AS geofeed_changes,
+       geofeeds_unchanged
+FROM   dequeue_hourly_metrics
+WHERE  bucket >= date_trunc('hour', now()) - interval '7 days'
+ORDER  BY bucket DESC, registry;
+```
+
 - Rows are **upsert-additive** on `(bucket, registry)`, so a worker restarting
   mid-hour adds its post-restart deltas to the same row instead of clobbering
   it, and two workers never fight over one row.

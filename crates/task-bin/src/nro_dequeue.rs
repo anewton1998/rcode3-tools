@@ -69,6 +69,14 @@ pub struct DequeueStats {
     /// at parse time, so on a skip they still reflect the feed's lines while
     /// `geofeed_rows` counts only rows actually written.
     pub geofeed_unchanged: usize,
+    /// Addresses whose first non-empty derived entry set was stored this pass.
+    pub geofeeds_new: usize,
+    /// Addresses whose existing non-empty derived entry set was replaced by a
+    /// different non-empty set.
+    pub geofeeds_changed: usize,
+    /// Addresses whose existing non-empty derived entry set was replaced by an
+    /// empty set.
+    pub geofeeds_cleared: usize,
     /// Persisted lines whose prefix is wholly inside the query network.
     pub geofeed_contained: usize,
     /// Persisted lines whose prefix overlaps the query network but spills out.
@@ -237,6 +245,9 @@ impl std::ops::AddAssign for DequeueStats {
         self.geofeeds += o.geofeeds;
         self.geofeed_rows += o.geofeed_rows;
         self.geofeed_unchanged += o.geofeed_unchanged;
+        self.geofeeds_new += o.geofeeds_new;
+        self.geofeeds_changed += o.geofeeds_changed;
+        self.geofeeds_cleared += o.geofeeds_cleared;
         self.geofeed_contained += o.geofeed_contained;
         self.geofeed_partially_overclaimed += o.geofeed_partially_overclaimed;
         self.geofeed_overclaimed += o.geofeed_overclaimed;
@@ -911,6 +922,10 @@ fn hour_delta(
         geofeed_failed: counter_delta(now.geofeed_failed, mark.geofeed_failed),
         store_failed: counter_delta(now.store_failed, mark.store_failed),
         geofeeds: counter_delta(now.geofeeds, mark.geofeeds),
+        geofeeds_new: counter_delta(now.geofeeds_new, mark.geofeeds_new),
+        geofeeds_changed: counter_delta(now.geofeeds_changed, mark.geofeeds_changed),
+        geofeeds_cleared: counter_delta(now.geofeeds_cleared, mark.geofeeds_cleared),
+        geofeeds_unchanged: counter_delta(now.geofeed_unchanged, mark.geofeed_unchanged),
         busy_secs: window.saturating_sub(idle).as_secs_f64(),
         idle_secs: idle.as_secs_f64(),
         requests_per_min: requests_per_min as i32,
@@ -1680,8 +1695,14 @@ async fn process_item(
     .map_err(|err| ItemFailure::at(FailureStage::Store, &url, err))?;
     stats.saved += 1;
     match outcome {
-        geofeed::ReplaceOutcome::Replaced { rows } => {
+        geofeed::ReplaceOutcome::Replaced { rows, change } => {
             stats.geofeed_rows += usize::try_from(rows).unwrap_or(usize::MAX);
+            match change {
+                geofeed::EntryChangeKind::New => stats.geofeeds_new += 1,
+                geofeed::EntryChangeKind::Changed => stats.geofeeds_changed += 1,
+                geofeed::EntryChangeKind::Cleared => stats.geofeeds_cleared += 1,
+                geofeed::EntryChangeKind::FirstEmpty => {}
+            }
         }
         geofeed::ReplaceOutcome::Unchanged => {
             tracing::debug!(%url, %addr, "geofeed entries unchanged, rewrite skipped");
@@ -2988,6 +3009,10 @@ mod tests {
             failed: 5,
             rdap_status_failed: 4,
             geofeeds: 4,
+            geofeeds_new: 1,
+            geofeeds_changed: 2,
+            geofeeds_cleared: 3,
+            geofeed_unchanged: 4,
             ..mark
         };
         // WHEN the window delta is taken over a 100s window, 30s of it idle
@@ -3006,6 +3031,12 @@ mod tests {
         assert_eq!(d.failed, 3);
         assert_eq!(d.rdap_status_failed, 2);
         assert_eq!(d.geofeeds, 4);
+        // AND the geofeed change counters map through (note `geofeed_unchanged`
+        // feeds the `geofeeds_unchanged` column)
+        assert_eq!(d.geofeeds_new, 1);
+        assert_eq!(d.geofeeds_changed, 2);
+        assert_eq!(d.geofeeds_cleared, 3);
+        assert_eq!(d.geofeeds_unchanged, 4);
         // AND untouched counters stay zero rather than re-reporting the mark
         assert_eq!(d.rdap_failed, 0);
         assert_eq!(d.store_failed, 0);

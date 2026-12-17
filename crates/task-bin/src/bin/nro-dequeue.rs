@@ -4,6 +4,10 @@
 //!
 //! Commentary: `crates/task-bin/src/README.md#binaries`.
 
+// The `stats_detail` `json!` object is large; its macro expansion needs more
+// recursion than the default limit allows.
+#![recursion_limit = "256"]
+
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::process::ExitCode;
@@ -539,6 +543,10 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         saved = total.saved,
         geofeeds = total.geofeeds,
         geofeed_rows = total.geofeed_rows,
+        geofeeds_new = total.geofeeds_new,
+        geofeeds_changed = total.geofeeds_changed,
+        geofeeds_cleared = total.geofeeds_cleared,
+        geofeed_unchanged = total.geofeed_unchanged,
         discarded_asn = total.discarded_asn,
         skipped = total.skipped,
         not_found = total.not_found,
@@ -687,6 +695,10 @@ fn stats_detail(
         "saved": stats.saved,
         "geofeeds": stats.geofeeds,
         "geofeed_rows": stats.geofeed_rows,
+        "geofeeds_new": stats.geofeeds_new,
+        "geofeeds_changed": stats.geofeeds_changed,
+        "geofeeds_cleared": stats.geofeeds_cleared,
+        "geofeed_unchanged": stats.geofeed_unchanged,
         "geofeed_contained": stats.geofeed_contained,
         "geofeed_partially_overclaimed": stats.geofeed_partially_overclaimed,
         "geofeed_overclaimed": stats.geofeed_overclaimed,
@@ -1086,6 +1098,31 @@ mod tests {
         assert_eq!(detail["stale_geofeed_errors_deleted"], 3);
         assert_eq!(detail["stale_rdap_errors_deleted"], 5);
         assert_eq!(detail["stale_sweep_skips"], 2);
+    }
+
+    #[test]
+    fn stats_detail_reports_the_geofeed_change_counters() {
+        // GIVEN stats carrying geofeed change-classification results
+        let stats = DequeueStats {
+            geofeeds_new: 1,
+            geofeeds_changed: 2,
+            geofeeds_cleared: 3,
+            geofeed_unchanged: 4,
+            ..Default::default()
+        };
+        let rate = RateLimitSpec {
+            requests_per_min: 6,
+            burst: 1,
+        };
+        // WHEN the run-detail JSON is built
+        let detail: serde_json::Value =
+            serde_json::from_str(&stats_detail(Registry::Apnic, rate, false, &stats))
+                .expect("detail is json");
+        // THEN each change counter is reported under its own key
+        assert_eq!(detail["geofeeds_new"], 1);
+        assert_eq!(detail["geofeeds_changed"], 2);
+        assert_eq!(detail["geofeeds_cleared"], 3);
+        assert_eq!(detail["geofeed_unchanged"], 4);
     }
 
     #[test]

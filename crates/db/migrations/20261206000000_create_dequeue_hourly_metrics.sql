@@ -15,6 +15,10 @@ CREATE TABLE dequeue_hourly_metrics (
     geofeed_failed      bigint            NOT NULL DEFAULT 0,
     store_failed        bigint            NOT NULL DEFAULT 0,
     geofeeds            bigint            NOT NULL DEFAULT 0,
+    geofeeds_new        bigint            NOT NULL DEFAULT 0,
+    geofeeds_changed    bigint            NOT NULL DEFAULT 0,
+    geofeeds_cleared    bigint            NOT NULL DEFAULT 0,
+    geofeeds_unchanged  bigint            NOT NULL DEFAULT 0,
     -- Non-idle wall clock: `processed / busy_secs * 60` is the rate undiluted by
     -- idle time. `idle_secs` sits beside it so `busy + idle == window` holds.
     busy_secs           double precision  NOT NULL DEFAULT 0,

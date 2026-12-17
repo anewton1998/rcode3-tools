@@ -67,6 +67,43 @@ async fn record_creates_the_row_then_adds_to_it() {
 }
 
 #[tokio::test]
+async fn record_accumulates_geofeed_change_counters() {
+    // GIVEN an empty table
+    let ctx = fresh_db().await;
+    let bucket = current_hour();
+    // WHEN two deltas carrying the geofeed change counters are recorded
+    let first = HourlyDelta {
+        geofeeds_new: 2,
+        geofeeds_changed: 1,
+        geofeeds_cleared: 3,
+        geofeeds_unchanged: 4,
+        ..delta(0)
+    };
+    let second = HourlyDelta {
+        geofeeds_new: 5,
+        geofeeds_changed: 6,
+        geofeeds_cleared: 7,
+        geofeeds_unchanged: 8,
+        ..delta(0)
+    };
+    metrics::record(&ctx.db, bucket, Registry::Afrinic, &first)
+        .await
+        .expect("first write");
+    metrics::record(&ctx.db, bucket, Registry::Afrinic, &second)
+        .await
+        .expect("second write");
+    // THEN the new counters accumulate additively and read back through `recent`
+    let rows = metrics::recent(&ctx.db, Registry::Afrinic, 1)
+        .await
+        .expect("recent");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].geofeeds_new, 7);
+    assert_eq!(rows[0].geofeeds_changed, 7);
+    assert_eq!(rows[0].geofeeds_cleared, 10);
+    assert_eq!(rows[0].geofeeds_unchanged, 12);
+}
+
+#[tokio::test]
 async fn record_keeps_registries_in_separate_rows() {
     // GIVEN the same hour written for two registries
     let ctx = fresh_db().await;

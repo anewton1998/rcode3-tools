@@ -412,6 +412,17 @@ drain is still running.
   matter for throughput and for telling "throttled" from "idle":
   `rdap_status_failed` is the 429/refused evidence, `not_found` the permanent
   absences, the `*_failed` four the per-stage split.
+- `geofeeds_new` — geofeed entry sets first stored for an RDAP result address
+  during the hour. This means the address had no previous derived-entry hash and
+  the new derived set was non-empty.
+- `geofeeds_changed` — existing non-empty geofeed entry sets replaced by a
+  different non-empty derived set. The difference is detected by comparing the
+  newly computed `entries_hash` with the previous `rdap_results.geofeed_entries_hash`.
+- `geofeeds_cleared` — existing non-empty geofeed entry sets replaced by an
+  empty derived set. This represents a previously stored geofeed entry set being
+  removed or invalidated.
+- `geofeeds_unchanged` — geofeed checks whose newly computed derived-entry hash
+  matched the stored hash, so the `DELETE` + bulk `INSERT` was skipped.
 - `busy_secs` — seconds of the window the worker spent in productive rounds.
   This is the denominator that matters: `processed / busy_secs * 60` is the true
   registry-limited rate, undiluted by idle time.
@@ -421,6 +432,29 @@ drain is still running.
   hour. Stored per row rather than read from config at query time, so a later rate
   change stays visible in history and the gap against the actual rate is a
   two-column read.
+
+Total geofeed change events for the hour are:
+
+```sql
+geofeeds_new + geofeeds_changed + geofeeds_cleared
+```
+
+`geofeeds_unchanged` is the denominator companion: it shows how many stored
+geofeed checks produced no change.
+
+These counters follow the `rdap_results.geofeed_entries_hash` semantics: they
+track changes to the derived entry set, not raw geofeed bytes. Changes to
+`claim`, `sig_claim`, repaired lines, line order, city, region, postal code, or
+prefix count as changes. They are per RDAP result address counts rolled up per
+registry and hour, not per geofeed URL counts.
+
+The first empty-set store is not counted as a geofeed change. It records the
+empty-set hash but does not represent a geofeed appearing. An empty-set hash
+followed by another empty-set hash is unchanged.
+
+These counters start at zero with the schema: the design overwrites
+`rdap_results.geofeed_entries_hash` on every change and keeps no prior hashes, so
+change history before the columns existed cannot be reconstructed.
 
 A row with `processed = 0` and a full `idle_secs` means the worker was alive with
 nothing to do; **no** row for an hour means no worker heartbeat ran in that hour.
