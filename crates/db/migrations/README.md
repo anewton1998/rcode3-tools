@@ -212,6 +212,12 @@ a feed containing it. That is deliberate: each entry keeps its own provenance. T
 dequeue replaces an address's whole entry set atomically with its result upsert,
 so re-processing never duplicates within one result.
 
+**One source line may produce several rows.** A `start - end` range prefix that
+decomposes into more than one CIDR block stores the first block on the line's own
+row and each further block as a sibling row sharing the same `line_number`, geo
+fields, and `repaired = true` (see `task-bin`'s `ip_range_to_cidr` repair). The
+shared `line_number` ties them back to the single source line.
+
 **The two per-line overclaim axes.** `claim` records how the line's `prefix`
 relates to the IP network of the RDAP query that referenced the feed (the
 network object's start–end range), so a feed that geolocates networks the
@@ -532,6 +538,7 @@ codes need no schema change. The set the task pipeline produces:
 | `region_country_prefixed` | warning | bare `CA` under `US` → `US-CA` |
 | `region_dropped_as_country_duplicate` | warning | region `US` under `US` dropped |
 | `region_unknown_subdivision` | warning | unfixable region under a valid country replaced with `<CC>-ZZ` |
+| `ip_range_to_cidr` | warning | `start - end` prefix decomposed to CIDRs; extra blocks stored as sibling rows |
 | `recoveries_truncated` | warning | the validator's recovery cap was hit |
 
 **Rows are replaced per queried address on every check** (see

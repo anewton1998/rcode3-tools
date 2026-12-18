@@ -90,6 +90,10 @@ pub struct DequeueStats {
     /// Persisted lines that needed a recoverable-error repair to pass strict
     /// RFC 8805 validation (a subset of [`Self::geofeed_rows`]).
     pub geofeed_lines_recovered: usize,
+    /// Synthetic `geofeed_entries` rows added beyond one-per-line: the
+    /// extra CIDR blocks a `start - end` range repair decomposed into
+    /// (each line's own row carries the first block).
+    pub geofeed_entries_synthesized: usize,
     /// `geofeed_errors` rows persisted by this pass: fetch failures,
     /// file-level and per-line parse problems, and repair warnings.
     ///
@@ -254,6 +258,7 @@ impl std::ops::AddAssign for DequeueStats {
         self.geofeed_not_applicable += o.geofeed_not_applicable;
         self.geofeeds_invalid += o.geofeeds_invalid;
         self.geofeed_lines_recovered += o.geofeed_lines_recovered;
+        self.geofeed_entries_synthesized += o.geofeed_entries_synthesized;
         self.geofeed_error_rows += o.geofeed_error_rows;
         self.rdap_error_rows += o.rdap_error_rows;
         self.geofeeds_signed += o.geofeeds_signed;
@@ -1610,21 +1615,34 @@ async fn process_item(
                     // against this query's network (`claim`) and against the
                     // feed's signature range (`sig_claim`), each tallied by class.
                     for e in report.entries {
-                        let claim = geofeed::classify_prefix(e.prefix, qnet);
-                        tally_claim(stats, claim, false);
-                        let sig_claim = geofeed::classify_prefix(e.prefix, sig_range);
-                        tally_claim(stats, sig_claim, true);
-                        entries.push(geofeed::NewGeofeedEntry {
-                            prefix: e.prefix,
-                            claim,
-                            sig_claim,
-                            alpha2code: non_empty(e.alpha2code),
-                            region: non_empty(e.region),
-                            city: non_empty(e.city),
-                            postal_code: non_empty(e.postal_code),
-                            line_number: e.line as i64,
-                            repaired: e.repaired,
-                        });
+                        // A range-repaired line owns the first CIDR block;
+                        // the rest are synthesised as sibling rows sharing
+                        // its fields and line number. The geo fields are
+                        // normalised once and cloned per row.
+                        let alpha2code = non_empty(e.alpha2code);
+                        let region = non_empty(e.region);
+                        let city = non_empty(e.city);
+                        let postal_code = non_empty(e.postal_code);
+                        let prefixes =
+                            std::iter::once(e.prefix).chain(e.extra_prefixes.iter().copied());
+                        for prefix in prefixes {
+                            let claim = geofeed::classify_prefix(prefix, qnet);
+                            tally_claim(stats, claim, false);
+                            let sig_claim = geofeed::classify_prefix(prefix, sig_range);
+                            tally_claim(stats, sig_claim, true);
+                            entries.push(geofeed::NewGeofeedEntry {
+                                prefix,
+                                claim,
+                                sig_claim,
+                                alpha2code: alpha2code.clone(),
+                                region: region.clone(),
+                                city: city.clone(),
+                                postal_code: postal_code.clone(),
+                                line_number: e.line as i64,
+                                repaired: e.repaired,
+                            });
+                        }
+                        stats.geofeed_entries_synthesized += e.extra_prefixes.len();
                     }
                 } else {
                     tracing::warn!(

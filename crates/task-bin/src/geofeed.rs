@@ -25,6 +25,12 @@ const MAX_TRACKED_FAILURES: usize = 20;
 /// [`MAX_TRACKED_FAILURES`]'s defence against unbounded growth.
 const MAX_TRACKED_RECOVERIES: usize = 20;
 
+/// Cap on the number of CIDR blocks one `start - end` range repair may
+/// produce. The worst case is 62 for IPv4 and 254 for IPv6; a range
+/// decomposing past this cap is treated as adversarial and refused, so
+/// one line can never explode into hundreds of stored rows.
+const MAX_CIDRS_PER_RANGE: usize = 32;
+
 /// Opening marker of the RFC 9632 RPKI signature block, as it appears after the
 /// leading `#` and whitespace are stripped (`# RPKI Signature: <start> - <end>`).
 const SIG_OPEN: &str = "RPKI Signature:";
@@ -75,6 +81,11 @@ pub enum RecoveryKind {
     /// The region was unfixable but the line's country code is valid; it was
     /// replaced with `<CC>-ZZ` — the country with an unknown subdivision.
     RegionUnknownSubdivision,
+    /// The prefix was written as an address range (`10.0.0.0 - 10.0.0.255`)
+    /// rather than CIDR; it was decomposed into CIDR blocks, the first of
+    /// which this line carries and the rest of which become synthetic
+    /// sibling entries (see `ValidEntry::extra_prefixes`).
+    IpRangeToCidr,
 }
 
 impl std::fmt::Display for RecoveryKind {
@@ -87,6 +98,7 @@ impl std::fmt::Display for RecoveryKind {
             Self::RegionCountryPrefixed => "region_country_prefixed",
             Self::RegionDroppedAsCountryDuplicate => "region_dropped_as_country_duplicate",
             Self::RegionUnknownSubdivision => "region_unknown_subdivision",
+            Self::IpRangeToCidr => "ip_range_to_cidr",
         };
         f.write_str(name)
     }
@@ -125,6 +137,11 @@ pub struct ValidEntry {
     /// Whether the line needed a recoverable-error repair to be accepted
     /// (see [`RecoveryKind`]). Strict-valid lines are `false`.
     pub repaired: bool,
+    /// Extra CIDR blocks produced by a range repair (a `start - end`
+    /// prefix that decomposed into more than one CIDR). Empty unless the
+    /// prefix repair fired; the caller persists each as an additional
+    /// entry sharing this line's fields and line number.
+    pub extra_prefixes: Vec<IpNet>,
 }
 
 /// The RFC 9632 §5 RPKI authenticator extracted from a geofeed's trailing
@@ -368,13 +385,14 @@ fn validate_entry(line: usize, content: &str, fields: &[String], report: &mut Ge
             report.entries.push(entry);
         }
         Err(original) => {
-            if let Some((repaired, repairs)) = recover_fields(line, content, fields)
-                && let Ok(mut entry) = check_strict(line, &repaired)
+            if let Some(repair) = recover_fields(line, content, fields)
+                && let Ok(mut entry) = check_strict(line, &repair.fields)
             {
                 entry.repaired = true;
+                entry.extra_prefixes = repair.extra_prefixes;
                 report.valid_entries += 1;
                 report.recovered_entries += 1;
-                for recovery in repairs {
+                for recovery in repair.repairs {
                     report.record_recovery(recovery);
                 }
                 report.entries.push(entry);
@@ -442,7 +460,18 @@ fn check_strict(line: usize, fields: &[String]) -> Result<ValidEntry, Vec<FieldF
         city: field(3).to_string(),
         postal_code: field(4).to_string(),
         repaired: false,
+        extra_prefixes: Vec::new(),
     })
+}
+
+/// The outcome of a successful repair pass over a line: the repaired
+/// fields, the repairs applied, and any extra CIDR blocks the prefix
+/// range repair produced (empty unless a `start - end` prefix decomposed
+/// into more than one block).
+struct Repair {
+    fields: Vec<String>,
+    repairs: Vec<LineRecovery>,
+    extra_prefixes: Vec<IpNet>,
 }
 
 /// Attempt the known recoverable repairs on a line that failed strict
@@ -452,13 +481,10 @@ fn check_strict(line: usize, fields: &[String]) -> Result<ValidEntry, Vec<FieldF
 /// repairs) and compose. Returns the repaired fields and the repairs
 /// applied, or `None` if no rule fired. The caller re-validates, so a
 /// speculative repair can never smuggle a bad line in.
-fn recover_fields(
-    line: usize,
-    content: &str,
-    fields: &[String],
-) -> Option<(Vec<String>, Vec<LineRecovery>)> {
+fn recover_fields(line: usize, content: &str, fields: &[String]) -> Option<Repair> {
     let mut fields = fields.to_vec();
     let mut repairs: Vec<LineRecovery> = Vec::new();
+    let mut extra_prefixes: Vec<IpNet> = Vec::new();
 
     // 1. Whole-line dequote: a spreadsheet export may wrap the entire row
     //    in quotes, which CSV parses as one field holding the whole line.
@@ -480,7 +506,30 @@ fn recover_fields(
         fields = dequoted;
     }
 
-    // 2. Region repairs, on whatever fields the line now has.
+    // 2. Prefix range: a `start - end` field becomes CIDR blocks. The
+    //    line's own entry takes the first block; the rest ride along as
+    //    extras for the caller to persist as additional entries.
+    let prefix = fields.first().map(String::as_str).unwrap_or("");
+    if !prefix.is_empty()
+        && parse_prefix(prefix).is_none()
+        && let Some(cidrs) = repair_prefix(prefix)
+    {
+        let joined = cidrs
+            .iter()
+            .map(|c| c.to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        repairs.push(LineRecovery {
+            line,
+            kind: RecoveryKind::IpRangeToCidr,
+            from: sample(prefix),
+            to: sample(&joined),
+        });
+        fields[0] = cidrs[0].to_string();
+        extra_prefixes = cidrs[1..].to_vec();
+    }
+
+    // 3. Region repairs, on whatever fields the line now has.
     let alpha2 = fields.get(1).map(String::as_str).unwrap_or("");
     let region = fields.get(2).map(String::as_str).unwrap_or("");
     if let Some((fixed, kind)) = repair_region(alpha2, region) {
@@ -498,7 +547,11 @@ fn recover_fields(
     if repairs.is_empty() {
         None
     } else {
-        Some((fields, repairs))
+        Some(Repair {
+            fields,
+            repairs,
+            extra_prefixes,
+        })
     }
 }
 
@@ -574,12 +627,13 @@ fn is_country_duplicate(region: &str, alpha2: &str) -> bool {
         .is_some_and(|(_cc, sub)| sub.eq_ignore_ascii_case(alpha2))
 }
 
-/// Normalise region separators: `_` and whitespace become `-`, any run of
-/// separator characters (`_`, whitespace, `-`) collapses to a single `-`,
-/// and edge separator runs are dropped — so a sloppy value never lands as
-/// `US--CA` or `US-CA-`. The dash is deferred until a non-separator
-/// arrives, which is what drops the trailing run. Shared by the underscore
-/// and whitespace repairs so the two normalisers cannot drift.
+/// Normalise separator characters: `_` and whitespace become `-`, any run
+/// of separator characters (`_`, whitespace, `-`) collapses to a single
+/// `-`, and edge separator runs are dropped — so a sloppy value never
+/// lands as `US--CA` or `US-CA-`. The dash is deferred until a
+/// non-separator arrives, which is what drops the trailing run. Shared by
+/// the region separator repairs and the prefix range repair so the
+/// normalisers cannot drift.
 fn separators_to_dash(region: &str) -> String {
     let mut out = String::with_capacity(region.len());
     let mut pending = false;
@@ -605,6 +659,84 @@ fn parse_prefix(s: &str) -> Option<IpNet> {
         s.parse::<IpNet>().ok()
     } else {
         s.parse::<IpAddr>().ok().map(IpNet::from)
+    }
+}
+
+/// Try to repair a malformed prefix field written as an address range —
+/// `10.0.0.0 - 10.0.0.255` in any spacing variant (`10.0.0.0-10.0.0.255`,
+/// space-separated, doubled separators) — into CIDR blocks.
+///
+/// The field is separator-normalised (see [`separators_to_dash`]) so every
+/// spacing flavour collapses to `start-end`, then split on the single `-`
+/// (safe: neither address family contains a hyphen). Both ends must parse
+/// as same-family, ordered addresses, and the inclusive range must
+/// decompose into at most [`MAX_CIDRS_PER_RANGE`] blocks.
+///
+/// Returns the blocks in ascending order, or `None` when the field is not
+/// a repairable range.
+fn repair_prefix(field: &str) -> Option<Vec<IpNet>> {
+    let collapsed = separators_to_dash(field);
+    let (a, b) = collapsed.split_once('-')?;
+    let start = a.parse::<IpAddr>().ok()?;
+    let end = b.parse::<IpAddr>().ok()?;
+    if !same_family_ordered(start, end) {
+        return None;
+    }
+    range_to_cidrs(start, end)
+}
+
+/// Decompose an inclusive address range into the minimal ascending set of
+/// CIDR blocks that exactly covers it.
+///
+/// At each step the largest block starting at the current address is
+/// emitted: its size is bounded by the address's own alignment (the
+/// lowest set bit) and by the span remaining under `end`. `None` if the
+/// decomposition exceeds [`MAX_CIDRS_PER_RANGE`].
+fn range_to_cidrs(start: IpAddr, end: IpAddr) -> Option<Vec<IpNet>> {
+    let bits: u32 = if start.is_ipv4() { 32 } else { 128 };
+    let mut cur = to_u128(start);
+    let end = to_u128(end);
+    let mut cidrs = Vec::new();
+    while cur <= end {
+        // Largest block at `cur`: bounded by the address's own alignment
+        // (its lowest set bit) and by the span remaining under `end`.
+        let align = cur.trailing_zeros().min(bits);
+        let span = match (end - cur).checked_add(1) {
+            Some(count) => 127 - count.leading_zeros(),
+            // The range covers the whole u128 space, so the span is 2^128.
+            None => 128,
+        };
+        let host_bits = align.min(span).min(bits);
+        let prefix = (bits - host_bits) as u8;
+        let addr = match start {
+            IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::from(cur as u32)),
+            IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::from(cur.to_be_bytes())),
+        };
+        // The alignment bound guarantees `addr` is the block's network
+        // address, so the only failure mode is a bad prefix — impossible
+        // here by construction.
+        cidrs.push(IpNet::new(addr, prefix).expect("aligned address with in-range prefix"));
+        if cidrs.len() > MAX_CIDRS_PER_RANGE {
+            return None;
+        }
+        if host_bits >= 128 {
+            break;
+        }
+        // A block ending exactly at the top of the address space overflows
+        // the advance; that means the range is fully covered, so stop.
+        match cur.checked_add(1u128 << host_bits) {
+            Some(next) => cur = next,
+            None => break,
+        }
+    }
+    Some(cidrs)
+}
+
+/// Widen an address into the u128 space the range decomposition walks in.
+fn to_u128(addr: IpAddr) -> u128 {
+    match addr {
+        IpAddr::V4(a) => u128::from(u32::from(a)),
+        IpAddr::V6(a) => u128::from(a),
     }
 }
 
@@ -1644,5 +1776,192 @@ mod tests {
         assert!(same_family_ordered(v4a, v4b));
         assert!(!same_family_ordered(v4b, v4a));
         assert!(!same_family_ordered(v4a, v6));
+    }
+
+    // --- prefix range repair -------------------------------------------
+
+    #[test]
+    fn ip_range_is_repaired_to_cidr() {
+        // GIVEN a prefix written as a space-hyphen-space range
+        let report = validate("10.0.0.0 - 10.0.0.255,US,,,\n");
+        // THEN the line is recovered as the single /24 it describes
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert!(report.entries[0].repaired);
+        assert_eq!(report.entries[0].prefix, "10.0.0.0/24".parse().unwrap());
+        assert!(report.entries[0].extra_prefixes.is_empty());
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::IpRangeToCidr);
+        assert_eq!(report.recoveries[0].from, "10.0.0.0 - 10.0.0.255");
+        assert_eq!(report.recoveries[0].to, "10.0.0.0/24");
+    }
+
+    #[test]
+    fn ip_range_decomposes_into_multiple_cidrs() {
+        // GIVEN a range that is not a single CIDR
+        let report = validate("10.0.0.1 - 10.0.0.6,US,,,\n");
+        // THEN the line takes the first block and the rest ride along as
+        // extras
+        assert_eq!(report.entries[0].prefix, "10.0.0.1/32".parse().unwrap());
+        assert_eq!(
+            report.entries[0].extra_prefixes,
+            vec![
+                "10.0.0.2/31".parse().unwrap(),
+                "10.0.0.4/31".parse().unwrap(),
+                "10.0.0.6/32".parse().unwrap(),
+            ]
+        );
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::IpRangeToCidr);
+        assert_eq!(
+            report.recoveries[0].to,
+            "10.0.0.1/32 10.0.0.2/31 10.0.0.4/31 10.0.0.6/32"
+        );
+    }
+
+    #[test]
+    fn range_spacing_variants_all_repair() {
+        // GIVEN the same range written with no space, wide space, space
+        // only, and a doubled separator
+        let no_space = validate("10.0.0.0-10.0.0.255,US,,,\n");
+        let wide = validate("10.0.0.0   -   10.0.0.255,US,,,\n");
+        let space_only = validate("10.0.0.0 10.0.0.255,US,,,\n");
+        let double_dash = validate("10.0.0.0--10.0.0.255,US,,,\n");
+        // THEN every variant recovers to the same /24
+        for report in [no_space, wide, space_only, double_dash] {
+            assert_eq!(report.valid_entries, 1);
+            assert_eq!(report.entries[0].prefix, "10.0.0.0/24".parse().unwrap());
+        }
+    }
+
+    #[test]
+    fn ipv6_range_is_repaired() {
+        // GIVEN a v6 range that is exactly a /32
+        let report = validate("2001:db8:: - 2001:db8:ffff:ffff:ffff:ffff:ffff:ffff,US,,,\n");
+        // THEN it decomposes to the single /32
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].prefix, "2001:db8::/32".parse().unwrap());
+    }
+
+    #[test]
+    fn reversed_range_is_not_repairable() {
+        // GIVEN a range whose end precedes its start
+        let report = validate("10.0.0.255 - 10.0.0.0,US,,,\n");
+        // THEN the line is dropped with the original prefix failure
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.failures[0].field, "ip_prefix");
+    }
+
+    #[test]
+    fn cross_family_range_is_not_repairable() {
+        // GIVEN a range that mixes address families
+        let report = validate("10.0.0.0 - 2001:db8::1,US,,,\n");
+        // THEN the line is dropped
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.failures[0].field, "ip_prefix");
+    }
+
+    #[test]
+    fn half_range_is_not_repairable() {
+        // GIVEN a field with only one side of the range
+        let trailing = validate("10.0.0.0 -,US,,,\n");
+        let leading = validate("- 10.0.0.0,US,,,\n");
+        // THEN neither half passes
+        assert_eq!(trailing.invalid_entries, 1);
+        assert_eq!(leading.invalid_entries, 1);
+    }
+
+    #[test]
+    fn three_endpoint_range_is_not_repairable() {
+        // GIVEN a field with three endpoints
+        let report = validate("10.0.0.0 - 10.0.0.1 - 10.0.0.2,US,,,\n");
+        // THEN the extra endpoint makes the right side unparseable
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.failures[0].field, "ip_prefix");
+    }
+
+    #[test]
+    fn oversized_range_decomposition_is_refused() {
+        // GIVEN a range that decomposes into more than the cap
+        let report = validate("0.0.0.1 - 255.255.255.254,US,,,\n");
+        // THEN the repair is refused and the line dropped
+        assert_eq!(report.invalid_entries, 1);
+        assert!(report.recoveries.is_empty());
+    }
+
+    #[test]
+    fn dequote_range_and_region_repair_compose() {
+        // GIVEN a whole-line-quoted row whose prefix is a two-block range
+        // and whose region uses `_`
+        let report = validate("\"10.0.0.1 - 10.0.0.2,US,US_CA,,\"\n");
+        // THEN all three repairs apply and the line is recovered once
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].prefix, "10.0.0.1/32".parse().unwrap());
+        assert_eq!(
+            report.entries[0].extra_prefixes,
+            vec!["10.0.0.2/32".parse().unwrap()]
+        );
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(report.recoveries.len(), 3);
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::LineDequoted);
+        assert_eq!(report.recoveries[1].kind, RecoveryKind::IpRangeToCidr);
+        assert_eq!(
+            report.recoveries[2].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+    }
+
+    #[test]
+    fn single_host_range_is_one_host_route() {
+        // GIVEN a range whose two ends are the same address
+        let report = validate("10.0.0.1 - 10.0.0.1,US,,,\n");
+        // THEN it is a single /32 with no extras
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].prefix, "10.0.0.1/32".parse().unwrap());
+        assert!(report.entries[0].extra_prefixes.is_empty());
+    }
+
+    #[test]
+    fn full_v4_range_is_the_default_route() {
+        // GIVEN the whole IPv4 space as a range
+        let report = validate("0.0.0.0 - 255.255.255.255,US,,,\n");
+        // THEN it is a single default route
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].prefix, "0.0.0.0/0".parse().unwrap());
+        assert!(report.entries[0].extra_prefixes.is_empty());
+    }
+
+    #[test]
+    fn full_v6_range_is_the_default_route() {
+        // GIVEN the whole IPv6 space as a range
+        let report = validate(":: - ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,US,,,\n");
+        // THEN it is a single default route (the host_bits >= 128 break)
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].prefix, "::/0".parse().unwrap());
+        assert!(report.entries[0].extra_prefixes.is_empty());
+    }
+
+    #[test]
+    fn v6_range_to_top_of_space_does_not_overflow() {
+        // GIVEN a v6 range whose final block ends exactly at the top of
+        // the address space (the advance would overflow u128)
+        let report = validate("8000:: - ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,US,,,\n");
+        // THEN it decomposes to the single 8000::/1 block, not a bogus
+        // wrapped ::/0 sibling
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].prefix, "8000::/1".parse().unwrap());
+        assert!(report.entries[0].extra_prefixes.is_empty());
+    }
+
+    #[test]
+    fn exactly_cap_blocks_is_accepted() {
+        // GIVEN a range that decomposes to exactly MAX_CIDRS_PER_RANGE
+        // blocks
+        let report = validate("0.0.0.1 - 255.255.255.255,US,,,\n");
+        // THEN the cap allows it: 1 + 7 + 24 = 32 blocks
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(
+            report.entries[0].extra_prefixes.len(),
+            MAX_CIDRS_PER_RANGE - 1
+        );
     }
 }

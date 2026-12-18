@@ -460,6 +460,13 @@ in pipeline order:
   with a present, valid country, becomes `<CC>-ZZ` — the country with an
   unknown subdivision — so the line's country information survives instead
   of the whole line being dropped.
+- **Prefix range**: a prefix written as `start - end` (any spacing:
+  `10.0.0.0 - 10.0.0.255`, `10.0.0.0-10.0.0.255`, space-separated) is
+  decomposed into the CIDR blocks it covers. The line's own entry takes
+  the first block; any further blocks are persisted as additional
+  `geofeed_entries` rows sharing the line's fields, line number, and
+  `repaired` flag — counted in `geofeed_entries_synthesized`. A range
+  decomposing past `MAX_CIDRS_PER_RANGE` (32) is refused.
 
 Repairs compose (a dequoted line can also get its region fixed), but a
 partial repair is never reported: if any unrecoverable failure remains

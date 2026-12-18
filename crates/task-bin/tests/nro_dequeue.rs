@@ -1583,6 +1583,108 @@ async fn an_unfixable_region_is_stored_as_unknown_subdivision_with_a_warning() {
 }
 
 #[tokio::test]
+async fn a_range_prefix_line_stores_one_row_per_cidr() {
+    // GIVEN a feed whose line declares a range that decomposes into four
+    // CIDR blocks
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(b"1.0.0.1 - 1.0.0.6,US,,,\n".to_vec()));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the one line produced four rows, all repaired, sharing line 1
+    assert_eq!(stats.saved, 1);
+    assert_eq!(stats.geofeed_lines_recovered, 1);
+    assert_eq!(stats.geofeed_entries_synthesized, 3);
+    for cidr in ["1.0.0.1/32", "1.0.0.2/31", "1.0.0.4/31", "1.0.0.6/32"] {
+        let want: ipnet::IpNet = cidr.parse().unwrap();
+        let rows = db::geofeed::find_containing(&ctx.db, want)
+            .await
+            .expect("find containing entries");
+        let row = rows
+            .iter()
+            .find(|r| r.prefix == want)
+            .unwrap_or_else(|| panic!("{cidr} row missing"));
+        assert!(row.repaired, "{cidr} should be repaired");
+        assert_eq!(row.line_number, 1);
+    }
+
+    // AND the decomposition is recorded as one warning row
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    let warn = rows
+        .iter()
+        .find(|r| r.code == "ip_range_to_cidr")
+        .expect("range repair warning row");
+    assert_eq!(warn.severity, GeofeedErrorSeverity::Warning);
+    assert_eq!(warn.line_number, Some(1));
+    assert_eq!(warn.value.as_deref(), Some("1.0.0.1 - 1.0.0.6"));
+}
+
+#[tokio::test]
+async fn synthetic_rows_are_classified_independently() {
+    // GIVEN a range that straddles the queried network (1.0.0.0/24):
+    // the first block is the network itself, the second spills outside
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(b"1.0.0.0 - 1.0.1.0,US,,,\n".to_vec()));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the two rows carry independent claims: the /24 is contained,
+    // the spilling /32 is overclaimed (extras do not inherit the first
+    // block's claim)
+    assert_eq!(stats.geofeed_entries_synthesized, 1);
+    let inside = db::geofeed::find_containing(&ctx.db, "1.0.0.5/32".parse().unwrap())
+        .await
+        .expect("find containing")
+        .into_iter()
+        .find(|r| r.prefix == "1.0.0.0/24".parse::<ipnet::IpNet>().unwrap())
+        .expect("the /24 row");
+    assert_eq!(inside.claim, db::geofeed::GeofeedClaim::Contained);
+    let spill = db::geofeed::find_containing(&ctx.db, "1.0.1.0/32".parse().unwrap())
+        .await
+        .expect("find containing")
+        .into_iter()
+        .find(|r| r.prefix == "1.0.1.0/32".parse::<ipnet::IpNet>().unwrap())
+        .expect("the spilling /32 row");
+    assert_eq!(spill.claim, db::geofeed::GeofeedClaim::Overclaimed);
+}
+
+#[tokio::test]
 async fn a_clean_re_run_clears_recorded_errors() {
     // GIVEN an address whose first feed had a bad line (errors recorded)
     let ctx = db::testutil::fresh_db().await;
