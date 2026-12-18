@@ -86,7 +86,9 @@ pub struct DequeueStats {
     pub geofeed_overclaimed: usize,
     /// Persisted lines with no comparable query network (not an ip-network query).
     pub geofeed_not_applicable: usize,
-    /// Downloaded geofeed files that failed RFC 8805 validation (not stored).
+    /// Downloaded geofeed files that failed RFC 8805 validation (not
+    /// stored). The RDAP result is still stored, but the item fails
+    /// permanently — see [`Self::failed_permanent`].
     pub geofeeds_invalid: usize,
     /// Persisted lines that needed a recoverable-error repair to pass strict
     /// RFC 8805 validation (a subset of [`Self::geofeed_rows`]).
@@ -639,8 +641,9 @@ pub struct MetricsConfig {
 /// `queue_jobs.last_error` (URL included) and retried with backoff. A 404
 /// is not a failure: it ends the job immediately, counted in
 /// [`DequeueStats::not_found`]. A *permanent* failure (an unparseable RDAP
-/// body, a 401/403/405/406/410 status, a 404 on an advertised geofeed)
-/// also ends the job immediately — terminal `failed` with `last_error`
+/// body, a 401/403/405/406/410 status, a 404 on an advertised geofeed,
+/// or an advertised feed with no parseable lines) also ends the job
+/// immediately — terminal `failed` with `last_error`
 /// recorded, no retries consumed — counted in
 /// [`DequeueStats::failed_permanent`].
 pub async fn dequeue_all(
@@ -1639,6 +1642,10 @@ async fn process_item(
     // result. Empty means "no problems" — the replace in the store
     // transaction then clears any errors an earlier run left behind.
     let mut errors: Vec<NewGeofeedError> = Vec::new();
+    // Set when the advertised feed is rejected as invalid (no parseable
+    // entries, or non-UTF-8 bytes). The RDAP result is still stored; the
+    // rejection is raised as a permanent failure after the store succeeds.
+    let mut feed_rejected: Option<String> = None;
     if let Some(href) = href.as_deref() {
         limiter.wait_for(host_of(href)).await;
         let resp = match geofeed_client.get(href).send().await {
@@ -1706,8 +1713,10 @@ async fn process_item(
         // Validate the download against RFC 8805 before storing it. Field-level
         // failures are logged regardless of the file-level outcome; a file with
         // no valid entries (or non-UTF-8 bytes) is rejected and its CSV is
-        // dropped — but the advertised `href` is kept and the job is not
-        // retried (an invalid feed is a permanent condition, not transient).
+        // dropped — but the advertised `href` is kept, the RDAP result is
+        // still stored, and the rejection is carried out as a permanent
+        // failure after the store (an invalid feed is a permanent condition,
+        // not transient).
         match validate_geofeed(&bytes) {
             Ok(mut report) => {
                 log_geofeed_failures(href, addr, &report);
@@ -1774,6 +1783,8 @@ async fn process_item(
                         "downloaded geofeed has no valid RFC 8805 entries, not stored"
                     );
                     stats.geofeeds_invalid += 1;
+                    feed_rejected =
+                        Some("downloaded geofeed has no valid RFC 8805 entries".to_string());
                     errors.push(NewGeofeedError {
                         href: href.to_string(),
                         kind: GeofeedErrorKind::Parse,
@@ -1789,6 +1800,7 @@ async fn process_item(
             Err(err) => {
                 tracing::warn!(%href, %addr, reason = %err, "downloaded geofeed is not RFC 8805, not stored");
                 stats.geofeeds_invalid += 1;
+                feed_rejected = Some(format!("downloaded geofeed is not RFC 8805: {err}"));
                 errors.push(NewGeofeedError {
                     href: href.to_string(),
                     kind: GeofeedErrorKind::Parse,
@@ -1853,6 +1865,16 @@ async fn process_item(
     }
     stats.geofeed_error_rows += usize::try_from(error_rows).unwrap_or(usize::MAX);
     tracing::debug!(%url, %addr, "rdap result stored");
+    // A feed rejected as invalid (no parseable lines, or non-UTF-8 bytes)
+    // is a permanent condition: the RDAP result is stored above, but the
+    // job fails without consuming the retry ladder.
+    if let Some(detail) = feed_rejected {
+        return Err(ItemFailure::permanent_at(
+            FailureStage::Geofeed,
+            url,
+            detail,
+        ));
+    }
     Ok(ItemOutcome::Stored)
 }
 

@@ -1936,6 +1936,7 @@ async fn a_non_utf8_feed_records_a_not_utf8_error() {
     let client = mock_rdap_client();
     let store = Arc::new(mock_bootstrap_store(port));
     let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
 
     // WHEN the queue is drained once
     let stats = dequeue_all(
@@ -1950,16 +1951,110 @@ async fn a_non_utf8_feed_records_a_not_utf8_error() {
     .await
     .expect("dequeue");
 
-    // THEN the file-level failure is recorded as a parse error (the
-    // result itself is still stored, just without the unusable CSV)
+    // THEN the file-level failure is recorded as a parse error and the
+    // RDAP result is still stored — just without the unusable CSV
     assert_eq!(stats.saved, 1);
     assert_eq!(stats.geofeeds_invalid, 1);
+    let addr: IpAddr = "1.0.0.0".parse().unwrap();
+    let stored = db::results::get_rdap_result(&ctx.db, addr)
+        .await
+        .expect("get result")
+        .expect("rdap result stored");
+    assert!(
+        stored.geofeed_csv.is_none(),
+        "the unusable CSV must not be stored"
+    );
     let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].code, "not_utf8");
     assert_eq!(rows[0].kind, GeofeedErrorKind::Parse);
     assert_eq!(rows[0].severity, GeofeedErrorSeverity::Error);
     assert_eq!(stats.geofeed_error_rows, 1);
+    // AND the item fails permanently: terminal `failed` after a single
+    // pass, counted under the geofeed stage and the permanent subset
+    assert_eq!(stats.geofeed_failed, 1);
+    assert_eq!(stats.failed_permanent, 1);
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Done), None);
+    assert!(
+        logs.text().contains("not retryable"),
+        "the invalid feed should be logged as not retryable, got: {}",
+        logs.text()
+    );
+}
+
+#[tokio::test]
+async fn a_feed_with_no_parseable_lines_fails_permanently() {
+    // GIVEN a feed that is valid UTF-8 but has no line that parses into a
+    // geofeed entry
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(b"not,a,geofeed\n???\n".to_vec()));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the RDAP result is stored without the rejected CSV, and the
+    // rejection is recorded as a `no_valid_entries` parse error
+    assert_eq!(stats.saved, 1);
+    assert_eq!(stats.geofeeds_invalid, 1);
+    let addr: IpAddr = "1.0.0.0".parse().unwrap();
+    let stored = db::results::get_rdap_result(&ctx.db, addr)
+        .await
+        .expect("get result")
+        .expect("rdap result stored");
+    assert!(
+        stored.geofeed_csv.is_none(),
+        "the rejected CSV must not be stored"
+    );
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    // The per-line field failures ride along with the file-level summary,
+    // so assert the summary is present rather than pinning the exact count.
+    let summary = rows
+        .iter()
+        .find(|r| r.code == "no_valid_entries")
+        .expect("a no_valid_entries summary row is recorded");
+    assert_eq!(summary.kind, GeofeedErrorKind::Parse);
+    assert_eq!(summary.severity, GeofeedErrorSeverity::Error);
+    assert!(
+        rows.iter()
+            .any(|r| r.code == "field_invalid" && r.field.as_deref() == Some("ip_prefix")),
+        "the per-line prefix failures are recorded too: {rows:?}"
+    );
+    // AND the item fails permanently: terminal `failed` after a single
+    // pass, counted under the geofeed stage and the permanent subset
+    assert_eq!(stats.geofeed_failed, 1);
+    assert_eq!(stats.failed_permanent, 1);
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Done), None);
+    assert!(
+        logs.text().contains("not retryable"),
+        "the invalid feed should be logged as not retryable, got: {}",
+        logs.text()
+    );
 }
 
 // --- RDAP-query problem store (rdap_errors) -----------------------------

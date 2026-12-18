@@ -323,8 +323,13 @@ link — downloads that geofeed and stores it alongside.
   replace-per-address: the table always shows the latest verdict per
   address, and a clean re-run clears it. Fetch failures record on their
   own transaction (the item never reaches the result store); parse-level
-  problems ride the result transaction. The drain-edge sweep retires
-  them with the results.
+  problems ride the result transaction. A feed rejected as invalid (no
+  parseable lines, or non-UTF-8 bytes) fails the job permanently — the
+  RDAP result is stored, the rejection is recorded, and the ladder is
+  not consumed. Note the accepted risk: a feed host mid-deploy serving
+  an empty file permanently fails those items rather than riding the
+  ladder out; they are replayable from `last_error`. The drain-edge
+  sweep retires them with the results.
 - **Per-registry queue + rate limiting.** Each worker drains one
   registry-scoped topic with `queue::claim_many`, and its in-memory
   `HostRateLimiter` applies a per-host token bucket
@@ -343,16 +348,19 @@ link — downloads that geofeed and stores it alongside.
   address.
 - **Permanent failures skip the retry ladder.** A failure whose outcome
   cannot change between attempts — an RDAP body that will not parse as
-  RDAP, or a permanent HTTP status on either fetch path (404, 401, 403,
-  405, 406, 410) — ends the job immediately: terminal `failed` with
+  RDAP, a permanent HTTP status on either fetch path (404, 401, 403,
+  405, 406, 410), or an advertised geofeed with no parseable lines (or
+  non-UTF-8 bytes) — ends the job immediately: terminal `failed` with
   `last_error` recorded, no retries consumed, logged at error level as
-  "not retryable". Transient failures (transport glitches, 429/5xx,
-  store errors) still retry with backoff as before. The permanent subset
-  is counted in `failed_permanent` (a subset of `failed`, still tallied
-  under its stage). The permanent status set is shared between the RDAP
-  query and the geofeed fetch (`classify_status` is the single source of
-  truth): a refusal the server will repeat is not worth a ladder on
-  either host.
+  "not retryable". An invalid feed still stores the RDAP result (with
+  the CSV dropped and the rejection recorded in `geofeed_errors`); only
+  the job's outcome changes. Transient failures (transport glitches,
+  429/5xx, store errors) still retry with backoff as before. The
+  permanent subset is counted in `failed_permanent` (a subset of
+  `failed`, still tallied under its stage). The permanent status set is
+  shared between the RDAP query and the geofeed fetch
+  (`classify_status` is the single source of truth): a refusal the
+  server will repeat is not worth a ladder on either host.
 - **Failures are attributed to a stage.** Each failure records which
   stage raised it — `rdap` (the request itself), `rdap_status` (an
   answer that is not a storable status), `geofeed` (an advertised feed
