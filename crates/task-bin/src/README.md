@@ -448,10 +448,18 @@ in pipeline order:
   pass having already unescaped the wrapped field's `""` into literal
   quotes, so `fields[0]` *is* the original row string.
 - **Region `_` for `-`**: `US_CA` → `US-CA`.
+- **Region whitespace for `-`**: `US CA` → `US-CA`. Both separator
+  normalisations collapse any run of `_`, whitespace, or `-` to a single
+  `-` and drop edge separator runs, so a sloppy value never lands as
+  `US--CA` or `US-CA-`.
 - **Bare subdivision region**: a two-letter region with a present, valid
   country is prefixed with it: `CA` under `US` → `US-CA`.
 - **Region duplicates the country**: `US` under `US` is dropped (empty
   region) rather than fabricating the nonexistent `US-US` subdivision.
+- **Unknown subdivision (last resort)**: a region no other rule can fix,
+  with a present, valid country, becomes `<CC>-ZZ` — the country with an
+  unknown subdivision — so the line's country information survives instead
+  of the whole line being dropped.
 
 Repairs compose (a dequoted line can also get its region fixed), but a
 partial repair is never reported: if any unrecoverable failure remains

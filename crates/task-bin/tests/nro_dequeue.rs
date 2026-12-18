@@ -1531,6 +1531,58 @@ async fn a_feed_with_bad_lines_records_field_errors_and_repair_warnings() {
 }
 
 #[tokio::test]
+async fn an_unfixable_region_is_stored_as_unknown_subdivision_with_a_warning() {
+    // GIVEN a feed whose only line has an unfixable region but a valid
+    // country
+    let ctx = db::testutil::fresh_db().await;
+    let feed = Arc::new(Mutex::new(b"1.0.0.0/24,US,NOTAREGION,,\n".to_vec()));
+    let port = spawn_mock_rdap_with_geofeed_body(Arc::clone(&feed)).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the line was recovered as the country with an unknown
+    // subdivision, flagged repaired
+    assert_eq!(stats.saved, 1);
+    assert_eq!(stats.geofeed_lines_recovered, 1);
+    let entries = db::geofeed::find_containing(&ctx.db, "1.0.0.5/32".parse().unwrap())
+        .await
+        .expect("find containing entries");
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].region.as_deref(), Some("US-ZZ"));
+    assert!(entries[0].repaired);
+
+    // AND the repair was recorded as the only error row, carrying the raw
+    // value
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1, "one warning, got {rows:?}");
+    let warn = rows
+        .iter()
+        .find(|r| r.code == "region_unknown_subdivision")
+        .expect("repair warning row");
+    assert_eq!(warn.severity, GeofeedErrorSeverity::Warning);
+    assert_eq!(warn.line_number, Some(1));
+    assert_eq!(warn.value.as_deref(), Some("NOTAREGION"));
+    assert_eq!(stats.geofeed_error_rows, 1);
+}
+
+#[tokio::test]
 async fn a_clean_re_run_clears_recorded_errors() {
     // GIVEN an address whose first feed had a bad line (errors recorded)
     let ctx = db::testutil::fresh_db().await;

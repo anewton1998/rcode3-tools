@@ -64,12 +64,17 @@ pub enum RecoveryKind {
     LineDequoted,
     /// The region used `_` where `-` belongs (`US_CA` → `US-CA`).
     RegionUnderscoreSeparator,
+    /// The region used whitespace where `-` belongs (`US CA` → `US-CA`).
+    RegionWhitespaceSeparator,
     /// The region was a bare two-letter subdivision code; it was prefixed
     /// with the line's own country code (`CA` under `US` → `US-CA`).
     RegionCountryPrefixed,
     /// The region equalled the line's country code (`US` under `US`); it was
     /// dropped rather than fabricating the nonexistent `US-US` subdivision.
     RegionDroppedAsCountryDuplicate,
+    /// The region was unfixable but the line's country code is valid; it was
+    /// replaced with `<CC>-ZZ` — the country with an unknown subdivision.
+    RegionUnknownSubdivision,
 }
 
 impl std::fmt::Display for RecoveryKind {
@@ -78,8 +83,10 @@ impl std::fmt::Display for RecoveryKind {
         let name = match self {
             Self::LineDequoted => "line_dequoted",
             Self::RegionUnderscoreSeparator => "region_underscore_separator",
+            Self::RegionWhitespaceSeparator => "region_whitespace_separator",
             Self::RegionCountryPrefixed => "region_country_prefixed",
             Self::RegionDroppedAsCountryDuplicate => "region_dropped_as_country_duplicate",
+            Self::RegionUnknownSubdivision => "region_unknown_subdivision",
         };
         f.write_str(name)
     }
@@ -498,29 +505,41 @@ fn recover_fields(
 /// Try to repair a malformed region against the line's country code.
 ///
 /// Rules (each producing a distinct [`RecoveryKind`]): `_` used for `-`
-/// (`US_CA` → `US-CA`); a bare two-letter subdivision with a present,
-/// valid country is prefixed with it — the manufactured country segment is
-/// folded to canonical uppercase, the subdivision stays as written; a
-/// region equal to the country (directly or after `_` normalisation) is
-/// dropped rather than fabricating the nonexistent `US-US` subdivision.
+/// (`US_CA` → `US-CA`); whitespace used for `-` (`US CA` → `US-CA`) —
+/// both via [`separators_to_dash`]; a bare two-letter subdivision with a
+/// present, valid country is prefixed with it — the manufactured country
+/// segment is folded to canonical uppercase, the subdivision stays as
+/// written; a region equal to the country (directly or after separator
+/// normalisation) is dropped rather than fabricating the nonexistent
+/// `US-US` subdivision. As a last resort, an unfixable region with a
+/// present, valid country becomes `<CC>-ZZ` — the country with an unknown
+/// subdivision — so the line's country information survives instead of
+/// the line being dropped.
 ///
 /// Returns `None` when the region is empty or already valid, or when no
-/// rule applies.
+/// rule applies (which requires the country to be absent or invalid).
 fn repair_region(alpha2: &str, region: &str) -> Option<(String, RecoveryKind)> {
     if region.is_empty() || is_valid_region(region) {
         return None;
     }
     let has_alpha2 = is_valid_alpha2(alpha2);
 
-    // `_` used for `-`: normalise the separator, then re-check.
-    if region.contains('_') {
-        let fixed = region.replace('_', "-");
+    // A mistyped separator (`_` or whitespace): normalise the runs to a
+    // single `-`, then re-check. Underscore wins the classification when
+    // both appear.
+    if region.contains('_') || region.chars().any(char::is_whitespace) {
+        let fixed = separators_to_dash(region);
         if is_valid_region(&fixed) {
             // The normalised value must not be the forbidden `<CC>-<CC>`.
             if has_alpha2 && is_country_duplicate(&fixed, alpha2) {
                 return Some((String::new(), RecoveryKind::RegionDroppedAsCountryDuplicate));
             }
-            return Some((fixed, RecoveryKind::RegionUnderscoreSeparator));
+            let kind = if region.contains('_') {
+                RecoveryKind::RegionUnderscoreSeparator
+            } else {
+                RecoveryKind::RegionWhitespaceSeparator
+            };
+            return Some((fixed, kind));
         }
     }
 
@@ -535,6 +554,15 @@ fn repair_region(alpha2: &str, region: &str) -> Option<(String, RecoveryKind)> {
         ));
     }
 
+    // Last resort: the region is unfixable but the country is known — keep
+    // the country and mark the subdivision unknown (`ZZ`).
+    if has_alpha2 {
+        return Some((
+            format!("{}-ZZ", alpha2.to_ascii_uppercase()),
+            RecoveryKind::RegionUnknownSubdivision,
+        ));
+    }
+
     None
 }
 
@@ -544,6 +572,29 @@ fn is_country_duplicate(region: &str, alpha2: &str) -> bool {
     region
         .split_once('-')
         .is_some_and(|(_cc, sub)| sub.eq_ignore_ascii_case(alpha2))
+}
+
+/// Normalise region separators: `_` and whitespace become `-`, any run of
+/// separator characters (`_`, whitespace, `-`) collapses to a single `-`,
+/// and edge separator runs are dropped — so a sloppy value never lands as
+/// `US--CA` or `US-CA-`. The dash is deferred until a non-separator
+/// arrives, which is what drops the trailing run. Shared by the underscore
+/// and whitespace repairs so the two normalisers cannot drift.
+fn separators_to_dash(region: &str) -> String {
+    let mut out = String::with_capacity(region.len());
+    let mut pending = false;
+    for c in region.chars() {
+        if c == '_' || c.is_whitespace() || c == '-' {
+            pending = true;
+        } else {
+            if pending && !out.is_empty() {
+                out.push('-');
+            }
+            pending = false;
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Parse an RFC 8805 IP-prefix field into a network: a CIDR network when it
@@ -747,8 +798,9 @@ mod tests {
 
     #[test]
     fn bad_region_is_reported() {
-        // GIVEN a valid prefix + alpha2 but a malformed region
-        let report = validate("192.0.2.1,US,NOTAREGION,,\n");
+        // GIVEN a valid prefix but a malformed region with no country to
+        // fall back on (a present country would recover it as `<CC>-ZZ`)
+        let report = validate("192.0.2.1,,NOTAREGION,,\n");
         // THEN the region field is flagged
         assert_eq!(report.invalid_entries, 1);
         assert_eq!(report.failures[0].field, "region");
@@ -810,8 +862,9 @@ mod tests {
     #[test]
     fn unbalanced_quote_is_invalid() {
         // GIVEN a line with an unterminated quote (the csv reader folds the
-        // remainder into the last field rather than erroring)
-        let report = validate("192.0.2.1,US,\"unterminated,,\n");
+        // remainder into the last field rather than erroring) and no
+        // country to fall back on
+        let report = validate("192.0.2.1,,\"unterminated,,\n");
         // THEN the line is still counted invalid and a field is flagged
         assert_eq!(report.invalid_entries, 1);
         assert!(!report.is_geofeed());
@@ -840,9 +893,10 @@ mod tests {
 
     #[test]
     fn region_requires_dash_with_valid_alpha2_prefix() {
-        // GIVEN a valid region and one whose prefix is not alpha2
+        // GIVEN a valid region and one whose prefix is not alpha2 (with no
+        // country, so the `<CC>-ZZ` fallback cannot rescue it)
         let ok = validate("192.0.2.1,US,US-CA,,\n");
-        let bad = validate("192.0.2.1,US,USA-CA,,\n");
+        let bad = validate("192.0.2.1,,USA-CA,,\n");
         // THEN the well-formed region passes and the malformed one fails
         assert_eq!(ok.valid_entries, 1);
         assert_eq!(bad.invalid_entries, 1);
@@ -910,16 +964,16 @@ mod tests {
 
     #[test]
     fn trimming_does_not_excuse_a_malformed_region() {
-        // GIVEN regions whose interior is wrong, which edge-trimming cannot
-        // rescue
-        let space_for_dash = validate("192.0.2.1,US,US CA,,\n");
-        let padded_three_letter = validate("192.0.2.1,US, USA-CA ,,\n");
+        // GIVEN regions whose interior is wrong, which edge-trimming
+        // cannot rescue (and no country, so nothing repairs them)
+        let bad_prefix_seg = validate("192.0.2.1,,USA-CA,,\n");
+        let bad_prefix_ws = validate("192.0.2.1,,USA CA,,\n");
         // THEN both are still rejected — the trim normalises the edges, it
         // does not turn a bad code into a good one
-        assert_eq!(space_for_dash.invalid_entries, 1);
-        assert_eq!(space_for_dash.failures[0].field, "region");
-        assert_eq!(padded_three_letter.invalid_entries, 1);
-        assert_eq!(padded_three_letter.failures[0].field, "region");
+        assert_eq!(bad_prefix_ws.invalid_entries, 1);
+        assert_eq!(bad_prefix_ws.failures[0].field, "region");
+        assert_eq!(bad_prefix_seg.invalid_entries, 1);
+        assert_eq!(bad_prefix_seg.failures[0].field, "region");
     }
 
     // --- recoverable errors -------------------------------------------------
@@ -942,6 +996,148 @@ mod tests {
         );
         assert_eq!(report.recoveries[0].from, "US_CA");
         assert_eq!(report.recoveries[0].to, "US-CA");
+    }
+
+    #[test]
+    fn double_underscore_collapses_to_single_dash() {
+        // GIVEN a `_`-separated region with a doubled separator
+        let report = validate("192.0.2.1,US,US__CA,,\n");
+        // THEN the separator run collapses to one `-` rather than storing
+        // the ugly "US--CA"
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+    }
+
+    #[test]
+    fn region_whitespace_is_recovered_to_dash() {
+        // GIVEN a line whose region uses a space instead of `-`
+        let report = validate("192.0.2.1,US,US CA,,\n");
+        // THEN the line is accepted as a recovered entry with the repaired
+        // region
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.invalid_entries, 0);
+        assert!(report.entries[0].repaired);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionWhitespaceSeparator
+        );
+        assert_eq!(report.recoveries[0].from, "US CA");
+        assert_eq!(report.recoveries[0].to, "US-CA");
+    }
+
+    #[test]
+    fn whitespace_runs_collapse_to_single_dash() {
+        // GIVEN regions with doubled whitespace and whitespace adjacent to
+        // an existing hyphen
+        let double_space = validate("192.0.2.1,US,US  CA,,\n");
+        let space_hyphen = validate("192.0.2.1,US,US -CA,,\n");
+        // THEN every separator run collapses to a single `-`
+        assert_eq!(double_space.entries[0].region, "US-CA");
+        assert_eq!(space_hyphen.entries[0].region, "US-CA");
+        assert_eq!(
+            double_space.recoveries[0].kind,
+            RecoveryKind::RegionWhitespaceSeparator
+        );
+        assert_eq!(
+            space_hyphen.recoveries[0].kind,
+            RecoveryKind::RegionWhitespaceSeparator
+        );
+    }
+
+    #[test]
+    fn unicode_whitespace_region_is_recovered() {
+        // GIVEN a region separated by a non-breaking space (U+00A0)
+        let report = validate("192.0.2.1,US,US\u{a0}CA,,\n");
+        // THEN it normalises like any other whitespace separator
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-CA");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionWhitespaceSeparator
+        );
+    }
+
+    #[test]
+    fn whitespace_region_that_becomes_country_duplicate_is_dropped() {
+        // GIVEN a whitespace-separated region whose subdivision repeats
+        // the country
+        let report = validate("192.0.2.1,US,US US,,\n");
+        // THEN the normalisation must not fabricate "US-US" — the region
+        // is dropped
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionDroppedAsCountryDuplicate
+        );
+    }
+
+    #[test]
+    fn edge_separator_runs_are_trimmed_by_the_collapse() {
+        // GIVEN regions with trailing and leading separator runs
+        let trailing = validate("192.0.2.1,US,US_CA_,,\n");
+        let leading = validate("192.0.2.1,US,_US-CA,,\n");
+        // THEN the edge runs are dropped rather than stored as `US-CA-`
+        // or `-US-CA`
+        assert_eq!(trailing.entries[0].region, "US-CA");
+        assert_eq!(leading.entries[0].region, "US-CA");
+        assert_eq!(
+            trailing.recoveries[0].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+        assert_eq!(
+            leading.recoveries[0].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+    }
+
+    #[test]
+    fn mixed_separators_report_the_underscore_kind() {
+        // GIVEN a region that mistypes the separator with both `_` and a
+        // space
+        let report = validate("192.0.2.1,US,US CA_XB,,\n");
+        // THEN the value is clean and the underscore branch wins the
+        // classification (pinned precedence)
+        assert_eq!(report.entries[0].region, "US-CA-XB");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnderscoreSeparator
+        );
+    }
+
+    #[test]
+    fn separator_only_region_falls_back_to_unknown() {
+        // GIVEN a region that is nothing but separators
+        let report = validate("192.0.2.1,US,__,,\n");
+        // THEN the collapse leaves nothing usable and the last-resort rule
+        // replaces it with the unknown subdivision
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnknownSubdivision
+        );
+    }
+
+    #[test]
+    fn bare_zz_region_is_country_prefixed_not_replaced() {
+        // GIVEN a bare `ZZ` subdivision under a valid country
+        let report = validate("192.0.2.1,US,ZZ,,\n");
+        // THEN it takes the country-prefix repair — same final value,
+        // different warning code
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionCountryPrefixed
+        );
     }
 
     #[test]
@@ -998,6 +1194,83 @@ mod tests {
         assert_eq!(
             report.recoveries[0].kind,
             RecoveryKind::RegionDroppedAsCountryDuplicate
+        );
+    }
+
+    #[test]
+    fn unfixable_region_with_country_becomes_unknown_subdivision() {
+        // GIVEN a region no repair can fix but a valid country
+        let report = validate("192.0.2.1,US,NOTAREGION,,\n");
+        // THEN the line is recovered as the country with an unknown
+        // subdivision instead of being dropped
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.invalid_entries, 0);
+        assert!(report.entries[0].repaired);
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnknownSubdivision
+        );
+        assert_eq!(report.recoveries[0].from, "NOTAREGION");
+        assert_eq!(report.recoveries[0].to, "US-ZZ");
+    }
+
+    #[test]
+    fn unknown_subdivision_folds_the_country_to_uppercase() {
+        // GIVEN a lowercase country with an unfixable region
+        let report = validate("192.0.2.1,us,NOTAREGION,,\n");
+        // THEN the manufactured country segment is folded to canonical
+        // uppercase
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnknownSubdivision
+        );
+    }
+
+    #[test]
+    fn separator_normalisation_that_stays_invalid_falls_back_to_unknown() {
+        // GIVEN a `_`-separated region whose normalised form is still not a
+        // valid region (three-letter prefix), but the country is valid
+        let report = validate("192.0.2.1,US,XXX_YY,,\n");
+        // THEN the underscore repair does not apply and the last-resort
+        // rule replaces the region with US-ZZ
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(
+            report.recoveries[0].kind,
+            RecoveryKind::RegionUnknownSubdivision
+        );
+    }
+
+    #[test]
+    fn unfixable_region_without_country_stays_invalid() {
+        // GIVEN an unfixable region with no country to build `<CC>-ZZ` from
+        let report = validate("192.0.2.1,,NOTAREGION,,\n");
+        // THEN the line is still dropped with the original region failure
+        assert_eq!(report.invalid_entries, 1);
+        assert_eq!(report.recovered_entries, 0);
+        assert_eq!(report.failures[0].field, "region");
+        assert!(report.recoveries.is_empty());
+    }
+
+    #[test]
+    fn dequote_and_unknown_subdivision_repair_compose() {
+        // GIVEN a whole-line-quoted row whose region is unfixable but the
+        // country is valid
+        let report = validate("\"192.0.2.1,US,NOTAREGION,Somewhere,\"\n");
+        // THEN both repairs apply and the line is recovered once
+        assert_eq!(report.valid_entries, 1);
+        assert_eq!(report.recovered_entries, 1);
+        assert_eq!(report.entries[0].region, "US-ZZ");
+        assert_eq!(report.recoveries.len(), 2);
+        assert_eq!(report.recoveries[0].kind, RecoveryKind::LineDequoted);
+        assert_eq!(
+            report.recoveries[1].kind,
+            RecoveryKind::RegionUnknownSubdivision
         );
     }
 

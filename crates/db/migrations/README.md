@@ -528,8 +528,10 @@ codes need no schema change. The set the task pipeline produces:
 | `failures_truncated` | parse | the validator's failure cap was hit |
 | `line_dequoted` | warning | whole-line quote was stripped |
 | `region_underscore_separator` | warning | `US_CA` repaired to `US-CA` |
+| `region_whitespace_separator` | warning | `US CA` repaired to `US-CA` |
 | `region_country_prefixed` | warning | bare `CA` under `US` → `US-CA` |
 | `region_dropped_as_country_duplicate` | warning | region `US` under `US` dropped |
+| `region_unknown_subdivision` | warning | unfixable region under a valid country replaced with `<CC>-ZZ` |
 | `recoveries_truncated` | warning | the validator's recovery cap was hit |
 
 **Rows are replaced per queried address on every check** (see
