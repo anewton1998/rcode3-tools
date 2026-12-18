@@ -551,6 +551,7 @@ async fn run(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
         skipped = total.skipped,
         not_found = total.not_found,
         failed = total.failed,
+        failed_permanent = total.failed_permanent,
         rdap_failed = total.rdap_failed,
         rdap_status_failed = total.rdap_status_failed,
         geofeed_failed = total.geofeed_failed,
@@ -718,6 +719,7 @@ fn stats_detail(
         "skipped": stats.skipped,
         "not_found": stats.not_found,
         "failed": stats.failed,
+        "failed_permanent": stats.failed_permanent,
         // These four keys mirror `FailureStage::Display` + `_failed` (see the
         // module docs); a rename on one side must be applied to the other and
         // to the README table.
@@ -1052,6 +1054,7 @@ mod tests {
             geofeed_failed: 3,
             store_failed: 4,
             failed: 10,
+            failed_permanent: 5,
             ..Default::default()
         };
         let rate = RateLimitSpec {
@@ -1071,6 +1074,8 @@ mod tests {
         assert_eq!(detail["geofeed_failed"], 3);
         assert_eq!(detail["store_failed"], 4);
         assert_eq!(detail["failed"], 10);
+        // AND the permanent subset is reported beside the total
+        assert_eq!(detail["failed_permanent"], 5);
     }
 
     #[test]

@@ -712,6 +712,127 @@ async fn a_404_finishes_the_job_without_storing() {
 }
 
 #[tokio::test]
+async fn a_rejected_rdap_status_fails_the_job_without_retrying() {
+    // GIVEN a mock RDAP server that answers 401 (a permanent refusal:
+    // every retry would get the same answer)
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(
+        401,
+        r#"{"errorCode":401,"title":"Unauthorized"}"#.to_string(),
+    )
+    .await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the failure is counted under the status stage and the permanent
+    // subset, and nothing was stored
+    assert_eq!(stats.queried, 1);
+    assert_eq!(stats.saved, 0);
+    assert_eq!(stage_counts(&stats), (0, 1, 0, 0));
+    assert_eq!(stats.failed_permanent, 1);
+    // AND the job is terminal `failed` after a single pass — no retry ladder
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), None);
+    // AND the persisted error names the refused request
+    let last_error = only_job_last_error(&ctx.db, &apnic)
+        .await
+        .expect("a failed job must record a last_error");
+    let expected_url = format!("http://127.0.0.1:{port}/ip/1.0.0.0");
+    assert!(
+        last_error.contains(&expected_url),
+        "last_error {last_error:?} should name {expected_url}"
+    );
+    // AND the rdap_errors row carries the `rejected` code, keyed to the
+    // delegated block
+    let rows = recorded_rdap_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1, "one rdap error recorded");
+    assert_eq!(rows[0].kind, RdapErrorKind::Status);
+    assert_eq!(
+        rows[0].code, "rejected",
+        "a permanent refusal must be recorded under the rejected code"
+    );
+    // AND the log says it is not retryable, at error level
+    let logged = logs.text();
+    assert!(
+        logged.contains("ERROR") && logged.contains("not retryable"),
+        "the rejection should be an error-level not-retryable line, got: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn an_unparseable_rdap_body_fails_the_job_without_retrying() {
+    // GIVEN a mock RDAP server that answers 200 with a body that is not a
+    // valid RDAP document (a parse failure — permanent: the bytes will not
+    // change between retries)
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap(200, "<html>not rdap</html>".to_string()).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the failure is counted under the query stage and the permanent
+    // subset, and nothing was stored
+    assert_eq!(stage_counts(&stats), (1, 0, 0, 0));
+    assert_eq!(stats.failed_permanent, 1);
+    assert_eq!(stats.saved, 0);
+    // AND the job is terminal `failed` after a single pass — no retry ladder
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), None);
+    // AND the rdap_errors row records the parse failure
+    assert_eq!(stats.rdap_error_rows, 1);
+    let rows = recorded_rdap_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1, "one rdap error recorded");
+    assert_eq!(rows[0].kind, RdapErrorKind::Parse);
+    // AND the log says it is not retryable
+    assert!(
+        logs.text().contains("not retryable"),
+        "the parse failure should be logged as not retryable, got: {}",
+        logs.text()
+    );
+}
+
+#[tokio::test]
 async fn a_server_error_retries_and_records_the_query_url() {
     // GIVEN a mock RDAP server that answers 503 (a transient server failure)
     let ctx = db::testutil::fresh_db().await;
@@ -783,9 +904,10 @@ async fn a_server_error_retries_and_records_the_query_url() {
 
 #[tokio::test]
 async fn a_broken_geofeed_is_attributed_to_the_geofeed_stage() {
-    // GIVEN a mock RDAP host whose answer advertises a geofeed that 404s
+    // GIVEN a mock RDAP host whose answer advertises a geofeed that 503s
+    // (a transient outage — the retryable kind of geofeed failure)
     let ctx = db::testutil::fresh_db().await;
-    let port = spawn_mock_rdap_with_broken_geofeed(404).await;
+    let port = spawn_mock_rdap_with_broken_geofeed(503).await;
     let apnic = topic_for(&Registry::Apnic);
     enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
 
@@ -1425,8 +1547,9 @@ async fn recorded_errors(db: &db::Db, addr: &str) -> Vec<geofeed_errors::Geofeed
 }
 
 #[tokio::test]
-async fn a_broken_geofeed_records_a_fetch_error_row() {
-    // GIVEN a mock RDAP host whose advertised geofeed 404s
+async fn a_gone_geofeed_fails_permanently_and_records_a_fetch_error_row() {
+    // GIVEN a mock RDAP host whose advertised geofeed 404s (the file is
+    // gone — a permanent condition, not a transient outage)
     let ctx = db::testutil::fresh_db().await;
     let port = spawn_mock_rdap_with_broken_geofeed(404).await;
     let apnic = topic_for(&Registry::Apnic);
@@ -1435,6 +1558,7 @@ async fn a_broken_geofeed_records_a_fetch_error_row() {
     let client = mock_rdap_client();
     let store = Arc::new(mock_bootstrap_store(port));
     let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
 
     // WHEN the queue is drained once
     let stats = dequeue_all(
@@ -1449,7 +1573,22 @@ async fn a_broken_geofeed_records_a_fetch_error_row() {
     .await
     .expect("dequeue");
 
-    // THEN the fetch failure is recorded as a fetch-kind error even
+    // THEN the failure is permanent: the job goes terminal `failed` with no
+    // retry consumed, and the permanent counter moved beside the stage total
+    assert_eq!(stats.geofeed_failed, 1);
+    assert_eq!(stats.failed_permanent, 1);
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), None);
+    // AND the log says it is not retryable
+    assert!(
+        logs.text().contains("not retryable"),
+        "the permanent failure should be logged as not retryable, got: {}",
+        logs.text()
+    );
+    // AND the fetch failure is recorded as a fetch-kind error even
     // though no result row was stored
     assert_eq!(stats.saved, 0);
     let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
@@ -1457,7 +1596,7 @@ async fn a_broken_geofeed_records_a_fetch_error_row() {
     let row = &rows[0];
     assert_eq!(row.kind, GeofeedErrorKind::Fetch);
     assert_eq!(row.severity, GeofeedErrorSeverity::Error);
-    assert_eq!(row.code, "http_status");
+    assert_eq!(row.code, "not_found");
     assert_eq!(row.rdap_result_address.to_string(), "1.0.0.0");
     assert_eq!(row.registry, Registry::Apnic);
     // AND the lookup key is the RDAP query network, not the queried
@@ -1474,6 +1613,57 @@ async fn a_broken_geofeed_records_a_fetch_error_row() {
         row.detail
     );
     assert_eq!(stats.geofeed_error_rows, 1);
+}
+
+#[tokio::test]
+async fn a_rejected_geofeed_fails_the_job_without_retrying() {
+    // GIVEN a mock RDAP host whose advertised geofeed answers 403 (a
+    // permanent refusal — the same set the RDAP query applies)
+    let ctx = db::testutil::fresh_db().await;
+    let port = spawn_mock_rdap_with_broken_geofeed(403).await;
+    let apnic = topic_for(&Registry::Apnic);
+    enqueue_apnic_ipv4(&ctx.db, &apnic, "1.0.0.0").await;
+
+    let client = mock_rdap_client();
+    let store = Arc::new(mock_bootstrap_store(port));
+    let geofeed = Arc::new(reqwest::Client::new());
+    let logs = capture_logs();
+
+    // WHEN the queue is drained once
+    let stats = dequeue_all(
+        &ctx.db,
+        &apnic,
+        &client,
+        &store,
+        &geofeed,
+        &live_config(Registry::Apnic),
+        &Shutdown::new(),
+    )
+    .await
+    .expect("dequeue");
+
+    // THEN the failure is permanent: terminal `failed` after a single pass,
+    // counted under the geofeed stage and the permanent subset
+    assert_eq!(stats.geofeed_failed, 1);
+    assert_eq!(stats.failed_permanent, 1);
+    let counts = db::queue::count_by_status(&ctx.db, &apnic)
+        .await
+        .expect("counts");
+    assert_eq!(counts.get(&db::queue::JobStatus::Failed), Some(&1));
+    assert_eq!(counts.get(&db::queue::JobStatus::Pending), None);
+    // AND the fetch error row records the refusal under the `rejected`
+    // code, matching the RDAP status path's vocabulary
+    let rows = recorded_errors(&ctx.db, "1.0.0.5").await;
+    assert_eq!(rows.len(), 1, "one fetch error recorded");
+    assert_eq!(rows[0].kind, GeofeedErrorKind::Fetch);
+    assert_eq!(rows[0].code, "rejected");
+    assert!(rows[0].detail.contains("403"), "detail names the status");
+    // AND the log says it is not retryable
+    assert!(
+        logs.text().contains("not retryable"),
+        "the refusal should be logged as not retryable, got: {}",
+        logs.text()
+    );
 }
 
 #[tokio::test]

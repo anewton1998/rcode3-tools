@@ -341,6 +341,18 @@ link — downloads that geofeed and stores it alongside.
   one bad record. A failure raised before any request was issued (a
   bootstrap error) has no URL to name and logs `url=unknown` beside the
   address.
+- **Permanent failures skip the retry ladder.** A failure whose outcome
+  cannot change between attempts — an RDAP body that will not parse as
+  RDAP, or a permanent HTTP status on either fetch path (404, 401, 403,
+  405, 406, 410) — ends the job immediately: terminal `failed` with
+  `last_error` recorded, no retries consumed, logged at error level as
+  "not retryable". Transient failures (transport glitches, 429/5xx,
+  store errors) still retry with backoff as before. The permanent subset
+  is counted in `failed_permanent` (a subset of `failed`, still tallied
+  under its stage). The permanent status set is shared between the RDAP
+  query and the geofeed fetch (`classify_status` is the single source of
+  truth): a refusal the server will repeat is not worth a ladder on
+  either host.
 - **Failures are attributed to a stage.** Each failure records which
   stage raised it — `rdap` (the request itself), `rdap_status` (an
   answer that is not a storable status), `geofeed` (an advertised feed
@@ -354,12 +366,19 @@ link — downloads that geofeed and stores it alongside.
   hands back any status as an ordinary `Ok` response, so the status is
   classified here: a 404 means the object is permanently absent,
   finishing the job with nothing stored (counted as `not_found`, never
-  retried), while any other non-2xx is a retryable per-item failure. The
+  retried); a 401/403/405/406/410 is a permanent refusal that fails the
+  job without consuming retries (see the permanent-failure note above);
+  any other non-2xx is a retryable per-item failure. The
   classification reads the status of a response the client accepted as
   RDAP; a 404 whose body is *not* valid RDAP JSON (a captive portal, a
-  broken proxy) surfaces instead as a parse failure and is retried —
-  deliberately, since such a body is not a trustworthy "this object is
-  absent" signal. A 404 deletes nothing: a row an earlier successful
+  broken proxy) surfaces instead as a parse failure and is likewise not
+  retried — deliberately, since such a body is not a trustworthy "this
+  object is absent" signal but is equally not one the server will fix on
+  the next attempt. Note the operational consequence: a transient
+  middlebox hijacking RDAP during a drain now fails those rows
+  permanently rather than letting the retry ladder ride the outage out;
+  they are replayable from `last_error` once the middlebox is gone.
+  A 404 deletes nothing: a row an earlier successful
   query left for the same address stays in `rdap_results`, because
   retiring stored results is out of this pipeline's scope.
 - **Serve mode + idle reporting.** With `idle_poll` set, an empty round

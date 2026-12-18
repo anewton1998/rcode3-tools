@@ -37,7 +37,8 @@ use crate::stale;
 const GEOFEED_REL: &str = "geofeed";
 
 /// Errors that abort the whole dequeue run (as opposed to per-item failures,
-/// which are logged, counted and retried).
+/// which are logged, counted and retried — unless they are permanent, in
+/// which case they are not retried).
 #[derive(Debug, Error)]
 pub enum DequeueError {
     /// A queue read/claim/mark operation failed.
@@ -162,6 +163,10 @@ pub struct DequeueStats {
     /// row or its geofeed entries). The network work succeeded; the database
     /// step did not.
     pub store_failed: usize,
+    /// Items whose failure is permanent — the job goes terminal immediately
+    /// instead of consuming the retry ladder. A subset of [`Self::failed`]:
+    /// every permanent failure is also tallied under its stage.
+    pub failed_permanent: usize,
     /// Stale `rdap_results` rows deleted by drain-edge sweeps (see
     /// [`crate::stale`]).
     pub stale_results_deleted: u64,
@@ -222,9 +227,13 @@ impl DequeueStats {
     /// Tally a per-item failure under the stage that produced it.
     ///
     /// [`Self::failed`] stays the total, so existing consumers of it are
-    /// unaffected by the split.
-    fn count_failure(&mut self, stage: FailureStage) {
+    /// unaffected by the split. Permanent failures additionally bump
+    /// [`Self::failed_permanent`] but still count under their stage.
+    fn count_failure(&mut self, stage: FailureStage, permanent: bool) {
         self.failed += 1;
+        if permanent {
+            self.failed_permanent += 1;
+        }
         match stage {
             FailureStage::Rdap => self.rdap_failed += 1,
             FailureStage::RdapStatus => self.rdap_status_failed += 1,
@@ -278,11 +287,16 @@ impl std::ops::AddAssign for DequeueStats {
         self.rdap_status_failed += o.rdap_status_failed;
         self.geofeed_failed += o.geofeed_failed;
         self.store_failed += o.store_failed;
+        self.failed_permanent += o.failed_permanent;
         self.stale_results_deleted += o.stale_results_deleted;
         self.stale_entries_cascaded += o.stale_entries_cascaded;
         self.stale_geofeed_errors_deleted += o.stale_geofeed_errors_deleted;
         self.stale_rdap_errors_deleted += o.stale_rdap_errors_deleted;
         self.stale_sweep_skips += o.stale_sweep_skips;
+        debug_assert!(
+            self.failed_permanent <= self.failed,
+            "the permanent subset must never exceed the failed total"
+        );
     }
 }
 
@@ -624,7 +638,11 @@ pub struct MetricsConfig {
 /// in [`DequeueStats::failed`] and its stage counter, persisted to
 /// `queue_jobs.last_error` (URL included) and retried with backoff. A 404
 /// is not a failure: it ends the job immediately, counted in
-/// [`DequeueStats::not_found`].
+/// [`DequeueStats::not_found`]. A *permanent* failure (an unparseable RDAP
+/// body, a 401/403/405/406/410 status, a 404 on an advertised geofeed)
+/// also ends the job immediately — terminal `failed` with `last_error`
+/// recorded, no retries consumed — counted in
+/// [`DequeueStats::failed_permanent`].
 pub async fn dequeue_all(
     db: &Db,
     topic: &str,
@@ -804,7 +822,36 @@ pub async fn dequeue_all(
                             Err(err) => {
                                 // Attribute the failure to the stage that
                                 // raised it; `failed` stays the total.
-                                stats.count_failure(err.stage);
+                                stats.count_failure(err.stage, err.permanent);
+                                if err.permanent {
+                                    // A permanent failure (a parse error, a
+                                    // gone/forbidden status): retrying can
+                                    // never change the outcome, so go
+                                    // terminal now with `max_attempts = 0`
+                                    // — `attempts >= 0` always holds, so
+                                    // the row lands in `failed` with
+                                    // `last_error` recorded, without
+                                    // consuming the retry ladder. The
+                                    // backoff is irrelevant on a terminal
+                                    // row (`locked_until` is cleared).
+                                    queue::mark_failed(
+                                        db,
+                                        job.id,
+                                        0,
+                                        config.retry_backoff,
+                                        &err.to_string(),
+                                    )
+                                    .await?;
+                                    tracing::error!(
+                                        %registry,
+                                        %addr,
+                                        stage = %err.stage,
+                                        url = %err.url_field(),
+                                        error = %err.source,
+                                        "item failed permanently: not retryable"
+                                    );
+                                    continue;
+                                }
                                 // `ItemFailure`'s Display leads with the URL, so
                                 // `last_error` names the request too.
                                 let outcome = queue::mark_failed(
@@ -1221,8 +1268,13 @@ enum StatusOutcome {
     /// 404 — the object does not exist. Permanent: finish the job, store
     /// nothing, consume no retry.
     NotFound,
-    /// Anything else (3xx, non-404 4xx, 5xx) — assume the server may answer
-    /// correctly later, so the item should be retried rather than stored.
+    /// A permanent refusal (401, 403, 405, 406, 410) — the server will give
+    /// the same answer to every retry, so the job goes terminal rather than
+    /// burning the retry ladder.
+    Rejected,
+    /// Anything else (3xx, 400, 421, 429, 5xx, …) — assume the server may
+    /// answer correctly later, so the item should be retried rather than
+    /// stored.
     Retryable,
 }
 
@@ -1231,8 +1283,24 @@ fn classify_status(status: u16) -> StatusOutcome {
     match status {
         200..=299 => StatusOutcome::Found,
         404 => StatusOutcome::NotFound,
+        401 | 403 | 405 | 406 | 410 => StatusOutcome::Rejected,
         _ => StatusOutcome::Retryable,
     }
+}
+
+/// Whether a geofeed HTTP status makes the feed permanently unreachable.
+///
+/// The same permanent set the RDAP query applies: a 404 (the advertised
+/// file is gone) or a permanent refusal (401, 403, 405, 406, 410 — the
+/// host will answer every retry the same way). Every other non-2xx (a 5xx
+/// outage, a redirect loop, a rate-limit refusal) may clear, so it stays
+/// retryable. Delegates to [`classify_status`] so the permanent set has one
+/// source of truth across both fetch paths.
+fn geofeed_status_permanent(status: u16) -> bool {
+    matches!(
+        classify_status(status),
+        StatusOutcome::NotFound | StatusOutcome::Rejected
+    )
 }
 
 /// Recover the RDAP request URL a client error was raised against.
@@ -1295,6 +1363,10 @@ struct ItemFailure {
     stage: FailureStage,
     /// The RDAP query URL, if the failure has one.
     url: Option<String>,
+    /// Whether retrying is pointless — the failure is permanent (a parse
+    /// error, a gone/forbidden status), so the job goes terminal instead of
+    /// consuming the retry ladder.
+    permanent: bool,
     /// What went wrong.
     source: Box<dyn std::error::Error + Send + Sync>,
 }
@@ -1320,8 +1392,9 @@ impl std::error::Error for DetailedFailure {
 }
 
 impl ItemFailure {
-    /// Wrap an error raised at `stage`, with the query URL already known (a
-    /// non-2xx status, a geofeed download, a result-store write).
+    /// Wrap a retryable error raised at `stage`, with the query URL already
+    /// known (a transient non-2xx status, a geofeed download, a
+    /// result-store write).
     fn at<E>(stage: FailureStage, url: impl Into<String>, err: E) -> Self
     where
         E: Into<Box<dyn std::error::Error + Send + Sync>>,
@@ -1329,6 +1402,21 @@ impl ItemFailure {
         Self {
             stage,
             url: Some(url.into()),
+            permanent: false,
+            source: err.into(),
+        }
+    }
+
+    /// Wrap a **permanent** error raised at `stage`: retrying cannot change
+    /// the outcome, so the caller finishes the job immediately.
+    fn permanent_at<E>(stage: FailureStage, url: impl Into<String>, err: E) -> Self
+    where
+        E: Into<Box<dyn std::error::Error + Send + Sync>>,
+    {
+        Self {
+            stage,
+            url: Some(url.into()),
+            permanent: true,
             source: err.into(),
         }
     }
@@ -1336,6 +1424,11 @@ impl ItemFailure {
     /// Wrap an RDAP client error, recovering the request URL from whichever
     /// variant (if any) carries it. Always a [`FailureStage::Rdap`] failure:
     /// this is the only constructor used at the query call itself.
+    ///
+    /// A failure whose body came back but could not be understood as RDAP
+    /// (a `Parse` classification) is permanent — the server's bytes will not
+    /// change between retries. Transport and bootstrap failures stay
+    /// retryable.
     fn from_client_error(err: RdapClientError) -> Self {
         // `ParsingError`'s `Display` is the fixed string "Error parsing
         // response" and it does not expose the boxed info as a source, so the
@@ -1343,6 +1436,7 @@ impl ItemFailure {
         // `last_error`. Substitute a message built from the inner error for
         // that one variant; every other variant renders usefully by itself.
         let url = url_from_client_error(&err);
+        let permanent = matches!(classify_client_error(&err).0, RdapErrorKind::Parse);
         let message = match &err {
             RdapClientError::ParsingError(info) => {
                 Some(format!("rdap response parse failed: {}", info.error))
@@ -1359,6 +1453,7 @@ impl ItemFailure {
         Self {
             stage: FailureStage::Rdap,
             url,
+            permanent,
             source,
         }
     }
@@ -1488,6 +1583,29 @@ async fn process_item(
             .await;
             return Ok(ItemOutcome::NotFound { url });
         }
+        StatusOutcome::Rejected => {
+            // A permanent refusal (401/403/405/406/410): the server will
+            // answer every retry the same way, so fail the job now rather
+            // than burning the retry ladder.
+            let detail = format!("rdap http status {}", response.http_data.status_code);
+            record_rdap_failure(
+                stats,
+                db,
+                addr,
+                registry,
+                job_id,
+                delegated,
+                RdapErrorKind::Status,
+                "rejected",
+                &detail,
+            )
+            .await;
+            return Err(ItemFailure::permanent_at(
+                FailureStage::RdapStatus,
+                url,
+                detail,
+            ));
+        }
         StatusOutcome::Retryable => {
             let detail = format!("rdap http status {}", response.http_data.status_code);
             record_rdap_failure(
@@ -1541,25 +1659,31 @@ async fn process_item(
                 return Err(ItemFailure::at(FailureStage::Geofeed, &url, err));
             }
         };
-        // A non-success status means we could not fetch the feed at all (a 404,
-        // a 5xx outage, a redirect loop, …). That is a transient fetch failure,
-        // not a format verdict, so surface it as an error and let the job retry
-        // rather than mis-classifying a broken host as a permanently-bad feed.
+        // A non-success status means we could not fetch the feed at all.
+        // The permanent set (404, 401/403/405/406/410) fails the job
+        // without consuming the ladder; any other non-2xx (a 5xx outage,
+        // a redirect loop, …) may clear, so it stays a transient fetch
+        // failure the job retries.
         if !resp.status().is_success() {
-            let detail = format!("geofeed {href}: HTTP {}", resp.status());
-            record_fetch_failure(
-                stats,
-                db,
-                addr,
-                registry,
-                job_id,
-                qnet,
-                href,
-                "http_status",
-                &detail,
-            )
-            .await;
-            return Err(ItemFailure::at(FailureStage::Geofeed, url, detail));
+            let status = resp.status().as_u16();
+            let permanent = geofeed_status_permanent(status);
+            // Same code vocabulary the RDAP status path uses: a gone feed is
+            // `not_found`, a permanent refusal is `rejected`, anything
+            // else is a transient `http_status`.
+            let code = match classify_status(status) {
+                StatusOutcome::NotFound => "not_found",
+                StatusOutcome::Rejected => "rejected",
+                _ => "http_status",
+            };
+            let detail = format!("geofeed {href}: HTTP {status}");
+            record_fetch_failure(stats, db, addr, registry, job_id, qnet, href, code, &detail)
+                .await;
+            let failure = if permanent {
+                ItemFailure::permanent_at(FailureStage::Geofeed, url, detail)
+            } else {
+                ItemFailure::at(FailureStage::Geofeed, url, detail)
+            };
+            return Err(failure);
         }
         let bytes = match resp.bytes().await {
             Ok(bytes) => bytes,
@@ -2425,20 +2549,50 @@ mod tests {
     }
 
     #[test]
-    fn classify_status_splits_storable_absent_and_retryable() {
+    fn classify_status_splits_storable_absent_rejected_and_retryable() {
         // GIVEN the status codes an RDAP server may answer with
         // WHEN each is classified
-        // THEN 2xx is storable, 404 is permanently absent, everything else
-        // is a transient server failure (never stored as if it were good)
+        // THEN 2xx is storable, 404 is permanently absent, the auth/method
+        // refusals are permanently rejected, and everything else is a
+        // transient server failure (never stored as if it were good)
         assert_eq!(classify_status(200), StatusOutcome::Found);
         assert_eq!(classify_status(204), StatusOutcome::Found);
         assert_eq!(classify_status(299), StatusOutcome::Found);
         assert_eq!(classify_status(404), StatusOutcome::NotFound);
-        for status in [100, 301, 302, 400, 403, 422, 429, 500, 502, 503] {
+        for status in [401, 403, 405, 406, 410] {
+            assert_eq!(
+                classify_status(status),
+                StatusOutcome::Rejected,
+                "{status} is a permanent refusal and must not consume retries"
+            );
+        }
+        for status in [100, 301, 302, 400, 421, 422, 429, 500, 502, 503] {
             assert_eq!(
                 classify_status(status),
                 StatusOutcome::Retryable,
                 "{status} must not be treated as a success"
+            );
+        }
+    }
+
+    #[test]
+    fn a_gone_or_rejected_geofeed_is_permanently_unreachable() {
+        // GIVEN the statuses a geofeed host may answer with
+        // WHEN checked for permanence
+        // THEN the same permanent set the RDAP query applies (404 and the
+        // auth/method refusals); everything else may clear and stays
+        // retryable
+        assert!(geofeed_status_permanent(404));
+        for status in [401, 403, 405, 406, 410] {
+            assert!(
+                geofeed_status_permanent(status),
+                "{status} is a permanent refusal and must not consume retries"
+            );
+        }
+        for status in [400, 421, 429, 500, 502, 503] {
+            assert!(
+                !geofeed_status_permanent(status),
+                "{status} may clear, so the geofeed fetch must stay retryable"
             );
         }
     }
@@ -2675,6 +2829,61 @@ mod tests {
     }
 
     #[test]
+    fn a_parse_failure_is_permanent_but_a_transport_failure_is_not() {
+        // GIVEN a body that came back but is not a valid RDAP document
+        let unparseable = RdapClientError::Response(RdapResponseError::UnknownRdapResponse);
+        // WHEN wrapped for the failure path
+        // THEN it is permanent: the server's bytes will not change between
+        // retries, so the job must not burn the ladder on it
+        assert!(ItemFailure::from_client_error(unparseable).permanent);
+
+        // GIVEN the other parse-shaped variants
+        let serde_err = || {
+            serde_json::from_str::<serde_json::Value>("{ not json")
+                .expect_err("fixture must not parse as JSON")
+        };
+        // THEN each is permanent too
+        for err in [
+            RdapClientError::Json(serde_err()),
+            RdapClientError::Response(RdapResponseError::SerdeJson(serde_err())),
+            RdapClientError::Response(RdapResponseError::WrongJsonType("x".to_string())),
+            RdapClientError::Response(RdapResponseError::AddrParse(
+                "nope".parse::<std::net::IpAddr>().unwrap_err(),
+            )),
+            RdapClientError::Response(RdapResponseError::CidrParse(
+                "nope".parse::<cidr::IpCidr>().unwrap_err(),
+            )),
+            RdapClientError::Response(RdapResponseError::InvalidNetworkType),
+        ] {
+            assert!(
+                ItemFailure::from_client_error(err).permanent,
+                "a Parse-classified client error must be permanent"
+            );
+        }
+
+        // GIVEN a bootstrap miss and a transport failure
+        // THEN neither is permanent: both may clear on a later attempt
+        assert!(!ItemFailure::from_client_error(RdapClientError::BootstrapUnavailable).permanent);
+        assert!(
+            !ItemFailure::from_client_error(RdapClientError::IoError(std::io::Error::other(
+                "connection reset"
+            )))
+            .permanent
+        );
+    }
+
+    #[test]
+    fn the_permanent_constructor_marks_the_failure_and_at_does_not() {
+        // GIVEN a failure built through each constructor
+        // WHEN the permanence flag is read
+        // THEN `permanent_at` sets it and `at` leaves the failure retryable
+        assert!(
+            ItemFailure::permanent_at(FailureStage::Geofeed, "https://h/geo.csv", "gone").permanent
+        );
+        assert!(!ItemFailure::at(FailureStage::Geofeed, "https://h/geo.csv", "timeout").permanent);
+    }
+
+    #[test]
     fn not_found_and_failed_counters_fold_across_worker_stats() {
         // GIVEN two per-registry workers, one of which saw three 404s and a
         // failure, the other four 404s and two failures
@@ -2708,10 +2917,10 @@ mod tests {
 
     #[test]
     fn count_failure_routes_each_stage_to_its_own_counter() {
-        // GIVEN a fresh set of stats and one failure tallied under a stage
+        // GIVEN a fresh set of stats and one retryable failure tallied under a stage
         let tally = |stage: FailureStage| {
             let mut s = DequeueStats::default();
-            s.count_failure(stage);
+            s.count_failure(stage, false);
             s
         };
         // WHEN each stage is tallied in turn
@@ -2721,7 +2930,7 @@ mod tests {
         assert_eq!(stage_counts(&tally(FailureStage::RdapStatus)), (0, 1, 0, 0));
         assert_eq!(stage_counts(&tally(FailureStage::Geofeed)), (0, 0, 1, 0));
         assert_eq!(stage_counts(&tally(FailureStage::Store)), (0, 0, 0, 1));
-        // AND the total tracks every one of them
+        // AND the total tracks every one of them, with nothing marked permanent
         for stage in [
             FailureStage::Rdap,
             FailureStage::RdapStatus,
@@ -2729,49 +2938,88 @@ mod tests {
             FailureStage::Store,
         ] {
             assert_eq!(tally(stage).failed, 1, "{stage} must still count as failed");
+            assert_eq!(
+                tally(stage).failed_permanent,
+                0,
+                "{stage} retryable failure must not count as permanent"
+            );
+        }
+    }
+
+    #[test]
+    fn a_permanent_failure_bumps_its_stage_and_the_permanent_counter() {
+        // GIVEN a permanent failure at each stage
+        let tally = |stage: FailureStage| {
+            let mut s = DequeueStats::default();
+            s.count_failure(stage, true);
+            s
+        };
+        // WHEN tallied
+        // THEN it lands in the stage counter (permanent is a subset of failed,
+        // not a replacement for the stage attribution)
+        assert_eq!(stage_counts(&tally(FailureStage::Rdap)), (1, 0, 0, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::RdapStatus)), (0, 1, 0, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::Geofeed)), (0, 0, 1, 0));
+        assert_eq!(stage_counts(&tally(FailureStage::Store)), (0, 0, 0, 1));
+        for stage in [
+            FailureStage::Rdap,
+            FailureStage::RdapStatus,
+            FailureStage::Geofeed,
+            FailureStage::Store,
+        ] {
+            let s = tally(stage);
+            assert_eq!(s.failed, 1, "{stage} permanent failure still failed");
+            assert_eq!(
+                s.failed_permanent, 1,
+                "{stage} permanent failure must count as permanent"
+            );
         }
     }
 
     #[test]
     fn stage_counters_always_sum_to_the_failed_total() {
-        // GIVEN a run that failed at every stage, several times over
+        // GIVEN a run that failed at every stage, several times over, some
+        // permanently and some transiently
         let mut s = DequeueStats::default();
-        for stage in [
-            FailureStage::Rdap,
-            FailureStage::Rdap,
-            FailureStage::RdapStatus,
-            FailureStage::Geofeed,
-            FailureStage::Geofeed,
-            FailureStage::Geofeed,
-            FailureStage::Store,
+        for (stage, permanent) in [
+            (FailureStage::Rdap, true),
+            (FailureStage::Rdap, false),
+            (FailureStage::RdapStatus, true),
+            (FailureStage::Geofeed, false),
+            (FailureStage::Geofeed, true),
+            (FailureStage::Geofeed, false),
+            (FailureStage::Store, false),
         ] {
-            s.count_failure(stage);
+            s.count_failure(stage, permanent);
         }
         // THEN the split is as expected and `failed` is exactly their sum, so a
         // consumer reading only `failed` sees nothing missed by the split
         assert_eq!(stage_counts(&s), (2, 1, 3, 1));
         assert_eq!(s.failed, s.stage_total());
         assert_eq!(s.failed, 7);
+        // AND the permanent subset counts exactly the permanent tallies
+        assert_eq!(s.failed_permanent, 3);
     }
 
     #[test]
     fn stage_counters_fold_across_worker_stats() {
-        // GIVEN two workers that failed at different stages
+        // GIVEN two workers that failed at different stages, some permanently
         let mut a = DequeueStats::default();
-        a.count_failure(FailureStage::Rdap);
-        a.count_failure(FailureStage::Rdap);
-        a.count_failure(FailureStage::Geofeed);
+        a.count_failure(FailureStage::Rdap, true);
+        a.count_failure(FailureStage::Rdap, false);
+        a.count_failure(FailureStage::Geofeed, false);
         let mut b = DequeueStats::default();
-        b.count_failure(FailureStage::RdapStatus);
-        b.count_failure(FailureStage::Store);
-        b.count_failure(FailureStage::Store);
-        b.count_failure(FailureStage::Store);
+        b.count_failure(FailureStage::RdapStatus, true);
+        b.count_failure(FailureStage::Store, false);
+        b.count_failure(FailureStage::Store, false);
+        b.count_failure(FailureStage::Store, true);
         // WHEN the workers are aggregated
         a += b;
-        // THEN every stage counter is carried (guards a missed AddAssign arm)
-        // and the total still equals their sum
+        // THEN every stage counter and the permanent subset is carried (guards
+        // a missed AddAssign arm) and the total still equals the stage sum
         assert_eq!(stage_counts(&a), (2, 1, 1, 3));
         assert_eq!(a.failed, 7);
+        assert_eq!(a.failed_permanent, 3);
     }
 
     #[test]
