@@ -1,0 +1,22 @@
+[package]
+name = "my-ip"
+version.workspace = true
+edition.workspace = true
+
+# Reports the caller's source IP address: the leftmost usable `X-Forwarded-For`
+# entry when present, the TCP socket peer otherwise. No database, no assets.
+
+[dependencies]
+axum.workspace = true
+dotenvy.workspace = true
+serde = { version = "1", features = ["derive"] }
+tokio.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+# Integration tests drive the router with one-shot requests.
+http-body-util = "0.1"
+serde_json.workspace = true
+tower = { version = "0.5", features = ["util"] }

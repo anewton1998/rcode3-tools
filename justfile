@@ -74,6 +74,10 @@ run-geofeeds:
 run-tools:
     HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p rcode3-tools
 
+# Run the my-ip server (reports the caller's source IP at /api/ip).
+run-my-ip:
+    HOST={{host}} PORT={{port}} BASE_PATH={{base}} cargo run -p my-ip
+
 # ---- postgres recipes ----------------------------------------------------
 
 # Start the local Postgres container (detached), recreating it if absent.

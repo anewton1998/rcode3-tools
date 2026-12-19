@@ -1,3 +1,5 @@
+use std::net::SocketAddr;
+
 /// Mount base shared by the RDAP Explorer and the PSL Extractor's inline
 /// RDAP links, so the two can never drift apart.
 const RDAP_EXPLORER_BASE: &str = "/rdap-explorer";
@@ -77,7 +79,8 @@ async fn main() {
             shared_db,
             RDAP_EXPLORER_BASE,
             export_dir,
-        ));
+        ))
+        .merge(my_ip::router("/my-ip"));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await
@@ -85,7 +88,15 @@ async fn main() {
     tracing::info!(
         %host,
         port,
-        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer, asn-ip-mapper at /asn-ip-mapper and geofeeds at /geofeeds)"
+        "listening (home at /, rdap-explorer at /rdap-explorer, dns-explorer at /dns-explorer, psl-explorer at /psl-explorer, asn-ip-mapper at /asn-ip-mapper, geofeeds at /geofeeds and my-ip at /my-ip)"
     );
-    axum::serve(listener, app).await.unwrap();
+
+    // Connect info backs my-ip's socket fallback for requests that arrive
+    // without an `X-Forwarded-For` header.
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await
+    .unwrap();
 }

@@ -26,6 +26,7 @@ members = [
     "apps/geofeeds",
     "apps/rcode3-tools",
     "apps/rcode3-gateway",
+    "apps/my-ip",
 ]
 resolver = "2"
 
