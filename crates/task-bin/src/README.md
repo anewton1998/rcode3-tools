@@ -56,6 +56,16 @@ the library modules, no `Cargo.toml` churn.
   half-written day. An empty contained set writes nothing (an empty file is
   not a geofeed). Runs daily after `geofeed-purge` so the export reflects
   the day's reconciled data. See [`#geofeed-export`](#geofeed-export).
+- **`geofeed-query`** — one-shot: takes one or more IP prefixes, queries
+  RDAP (IANA-bootstrapped), and when the response advertises an RFC 9877
+  geofeed, fetches, validates and stores it through the exact same
+  per-item core `nro-dequeue` uses ([`process_ip`](nro_dequeue.rs)),
+  bypassing the durable queue — the stored rows carry no `job_id`. The
+  registry is inferred from the bootstrap-resolved RDAP host (override
+  with `--registry`). Prints a per-prefix report (stored / 404 / failed,
+  geofeed href, entry rows, signature) and exits non-zero if any prefix
+  failed. No heartbeats, no stale sweep, no hourly metrics: it is a
+  single lookup, not a drain episode.
 - **`nro-dequeue`** — one process, one worker per RIR (all five by
   default, or the `--registry` subset). Each worker drains its own
   registry-scoped topic with its own per-host token bucket and heartbeats
@@ -281,6 +291,18 @@ delegation record, issues an RDAP query through `icann-rdap-client`
 (resolved via the IANA bootstrap), UPSERTs the JSON response into
 `db::results`, and — when the response advertises an RFC 9877 *geofeed*
 link — downloads that geofeed and stores it alongside.
+
+The per-item processing lives in `nro_dequeue::process_ip`, which is
+queue-agnostic: it takes the address, registry, delegated range and a
+`job_id: Option<i64>`. `nro-dequeue` passes the claimed job's id and the
+delegated range parsed from the NRO record; one-shot callers
+(`geofeed-query`) pass `None` and the range of the prefix they were
+given, so the stored rows carry no queue provenance and the error rows
+are keyed to the queried prefix rather than the registry's delegation
+record. Entry claim classification is unaffected either way (it uses the
+query network from the RDAP response), and the query, geofeed
+validation, signature capture and error recording stay one shared code
+path.
 
 - **DB-backed, at-least-once.** Work is claimed with
   `queue::claim_one_per_partition`, which takes a lease and uses

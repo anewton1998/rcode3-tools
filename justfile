@@ -184,6 +184,12 @@ geofeed-purge-dry *ARGS:
 geofeed-export *ARGS:
     DATABASE_URL={{db_url}} GEOFEED_EXPORT_DIR={{geofeed_export_dir}} cargo run -q -p task-bin --bin geofeed-export -- {{ARGS}}
 
+# One-shot: query RDAP for one or more IP prefixes and process any advertised geofeed
+# (same pipeline as the dequeue, but bypasses the queue). Registry is inferred from the
+# RDAP host unless --registry is given. e.g. `just geofeed-query 1.0.0.0/24`
+geofeed-query *ARGS:
+    DATABASE_URL={{db_url}} cargo run -q -p task-bin --bin geofeed-query -- {{ARGS}}
+
 # ---- quality gates -------------------------------------------------------
 
 # Build the whole workspace.

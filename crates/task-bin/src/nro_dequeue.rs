@@ -190,7 +190,7 @@ pub struct DequeueStats {
 /// tell "the RIR's RDAP is down" from "one geofeed host refuses connections"
 /// instead of lumping both into [`DequeueStats::failed`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FailureStage {
+pub enum FailureStage {
     /// The RDAP request itself: bootstrap, transport, an unparseable body, or
     /// a body that is not a valid RDAP document.
     Rdap,
@@ -231,7 +231,11 @@ impl DequeueStats {
     /// [`Self::failed`] stays the total, so existing consumers of it are
     /// unaffected by the split. Permanent failures additionally bump
     /// [`Self::failed_permanent`] but still count under their stage.
-    fn count_failure(&mut self, stage: FailureStage, permanent: bool) {
+    ///
+    /// Public so non-queue callers driving [`process_ip`] directly (e.g.
+    /// `geofeed-query`) can attribute their failures the same way
+    /// `dequeue_all` does — `process_ip` itself never touches `failed`.
+    pub fn count_failure(&mut self, stage: FailureStage, permanent: bool) {
         self.failed += 1;
         if permanent {
             self.failed_permanent += 1;
@@ -466,6 +470,30 @@ fn host_of(url: &str) -> &str {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default()
+}
+
+/// Infer the [`Registry`] that serves a given RDAP host.
+///
+/// The registry name maps 1:1 to the RIR's RDAP host in practice
+/// (`rdap.arin.net` → ARIN, `rdap.ripe.net` → RIPE NCC, …). Matching is
+/// per DNS label (an exact label equal to the RIR token), not a substring,
+/// so an incidental `arin`/`ripe` inside a longer label
+/// (`calarin.example.net`, `ripened-host.example`) never misresolves.
+/// Returns `None` for a host that names no RIR (a mirror, a proxy, a test
+/// server), letting the caller fall back to an explicit override.
+pub fn registry_from_host(host: &str) -> Option<Registry> {
+    let host = host.to_ascii_lowercase();
+    [
+        ("arin", Registry::Arin),
+        ("ripe", Registry::Ripencc),
+        ("ripencc", Registry::Ripencc),
+        ("apnic", Registry::Apnic),
+        ("lacnic", Registry::Lacnic),
+        ("afrinic", Registry::Afrinic),
+    ]
+    .into_iter()
+    .find(|(token, _)| host.split('.').any(|label| label == *token))
+    .map(|(_, registry)| registry)
 }
 
 /// Errors from building a [`HostRateLimiter`] with an impossible rate/burst
@@ -791,12 +819,12 @@ pub async fn dequeue_all(
                         // RDAP-query failure can be keyed to the whole
                         // network rather than just the queried start address.
                         let delegated = delegated_range(&job.payload);
-                        match process_item(
+                        match process_ip(
                             db,
-                            job.id,
                             addr,
                             registry,
                             delegated,
+                            Some(job.id),
                             client,
                             store,
                             geofeed_client,
@@ -812,7 +840,7 @@ pub async fn dequeue_all(
                                 // still worth logging, because "the RIR says
                                 // this delegation has no RDAP object" is exactly
                                 // the kind of thing an operator audits. The
-                                // counter itself is tallied in `process_item`,
+                                // counter itself is tallied in `process_ip`,
                                 // beside the classification that produced it.
                                 tracing::warn!(
                                     %registry,
@@ -1360,16 +1388,16 @@ fn classify_client_error(err: &RdapClientError) -> (RdapErrorKind, &'static str)
 /// both the worker's log line and the `queue_jobs.last_error` column name the
 /// exact request that failed and can be replayed by hand.
 #[derive(Debug)]
-struct ItemFailure {
+pub struct ItemFailure {
     /// Which pipeline stage raised this, so the stats can attribute the failure
     /// and the log line can say where the pipeline stopped.
-    stage: FailureStage,
+    pub stage: FailureStage,
     /// The RDAP query URL, if the failure has one.
-    url: Option<String>,
+    pub url: Option<String>,
     /// Whether retrying is pointless — the failure is permanent (a parse
     /// error, a gone/forbidden status), so the job goes terminal instead of
     /// consuming the retry ladder.
-    permanent: bool,
+    pub permanent: bool,
     /// What went wrong.
     source: Box<dyn std::error::Error + Send + Sync>,
 }
@@ -1486,9 +1514,9 @@ impl std::error::Error for ItemFailure {
     }
 }
 
-/// What [`process_item`] did with one queued IP record.
+/// What [`process_ip`] did with one IP record.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum ItemOutcome {
+pub enum ItemOutcome {
     /// The RDAP response (and any geofeed) was stored.
     Stored,
     /// RDAP answered 404: the record is permanently absent, so nothing was
@@ -1501,17 +1529,22 @@ enum ItemOutcome {
 
 /// Query RDAP for one IP record, store the response, and fetch any geofeed.
 ///
+/// The queue-agnostic per-item core: `nro-dequeue` calls it with the claimed
+/// job's id, and one-shot callers (e.g. `geofeed-query`) pass `None` so the
+/// stored rows carry no queue provenance. Every store and error-recording path
+/// already keys the job id as optional.
+///
 /// The RDAP query URL is recovered as soon as the client can name it and is
 /// carried on every failure out of this function, so the caller can log and
 /// persist it. A 404 is reported as [`ItemOutcome::NotFound`] rather than an
 /// error: the object is permanently absent, so retrying would never help.
 #[allow(clippy::too_many_arguments)]
-async fn process_item(
+pub async fn process_ip(
     db: &Db,
-    job_id: i64,
     addr: IpAddr,
     registry: Registry,
     delegated: Option<(IpAddr, IpAddr)>,
+    job_id: Option<i64>,
     client: &RdapClient,
     store: &MemoryBootstrapStore,
     geofeed_client: &reqwest::Client,
@@ -1829,7 +1862,7 @@ async fn process_item(
             &mut tx,
             addr,
             registry,
-            Some(job_id),
+            job_id,
             Some(&url),
             &json,
             href.as_deref(),
@@ -1840,7 +1873,7 @@ async fn process_item(
         .await?;
         let outcome = geofeed::replace_entries(&mut tx, addr, &entries).await?;
         let error_rows =
-            geofeed_errors::replace_errors_tx(&mut tx, addr, registry, Some(job_id), qnet, &errors)
+            geofeed_errors::replace_errors_tx(&mut tx, addr, registry, job_id, qnet, &errors)
                 .await?;
         tx.commit().await?;
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>((outcome, error_rows))
@@ -2065,7 +2098,7 @@ async fn record_fetch_failure(
     db: &Db,
     addr: IpAddr,
     registry: Registry,
-    job_id: i64,
+    job_id: Option<i64>,
     qnet: Option<(IpAddr, IpAddr)>,
     href: &str,
     code: &str,
@@ -2081,7 +2114,7 @@ async fn record_fetch_failure(
         value: None,
         detail: detail.to_string(),
     }];
-    match geofeed_errors::replace_errors(db, addr, registry, Some(job_id), qnet, &errors).await {
+    match geofeed_errors::replace_errors(db, addr, registry, job_id, qnet, &errors).await {
         Ok(n) => stats.geofeed_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
         Err(err) => {
             tracing::warn!(%addr, %href, %err, "failed to record geofeed fetch error");
@@ -2108,7 +2141,7 @@ async fn record_rdap_failure(
     db: &Db,
     addr: IpAddr,
     registry: Registry,
-    job_id: i64,
+    job_id: Option<i64>,
     delegated: Option<(IpAddr, IpAddr)>,
     kind: RdapErrorKind,
     code: &str,
@@ -2120,7 +2153,7 @@ async fn record_rdap_failure(
         code: code.to_string(),
         detail: detail.to_string(),
     }];
-    match rdap_errors::replace_errors(db, addr, registry, Some(job_id), delegated, &errors).await {
+    match rdap_errors::replace_errors(db, addr, registry, job_id, delegated, &errors).await {
         Ok(n) => stats.rdap_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
         Err(err) => {
             tracing::warn!(%addr, %err, "failed to record rdap query error");
@@ -2144,10 +2177,10 @@ async fn clear_rdap_errors(
     db: &Db,
     addr: IpAddr,
     registry: Registry,
-    job_id: i64,
+    job_id: Option<i64>,
     delegated: Option<(IpAddr, IpAddr)>,
 ) {
-    match rdap_errors::replace_errors(db, addr, registry, Some(job_id), delegated, &[]).await {
+    match rdap_errors::replace_errors(db, addr, registry, job_id, delegated, &[]).await {
         Ok(n) => stats.rdap_error_rows += usize::try_from(n).unwrap_or(usize::MAX),
         Err(err) => {
             tracing::warn!(%addr, %err, "failed to clear rdap query errors");
@@ -2235,6 +2268,52 @@ mod tests {
         );
         assert_eq!(host_of("example.com/a/b"), "example.com");
         assert_eq!(host_of("https://h.example/p?x=1#f"), "h.example");
+    }
+
+    #[test]
+    fn registry_from_host_maps_each_rir_rdap_host() {
+        // GIVEN the real RDAP hosts of the five RIRs (with and without the
+        // `rdap.` prefix, upper-case tolerated)
+        // WHEN each is mapped
+        // THEN it resolves to the serving registry
+        assert_eq!(registry_from_host("rdap.arin.net"), Some(Registry::Arin));
+        assert_eq!(registry_from_host("rdap.ripe.net"), Some(Registry::Ripencc));
+        assert_eq!(registry_from_host("rdap.apnic.net"), Some(Registry::Apnic));
+        assert_eq!(
+            registry_from_host("rdap.lacnic.net"),
+            Some(Registry::Lacnic)
+        );
+        assert_eq!(
+            registry_from_host("rdap.afrinic.net"),
+            Some(Registry::Afrinic)
+        );
+        assert_eq!(registry_from_host("RDAP.ARIN.NET"), Some(Registry::Arin));
+    }
+
+    #[test]
+    fn registry_from_host_is_none_for_a_host_naming_no_rir() {
+        // GIVEN a mirror/proxy/test host with no RIR token
+        // WHEN mapped
+        // THEN nothing can be inferred (the caller must pass --registry)
+        assert_eq!(registry_from_host("rdap.example.org"), None);
+        assert_eq!(registry_from_host("127.0.0.1"), None);
+        assert_eq!(registry_from_host(""), None);
+    }
+
+    #[test]
+    fn registry_from_host_does_not_match_rir_tokens_inside_longer_labels() {
+        // GIVEN hosts that merely *contain* an RIR token inside a longer label
+        // WHEN mapped
+        // THEN label-wise matching refuses them (no false positives)
+        assert_eq!(registry_from_host("calarin.example.net"), None);
+        assert_eq!(registry_from_host("ripened-host.example"), None);
+        assert_eq!(registry_from_host("notapnic.test"), None);
+        // AND the real labels still resolve, including the `ripencc` spelling
+        assert_eq!(
+            registry_from_host("rdap.ripencc.net"),
+            Some(Registry::Ripencc)
+        );
+        assert_eq!(registry_from_host("www.apnic.net"), Some(Registry::Apnic));
     }
 
     #[test]
@@ -2523,7 +2602,7 @@ mod tests {
         ];
         let mut stats = DequeueStats::default();
         // WHEN driven through `tally_signed_feed` — the same function
-        // `process_item` calls, so the invariant is exercised against the code
+        // `process_ip` calls, so the invariant is exercised against the code
         // that actually owns it rather than a copy of its shape. The unsigned
         // feeds are skipped exactly as the caller skips them.
         for (sig_range, qnet) in batch {
