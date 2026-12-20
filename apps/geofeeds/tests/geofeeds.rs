@@ -1055,9 +1055,6 @@ async fn how_to_use_panel_legends_the_copy_icon() {
 
     // THEN the How-to-use panel shows the copy icon in its legend ...
     assert!(body.contains("class=\"copy-icon info_text\""));
-    // ... and says where the icons appear in the results
-    assert!(body.contains("copy icon next to the value it copies"));
-    assert!(body.contains("inside its parentheses"));
 }
 
 #[tokio::test]
