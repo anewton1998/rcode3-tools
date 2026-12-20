@@ -59,6 +59,43 @@ fn entry(prefix: &str, claim: GeofeedClaim, repaired: bool) -> NewGeofeedEntry {
     }
 }
 
+/// An entry with explicit geo fields — any of them absent.
+fn entry_fields(
+    prefix: &str,
+    alpha2code: Option<&str>,
+    region: Option<&str>,
+    city: Option<&str>,
+    postal_code: Option<&str>,
+) -> NewGeofeedEntry {
+    NewGeofeedEntry {
+        prefix: prefix.parse().unwrap(),
+        claim: GeofeedClaim::Contained,
+        sig_claim: GeofeedClaim::NotApplicable,
+        alpha2code: alpha2code.map(str::to_string),
+        region: region.map(str::to_string),
+        city: city.map(str::to_string),
+        postal_code: postal_code.map(str::to_string),
+        line_number: 3,
+        repaired: false,
+    }
+}
+
+/// Every `data-copy` value in a fragment, in document order.
+fn copied_values(body: &str) -> Vec<String> {
+    const KEY: &str = "data-copy=\"";
+    let mut out = Vec::new();
+    let mut rest = body;
+    while let Some(start) = rest.find(KEY) {
+        let tail = &rest[start + KEY.len()..];
+        let Some(end) = tail.find('"') else {
+            break;
+        };
+        out.push(tail[..end].to_string());
+        rest = &tail[end..];
+    }
+    out
+}
+
 /// Issue a GET /api/geofeeds?query=<query> against a fresh router on `db`.
 async fn lookup(db: db::Db, query: &str) -> (StatusCode, String) {
     let app = geofeeds::router("/", Some(db), "/rdap-explorer", "/my-ip", None);
@@ -100,8 +137,12 @@ async fn contained_entries_render_with_iso_names_and_provenance() {
     // THEN both entries render with server-side ISO 3166 enrichment
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("data-status=\"ok\""));
-    assert!(body.contains("United States of America (US)"));
-    assert!(body.contains("California"));
+    // AND each copy button sits next to the thing it copies: the name's
+    // trails the name, the code's is inside the parentheses with the code
+    assert!(body.contains("United States of America<button"));
+    assert!(body.contains("(US<button"));
+    assert!(body.contains("California<button"));
+    assert!(body.contains("(US-CA<button"));
     assert!(body.contains("Mountain View"));
     assert!(body.contains("192.0.2.0/24"));
     assert!(body.contains("192.0.2.0/25"));
@@ -119,6 +160,160 @@ async fn contained_entries_render_with_iso_names_and_provenance() {
     assert!(body.contains("geofeed_download"));
     // AND the summary attribute counts the entries
     assert!(body.contains("data-summary=\"2 contained geofeed entries\""));
+}
+
+#[tokio::test]
+async fn every_geo_field_offers_its_own_copy_button() {
+    // GIVEN one contained entry with every geo field present
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "192.0.2.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "192.0.2.1",
+        &[entry_fields(
+            "192.0.2.0/24",
+            Some("US"),
+            Some("US-CA"),
+            Some("Mountain View"),
+            Some("94043"),
+        )],
+    )
+    .await;
+
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "192.0.2.1").await;
+
+    // THEN name and code are each separately copyable, city and postal once
+    // each, in display order
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        copied_values(&body),
+        vec![
+            "United States of America",
+            "US",
+            "California",
+            "US-CA",
+            "Mountain View",
+            "94043",
+        ]
+    );
+    // AND each button says what it copies
+    assert!(body.contains("title=\"Copy country name to clipboard\""));
+    assert!(body.contains("title=\"Copy country code to clipboard\""));
+    assert!(body.contains("title=\"Copy region name to clipboard\""));
+    assert!(body.contains("title=\"Copy region code to clipboard\""));
+    assert!(body.contains("title=\"Copy city to clipboard\""));
+    assert!(body.contains("title=\"Copy postal code to clipboard\""));
+}
+
+#[tokio::test]
+async fn absent_geo_fields_render_no_copy_button() {
+    // GIVEN an entry that carries only a country
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "198.51.100.1", None).await;
+    seed_entries(
+        &ctx.db,
+        "198.51.100.1",
+        &[entry_fields(
+            "198.51.100.0/24",
+            Some("DE"),
+            None,
+            None,
+            None,
+        )],
+    )
+    .await;
+
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "198.51.100.1").await;
+
+    // THEN only the country's name and code are copyable
+    assert_eq!(status, StatusCode::OK);
+    let vals = copied_values(&body);
+    assert_eq!(vals.len(), 2, "only the country copies: {vals:?}");
+    assert_eq!(vals[1], "DE");
+    // AND the absent fields show a bare em dash, nothing to copy
+    assert!(body.contains("<td class=\"data_key\">Region</td><td class=\"wrap_value\">—</td>"));
+    assert!(body.contains("<td class=\"data_key\">City</td><td class=\"wrap_value\">—</td>"));
+    assert!(
+        body.contains("<td class=\"data_key\">Postal code</td><td class=\"wrap_value\">—</td>")
+    );
+}
+
+#[tokio::test]
+async fn a_feed_value_with_an_apostrophe_cannot_break_the_handler() {
+    // GIVEN a city name carrying an apostrophe — ordinary feed data
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "203.0.113.9", None).await;
+    seed_entries(
+        &ctx.db,
+        "203.0.113.9",
+        &[entry_fields(
+            "203.0.113.8/29",
+            Some("US"),
+            None,
+            Some("St. John's"),
+            None,
+        )],
+    )
+    .await;
+
+    // WHEN queried
+    let (_, body) = lookup(ctx.db.clone(), "203.0.113.9").await;
+
+    // THEN the value arrives HTML-escaped in the attribute ...
+    assert!(
+        copied_values(&body).contains(&"St. John&#39;s".to_string()),
+        "got: {:?}",
+        copied_values(&body)
+    );
+    // ... and the handler never embeds a value in its JS literal: it reads
+    // the attribute back, so no feed string can escape the string context
+    let handler = body
+        .split("x-on:click=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap_or_default();
+    assert_eq!(
+        handler,
+        "copyToClipboard($el.dataset.copy).then(() => { copied = true; setTimeout(() => copied = false, 2000) }).catch((e) => { console.warn('copy failed', e); $el.classList.add('copy_failed'); setTimeout(() => $el.classList.remove('copy_failed'), 2000) })"
+    );
+}
+
+#[tokio::test]
+async fn a_feed_value_with_a_double_quote_stays_inside_its_attribute() {
+    // GIVEN a city whose name contains a double quote
+    let ctx = fresh_db().await;
+    seed_result(&ctx.db, "203.0.113.20", None).await;
+    seed_entries(
+        &ctx.db,
+        "203.0.113.20",
+        &[entry_fields(
+            "203.0.113.16/28",
+            Some("US"),
+            None,
+            Some("Tall \"Dog\" Wood"),
+            None,
+        )],
+    )
+    .await;
+
+    // WHEN queried
+    let (_, body) = lookup(ctx.db.clone(), "203.0.113.20").await;
+
+    // THEN the quotes arrive escaped, so the attribute was never closed
+    // early — an unescaped value would have truncated at `Tall `
+    assert_eq!(
+        copied_values(&body),
+        vec!["United States of America", "US", "Tall &#34;Dog&#34; Wood"]
+    );
+    // AND every button carries exactly one data-copy, each with an aria-label
+    assert_eq!(
+        body.matches("class=\"copy_btn\"").count(),
+        copied_values(&body).len()
+    );
+    assert!(body.contains("aria-label=\"Copy city to clipboard\""));
+    assert!(body.contains("aria-label=\"Copy country name to clipboard\""));
 }
 
 #[tokio::test]
@@ -368,8 +563,9 @@ async fn ipv6_queries_resolve_contained_entries() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("IPv6 CIDR"));
     assert!(body.contains("2001:db8::/64"));
-    assert!(body.contains("United States of America (US)"));
-    assert!(body.contains("California"));
+    assert!(body.contains("United States of America<button"));
+    assert!(body.contains("(US<button"));
+    assert!(body.contains("California<button"));
 
     // AND WHEN querying the exact v6 host address (/128 degenerate range)
     let (status, body) = lookup(ctx.db.clone(), "2001:db8::1").await;
@@ -845,6 +1041,23 @@ async fn home_page_wires_up_the_my_ip_help_link() {
     )
     .await;
     assert!(body.contains("const MY_IP_API = '/addr/api/ip';"));
+}
+
+#[tokio::test]
+async fn how_to_use_panel_legends_the_copy_icon() {
+    // GIVEN the explorer page
+    let ctx = fresh_db().await;
+    let body = home(
+        geofeeds::router("/", Some(ctx.db), "/rdap-explorer", "/my-ip", None),
+        "/",
+    )
+    .await;
+
+    // THEN the How-to-use panel shows the copy icon in its legend ...
+    assert!(body.contains("class=\"copy-icon info_text\""));
+    // ... and says where the icons appear in the results
+    assert!(body.contains("copy icon next to the value it copies"));
+    assert!(body.contains("inside its parentheses"));
 }
 
 #[tokio::test]

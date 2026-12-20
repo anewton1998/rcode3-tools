@@ -146,26 +146,37 @@ struct StatusMessage {
 struct EntryRow {
     /// The line's network.
     prefix: String,
+
     /// Country as "Name (CC)", or the raw code, or an em dash.
-    country: String,
+    country: CopyField,
+
     /// Region as "Name (CODE)", or the raw code, or an em dash.
-    region: String,
+    region: CopyField,
+
     /// City, or an em dash.
-    city: String,
+    city: CopyField,
+
     /// Postal code, or an em dash.
-    postal_code: String,
+    postal_code: CopyField,
+
     /// Source line number within the feed.
     line_number: i64,
+
     /// Whether the line needed a recoverable repair to pass validation.
     repaired: bool,
+
     /// When the row was written.
     created_at: String,
+
     /// The RDAP result address this entry maps back to.
     rdap_result_address: String,
+
     /// The RIR of that RDAP result.
     registry: String,
+
     /// RDAP Explorer link for the result address.
     rdap_href: String,
+
     /// The geofeed URL that advertised this line, if any.
     geofeed_href: Option<String>,
 }
@@ -250,31 +261,106 @@ fn kind_label(net: &IpNet) -> &'static str {
     }
 }
 
-/// Resolve an alpha-2 code to "Name (CC)" via `rust_iso3166`, server-side.
-/// An unknown code falls back to the raw code; `None` to an em dash.
-///
-/// The lookup folds case so the tolerance matches [`region_display`], even
-/// though the schema's `^[A-Z]{2}$` check already guarantees uppercase.
-fn country_display(alpha2code: Option<&str>) -> String {
-    let Some(code) = alpha2code else {
-        return "—".to_string();
-    };
-    match rust_iso3166::from_alpha2(&code.to_ascii_uppercase()) {
-        Some(country) => format!("{} ({})", country.name, country.alpha2),
-        None => code.to_string(),
+/// One run of a copyable cell: `prefix`, then `value`, then the button
+/// that copies `value`.
+struct CopyPart {
+    /// Literal text before the value. `" ("` on a code run puts its
+    /// button inside the parentheses, next to the code it copies.
+    prefix: String,
+
+    /// The value shown here, and copied by the trailing button.
+    value: String,
+
+    /// What the trailing button is called ("country name"), or `None`
+    /// when this run has nothing to copy.
+    button: Option<&'static str>,
+}
+
+/// A cell value with its copy buttons placed where they belong. An absent
+/// field is a bare em dash with nothing to copy.
+struct CopyField {
+    /// The cell, in render order.
+    parts: Vec<CopyPart>,
+}
+
+/// A literal run with nothing to copy.
+fn plain(prefix: &str) -> CopyPart {
+    CopyPart {
+        prefix: prefix.to_string(),
+        value: String::new(),
+        button: None,
     }
 }
 
-/// Resolve an ISO 3166-2 region code (e.g. `US-CA`) to "Name (CODE)" via
-/// `rust_iso3166`, server-side. An unknown region falls back to the raw
-/// code; `None` to an em dash.
-fn region_display(region: Option<&str>) -> String {
-    let Some(raw) = region else {
-        return "—".to_string();
+/// A run whose value can be copied.
+fn copyable(prefix: &str, value: &str, label: &'static str) -> CopyPart {
+    CopyPart {
+        prefix: prefix.to_string(),
+        value: value.to_string(),
+        button: Some(label),
+    }
+}
+
+/// The absent-field cell: an em dash, no copy button.
+fn dash_field() -> CopyField {
+    CopyField {
+        parts: vec![plain("—")],
+    }
+}
+
+/// Country cell: `Name[copy] (CC[copy])` — the name's button trails the
+/// name, the code's sits inside the parentheses with the code. An
+/// unknown code shows and copies alone; `None` or empty is an em dash.
+///
+/// The lookup folds case even though the schema's `^[A-Z]{2}$` check
+/// already guarantees uppercase.
+fn country_field(alpha2code: Option<&str>) -> CopyField {
+    let Some(code) = alpha2code.filter(|c| !c.is_empty()) else {
+        return dash_field();
+    };
+    match rust_iso3166::from_alpha2(&code.to_ascii_uppercase()) {
+        Some(country) => CopyField {
+            parts: vec![
+                copyable("", country.name, "country name"),
+                copyable(" (", country.alpha2, "country code"),
+                plain(")"),
+            ],
+        },
+        None => CopyField {
+            parts: vec![copyable("", code, "country code")],
+        },
+    }
+}
+
+/// Region cell: `Name[copy] (CODE[copy])`, placed the same way as the
+/// country. An unknown region shows and copies the raw code alone; `None`
+/// or empty is an em dash.
+fn region_field(region: Option<&str>) -> CopyField {
+    let Some(raw) = region.filter(|r| !r.is_empty()) else {
+        return dash_field();
     };
     match subdivision_name(raw) {
-        Some(name) => format!("{name} ({raw})"),
-        None => raw.to_string(),
+        Some(name) => CopyField {
+            parts: vec![
+                copyable("", name, "region name"),
+                copyable(" (", raw, "region code"),
+                plain(")"),
+            ],
+        },
+        None => CopyField {
+            parts: vec![copyable("", raw, "region code")],
+        },
+    }
+}
+
+/// A plain value cell with a single copy button; `None` or empty is an
+/// em dash with nothing to copy.
+fn value_field(value: Option<&str>, label: &'static str) -> CopyField {
+    match value {
+        Some(v) if !v.is_empty() => CopyField {
+            parts: vec![copyable("", v, label)],
+        },
+        _ => dash_field(),
     }
 }
 
@@ -288,11 +374,6 @@ fn subdivision_name(region: &str) -> Option<&'static str> {
         .iter()
         .find(|s| s.code == upper)
         .map(|s| s.name)
-}
-
-/// Display string for a missing optional field.
-fn or_dash(value: Option<&str>) -> String {
-    value.map_or_else(|| "—".to_string(), str::to_string)
 }
 
 /// Display string for a stored timestamp.
@@ -343,10 +424,10 @@ fn entry_row(rdap_base: &str, row: &ContainedDetailRow) -> EntryRow {
     let rdap_result_address = row.rdap_result_address.to_string();
     EntryRow {
         prefix: row.prefix.to_string(),
-        country: country_display(row.alpha2code.as_deref()),
-        region: region_display(row.region.as_deref()),
-        city: or_dash(row.city.as_deref()),
-        postal_code: or_dash(row.postal_code.as_deref()),
+        country: country_field(row.alpha2code.as_deref()),
+        region: region_field(row.region.as_deref()),
+        city: value_field(row.city.as_deref(), "city"),
+        postal_code: value_field(row.postal_code.as_deref(), "postal code"),
         line_number: row.line_number,
         repaired: row.repaired,
         created_at: fmt_datetime(row.created_at),
@@ -1042,46 +1123,125 @@ mod tests {
         assert!(classify("AS65551").is_err());
     }
 
+    /// The text a field renders, buttons aside.
+    fn shown(field: &CopyField) -> String {
+        field
+            .parts
+            .iter()
+            .map(|p| format!("{}{}", p.prefix, p.value))
+            .collect()
+    }
+
+    /// The (value, label, prefix) triples a field's copy buttons carry.
+    /// The prefix is where each button sits: `" ("` on a code means its
+    /// button is inside the parentheses, next to the code it copies.
+    fn buttons(field: &CopyField) -> Vec<(&str, &str, &str)> {
+        field
+            .parts
+            .iter()
+            .filter_map(|p| p.button.map(|l| (p.value.as_str(), l, p.prefix.as_str())))
+            .collect()
+    }
+
     #[test]
-    fn country_display_resolves_known_codes() {
+    fn country_field_resolves_known_codes() {
         // GIVEN a valid alpha-2 code
         // WHEN enriched server-side
-        let display = country_display(Some("US"));
-        // THEN the ISO country name comes with it
-        assert_eq!(display, "United States of America (US)");
+        let field = country_field(Some("US"));
+        // THEN the cell reads "Name (CC)" and both halves copy separately
+        assert_eq!(shown(&field), "United States of America (US)");
+        assert_eq!(
+            buttons(&field),
+            vec![
+                ("United States of America", "country name", ""),
+                ("US", "country code", " ("),
+            ]
+        );
     }
 
     #[test]
-    fn country_display_falls_back_for_unknown_and_missing() {
-        assert_eq!(country_display(Some("ZZ")), "ZZ");
-        assert_eq!(country_display(None), "—");
+    fn country_field_falls_back_for_unknown_and_missing() {
+        // GIVEN an unknown code: no name to copy, the code alone is
+        let unknown = country_field(Some("ZZ"));
+        assert_eq!(shown(&unknown), "ZZ");
+        assert_eq!(buttons(&unknown), vec![("ZZ", "country code", "")]);
+
+        // AND a missing code: an em dash with nothing to copy
+        let missing = country_field(None);
+        assert_eq!(shown(&missing), "—");
+        assert!(buttons(&missing).is_empty());
+
+        // AND an empty code is absent too — never a button that copies
+        // nothing
+        let empty = country_field(Some(""));
+        assert_eq!(shown(&empty), "—");
+        assert!(buttons(&empty).is_empty());
     }
 
     #[test]
-    fn country_display_folds_lowercase_codes() {
+    fn country_field_folds_lowercase_codes() {
         // GIVEN a lowercase code (the schema uppercases on write, but the
         // lookup should be as tolerant as the region lookup)
         // WHEN enriched
-        let display = country_display(Some("us"));
+        let field = country_field(Some("us"));
         // THEN it resolves to the canonical name and uppercase code
-        assert_eq!(display, "United States of America (US)");
+        assert_eq!(shown(&field), "United States of America (US)");
+        assert_eq!(buttons(&field)[1], ("US", "country code", " ("));
     }
 
     #[test]
-    fn region_display_resolves_subdivisions() {
+    fn region_field_resolves_subdivisions() {
         // GIVEN an ISO 3166-2 region code
         // WHEN enriched server-side
-        let display = region_display(Some("US-CA"));
-        // THEN the subdivision name comes with it
-        assert!(display.starts_with("California"), "got: {display}");
-        assert!(display.contains("US-CA"));
+        let field = region_field(Some("US-CA"));
+        // THEN the subdivision name comes with it, both parts copyable,
+        // the code's button inside the parentheses
+        assert_eq!(shown(&field), "California (US-CA)");
+        assert_eq!(
+            buttons(&field),
+            vec![
+                ("California", "region name", ""),
+                ("US-CA", "region code", " ("),
+            ]
+        );
     }
 
     #[test]
-    fn region_display_falls_back_for_unknown_and_missing() {
-        assert_eq!(region_display(Some("US-ZZ")), "US-ZZ");
-        assert_eq!(region_display(Some("nonsense")), "nonsense");
-        assert_eq!(region_display(None), "—");
+    fn region_field_falls_back_for_unknown_and_missing() {
+        let unknown = region_field(Some("US-ZZ"));
+        assert_eq!(shown(&unknown), "US-ZZ");
+        assert_eq!(buttons(&unknown), vec![("US-ZZ", "region code", "")]);
+
+        let nonsense = region_field(Some("nonsense"));
+        assert_eq!(shown(&nonsense), "nonsense");
+        assert_eq!(buttons(&nonsense), vec![("nonsense", "region code", "")]);
+
+        let missing = region_field(None);
+        assert_eq!(shown(&missing), "—");
+        assert!(buttons(&missing).is_empty());
+
+        let empty = region_field(Some(""));
+        assert_eq!(shown(&empty), "—");
+        assert!(buttons(&empty).is_empty());
+    }
+
+    #[test]
+    fn value_field_offers_one_button_and_absent_offers_none() {
+        // GIVEN a present value
+        let city = value_field(Some("Mountain View"), "city");
+        // THEN it shows the value with a single copy button
+        assert_eq!(shown(&city), "Mountain View");
+        assert_eq!(buttons(&city), vec![("Mountain View", "city", "")]);
+
+        // AND an empty string is treated as absent: nothing to copy
+        let empty = value_field(Some(""), "postal code");
+        assert_eq!(shown(&empty), "—");
+        assert!(buttons(&empty).is_empty());
+
+        // AND a missing value likewise
+        let missing = value_field(None, "postal code");
+        assert_eq!(shown(&missing), "—");
+        assert!(buttons(&missing).is_empty());
     }
 
     #[test]

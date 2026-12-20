@@ -32,6 +32,22 @@ populated by the `nro-dequeue` task. The browser sends the query over HTMX
    the record's **created date/time**, and the **`rdap_result_address`**
    with a `( RDAP )` link.
 
+   Every geo field carries a copy icon next to the value it copies. Country
+   and region get **two**, placed where each half reads: the name's icon
+   trails the name, the code's sits inside the parentheses with the code —
+   `United States of America⧉ (US⧉)`, `California⧉ (US-CA⧉)` —
+   since which half you want depends on what you're pasting into. City and
+   postal code get one each; an absent field shows a bare em dash with no
+   icon. The value rides in a `data-copy` attribute and the handler reads
+   it back through `$el.dataset.copy`, so a feed value is never embedded
+   in a JS string literal — `St. John's` is ordinary feed data, and it
+   cannot break out of the handler. The icon swaps to a checkmark for two
+   seconds after a copy, the same affordance the RDAP Explorer's own
+   buttons use; if the copy fails — clipboard permission denied, or the
+   `execCommand` fallback failing — the button tints red for two seconds
+   and logs a warning, so a failed copy is never mistaken for a dead
+   control. The **How to use** panel carries the copy icon in its legend.
+
 ## No entries? Show the problems instead
 
 When the query finds no contained entries, the app falls back to the

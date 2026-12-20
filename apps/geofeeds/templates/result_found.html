@@ -6,6 +6,7 @@
    Each entry is a key/value block (data_key / wrap_value), the same shape
    the other explorers use — the entry's prefix is its identity and goes in
    the block heading. #}
+{% import "_copy.html" as copy %}
 <div class="geofeeds_result" data-status="ok" data-summary="{{ summary_attr }}">
     <table class="data_table">
         <tbody>
@@ -20,10 +21,10 @@
     <h5 class="panel_title geofeeds_section_gap">{{ i + 1 }} &middot; <span class="mono_text">{{ e.prefix }}</span></h5>
     <table class="data_table">
         <tbody>
-            <tr><td class="data_key">Country</td><td class="wrap_value">{{ e.country }}</td></tr>
-            <tr><td class="data_key">Region</td><td class="wrap_value">{{ e.region }}</td></tr>
-            <tr><td class="data_key">City</td><td class="wrap_value">{{ e.city }}</td></tr>
-            <tr><td class="data_key">Postal code</td><td class="wrap_value">{{ e.postal_code }}</td></tr>
+            <tr><td class="data_key">Country</td><td class="wrap_value">{{ copy::copy_field(e.country) }}</td></tr>
+            <tr><td class="data_key">Region</td><td class="wrap_value">{{ copy::copy_field(e.region) }}</td></tr>
+            <tr><td class="data_key">City</td><td class="wrap_value">{{ copy::copy_field(e.city) }}</td></tr>
+            <tr><td class="data_key">Postal code</td><td class="wrap_value">{{ copy::copy_field(e.postal_code) }}</td></tr>
             <tr><td class="data_key">Source line</td><td class="info_text">{{ e.line_number }}</td></tr>
             <tr>
                 <td class="data_key">Repaired</td>

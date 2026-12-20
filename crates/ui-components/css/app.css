@@ -645,6 +645,14 @@
 	color: var(--theme-accent-color);
 }
 
+/* Brief tint when a copy cannot complete — clipboard permission denied in a
+   secure context, or the execCommand fallback failing. Without it the
+   button is silent on failure, which is indistinguishable from a dead
+   control. */
+.copy_btn.copy_failed {
+	color: var(--theme-danger-color);
+}
+
 /* Combined theme + apps control in the site banner.
    Wide: inline select. Narrow (<=700px): hamburger + dropdown menu.
    The two views are both rendered; CSS media queries switch between them. */
