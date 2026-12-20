@@ -284,8 +284,8 @@ pub(crate) fn scope_links(value: &str, base_code: &str) -> String {
 ///
 /// This is the shared single-paren pattern behind [`addr_with_scopes`] and
 /// [`asn_with_scopes`] (`extra` carries the trailing cross-app `PTR` /
-/// `RDNS` / `AIM` links), so a reverse-DNS name can fold its cross-app
-/// A/AAAA links into the same parenthesis as the scope icons.
+/// `RDNS` / `AIM` / `GEO` links), so a reverse-DNS name can fold its
+/// cross-app A/AAAA links into the same parenthesis as the scope icons.
 pub(crate) fn lookup_with_scopes_extra(
     value: &str,
     base_code: &str,
@@ -315,9 +315,11 @@ pub(crate) fn lookup_with_scopes_extra(
 /// meaningless.
 ///
 /// Bare addresses *and* CIDRs both get the trailing cross-app `AIM` link
-/// (see [`aim_query_link`]), so a bare address reads `(⌕ … PTR RDNS AIM)`
-/// and a prefix reads `(⌕ … AIM)`. The no-extra path renders
-/// byte-identically to [`lookup_with_scopes_extra`] with an empty `extra`.
+/// (see [`aim_query_link`]) followed by the cross-app `GEO` link (see
+/// [`geofeed_query_link`]), so a bare address reads
+/// `(⌕ … PTR RDNS AIM GEO)` and a prefix reads `(⌕ … AIM GEO)`. The
+/// no-extra path renders byte-identically to [`lookup_with_scopes_extra`]
+/// with an empty `extra`.
 pub(crate) fn addr_with_scopes(value: &str, base_code: &str) -> String {
     if value.is_empty() {
         return mono(value);
@@ -328,6 +330,7 @@ pub(crate) fn addr_with_scopes(value: &str, base_code: &str) -> String {
         extras.push(rdns_query_link_html(value));
     }
     extras.push(aim_query_link(value));
+    extras.push(geofeed_query_link(value));
     let extra = extras
         .into_iter()
         .filter(|s| !s.is_empty())
@@ -557,6 +560,50 @@ fn aim_query_link(value: &str) -> String {
     let label = escape_attr(&format!("Map {value} to its holder in the ASN-IP Mapper"));
     format!(
         "<a class=\"ns_query_link\" href=\"{href}\" title=\"{label}\" aria-label=\"{label}\">AIM</a>"
+    )
+}
+
+/// True when `value` is something the Geofeeds app can query: a bare IP
+/// address or a CIDR block (an ASN is not a geofeed resource).
+fn is_geofeed_queryable(value: &str) -> bool {
+    let v = value.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.contains('/') {
+        return v.parse::<IpNet>().is_ok();
+    }
+    v.parse::<IpAddr>().is_ok()
+}
+
+/// A single cross-app Geofeeds (`GEO`) link for an IP address or CIDR
+/// block, linking to the sibling Geofeeds app mounted at `../geofeeds`
+/// and looking up the geofeed entries covering the value.
+///
+/// Mirrors [`aim_query_link`]: the value is gated on
+/// [`is_geofeed_queryable`], so a value the Geofeeds app could not query
+/// (an ASN, a host name, a malformed prefix) renders as nothing and
+/// callers can gate purely on this function's output. The relative base
+/// follows the gateway's sibling-mount topology with no configuration,
+/// exactly as the `../asn-ip-mapper` links do.
+///
+/// The value is percent-encoded for the query component (see
+/// [`percent_encode_query`]) and the href is then HTML-escaped, so a
+/// hostile RDAP value can neither smuggle a query metacharacter nor break
+/// out of the attribute. The `title`/`aria-label` keep the raw
+/// (HTML-escaped) value so tooltips stay human-readable. Like
+/// [`aim_query_link`], the value is carried verbatim (trimmed) rather than
+/// canonicalized: it should match the cell the user is looking at.
+fn geofeed_query_link(value: &str) -> String {
+    if !is_geofeed_queryable(value) {
+        return String::new();
+    }
+    let value = value.trim();
+    let enc = percent_encode_query(value);
+    let href = escape_attr(&format!("../geofeeds?query={enc}"));
+    let label = escape_attr(&format!("Look up geofeed for {value} in the Geofeeds app"));
+    format!(
+        "<a class=\"ns_query_link\" href=\"{href}\" title=\"{label}\" aria-label=\"{label}\">GEO</a>"
     )
 }
 
@@ -1152,6 +1199,135 @@ mod tests {
         ] {
             assert_eq!(aim_query_link(v), "", "should render nothing for {v:?}");
         }
+    }
+
+    #[test]
+    fn geofeed_query_link_renders_v4_address_link() {
+        // GIVEN a bare IPv4 address
+        let html = geofeed_query_link("192.0.2.1");
+
+        // THEN it is a single cross-app GEO link to the sibling Geofeeds app
+        assert!(html.contains("class=\"ns_query_link\""), "{html}");
+        assert!(html.contains(">GEO</a>"), "missing GEO label: {html}");
+        assert!(
+            html.contains("href=\"../geofeeds?query=192.0.2.1\""),
+            "missing/incorrect GEO href: {html}"
+        );
+        assert_eq!(html.matches("class=\"ns_query_link\"").count(), 1, "{html}");
+    }
+
+    #[test]
+    fn geofeed_query_link_renders_v6_address_link() {
+        // GIVEN a bare IPv6 address
+        let html = geofeed_query_link("2001:db8::1");
+
+        // THEN the address is percent-encoded for the query component
+        assert!(
+            html.contains("href=\"../geofeeds?query=2001%3Adb8%3A%3A1\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn geofeed_query_link_percent_encodes_the_cidr_slash() {
+        // GIVEN a CIDR block
+        let html = geofeed_query_link("192.0.2.0/24");
+
+        // THEN the `/` is percent-encoded for the query component
+        assert!(
+            html.contains("href=\"../geofeeds?query=192.0.2.0%2F24\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn geofeed_query_link_carries_a_human_readable_label() {
+        // GIVEN a geofeed-queryable value
+        let html = geofeed_query_link("192.0.2.1");
+
+        // THEN both the tooltip and the aria-label name the target app
+        assert!(
+            html.contains("title=\"Look up geofeed for 192.0.2.1 in the Geofeeds app\""),
+            "{html}"
+        );
+        assert!(
+            html.contains("aria-label=\"Look up geofeed for 192.0.2.1 in the Geofeeds app\""),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn geofeed_query_link_trims_padding_before_the_query() {
+        // GIVEN a padded value
+        let html = geofeed_query_link("  192.0.2.1  ");
+
+        // THEN the query carries the trimmed address only
+        assert!(
+            html.contains("href=\"../geofeeds?query=192.0.2.1\""),
+            "{html}"
+        );
+        assert!(!html.contains("%20"), "padding leaked: {html}");
+    }
+
+    #[test]
+    fn geofeed_query_link_non_queryable_renders_nothing() {
+        // GIVEN values the Geofeeds app could not query: a host name,
+        // empty, a bare ASN, a malformed prefix, and an
+        // attribute-injection attempt
+        for v in [
+            "example.com",
+            "",
+            "15169",
+            "192.0.2.0/99",
+            "1.2.3.4\" onmouseover=\"alert(1)",
+        ] {
+            assert_eq!(geofeed_query_link(v), "", "should render nothing for {v:?}");
+        }
+    }
+
+    #[test]
+    fn addr_with_scopes_appends_geo_after_aim_for_bare_address() {
+        // GIVEN a bare IPv4 address cell
+        let html = addr_with_scopes("192.0.2.1", "ip_v4_addr");
+
+        // THEN GEO is present and trails the AIM link inside the same paren
+        assert!(html.contains(">GEO</a>"), "missing GEO: {html}");
+        assert!(
+            html.contains("href=\"../geofeeds?query=192.0.2.1\""),
+            "missing/incorrect GEO href: {html}"
+        );
+        let aim = html.find(">AIM</a>").expect("AIM link: {html}");
+        let geo = html.find(">GEO</a>").expect("GEO link: {html}");
+        assert!(aim < geo, "GEO should trail AIM: {html}");
+        assert!(
+            !html.contains(") ("),
+            "should be one combined paren: {html}"
+        );
+    }
+
+    #[test]
+    fn addr_with_scopes_cidr_gets_geo_inside_the_paren() {
+        // GIVEN a CIDR prefix cell
+        let html = addr_with_scopes("192.0.2.0/24", "ip_v4_cidr");
+
+        // THEN it carries the cross-app GEO link, inside the single paren
+        assert!(html.contains(">GEO</a>"), "missing GEO: {html}");
+        assert!(
+            html.contains("href=\"../geofeeds?query=192.0.2.0%2F24\""),
+            "missing/incorrect GEO href: {html}"
+        );
+        assert!(!html.contains(") ("), "should be one paren: {html}");
+    }
+
+    #[test]
+    fn asn_with_scopes_gets_no_geo() {
+        // GIVEN an ASN cell
+        let html = asn_with_scopes("15169", "AS15169");
+
+        // THEN it keeps the AIM link but carries no GEO (an ASN is not a
+        // geofeed resource)
+        assert!(html.contains(">AIM</a>"), "missing AIM: {html}");
+        assert!(!html.contains(">GEO</a>"), "ASN should have no GEO: {html}");
     }
 
     #[test]

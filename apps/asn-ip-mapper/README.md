@@ -46,11 +46,12 @@ Explorer at, so the two can't drift.
 
 The link works in both directions. Every IP address, CIDR block, and ASN in
 the RDAP Explorer's results carries an `AIM` link in the same parenthesis
-as its scope icons:
+as its scope icons (bare IPs and CIDRs also carry a `GEO` link into the
+Geofeeds app):
 
 ```
-192.0.2.1 (⌕ ↑↓ PTR RDNS AIM)
-192.0.2.0/24 (⌕ ↑↓ AIM)
+192.0.2.1 (⌕ ↑↓ PTR RDNS AIM GEO)
+192.0.2.0/24 (⌕ ↑↓ AIM GEO)
 AS15169 (⌕ ↑↓ AIM)
 ```
 

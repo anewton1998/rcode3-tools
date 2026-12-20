@@ -248,7 +248,8 @@ The page loads it as an ES module (`layout.html`), awaits `init()`, and exposes
 
 **Cross-app links**: the custom renderers (`src/custom/`) decorate result values
 with links into the sibling apps — `A` / `AAAA` / `PTR` into the DNS Explorer,
-and `AIM` into the ASN-IP Mapper on every IP address, CIDR, and ASN. All use
+`AIM` into the ASN-IP Mapper on every IP address, CIDR, and ASN, and `GEO`
+into the Geofeeds app on every IP address and CIDR. All use
 relative `../<app>` hrefs, so they follow the gateway's sibling-mount topology
 with no configuration.
 
