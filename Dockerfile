@@ -69,12 +69,17 @@ RUN set -eux; \
 
 # Assemble a self-contained, symlink-free payload at the exact absolute
 # CARGO_MANIFEST_DIR paths the binary was compiled against (/app/apps/...),
-# so ServeDir resolves at runtime without assets/ or symlinks.
+# so ServeDir resolves at runtime without assets/ or symlinks. Every app's
+# static/ tree is copied via a glob (apps/*/static) so a newly-added app's
+# assets land automatically — a hand-maintained list silently 404s their
+# JS/CSS. Apps without a static/ dir (my-ip) are simply skipped.
 RUN set -eux; \
-    mkdir -p /payload/app/apps/rcode3-tools /payload/app/apps/rdap-explorer /payload/app/apps/dns-explorer /payload/app/bin; \
-    cp -rL apps/rcode3-tools/static /payload/app/apps/rcode3-tools/static; \
-    cp -rL apps/rdap-explorer/static /payload/app/apps/rdap-explorer/static; \
-    cp -rL apps/dns-explorer/static /payload/app/apps/dns-explorer/static; \
+    mkdir -p /payload/app/bin; \
+    for dir in apps/*/static; do \
+        app="$(basename "$(dirname "$dir")")"; \
+        mkdir -p "/payload/app/apps/${app}"; \
+        cp -rL "$dir" "/payload/app/apps/${app}/static"; \
+    done; \
     cp target/release/rcode3-gateway /payload/app/rcode3-gateway; \
     cp target/release/nro-enqueue target/release/nro-dequeue target/release/psl-extract target/release/nro-extended-stats target/release/queue-purge target/release/geofeed-purge target/release/geofeed-export target/release/geofeed-query target/release/db-migrate /payload/app/bin/
 
