@@ -1,0 +1,11 @@
+{# Copy-to-clipboard buttons for the result fragment.
+
+   The value travels in a `data-copy` attribute (HTML-escaped by askama)
+   and the handler reads it back through `$el.dataset.copy`, so a value is
+   never embedded in a JS string literal — no escaping hazard. The copy
+   icon swaps to a checkmark for two seconds after a successful copy, and
+   tints red with a console warning if the copy fails, mirroring the
+   buttons the geofeeds and RDAP explorers render. #}
+{% macro copy_button(value, label) -%}
+<button type="button" class="copy_btn" data-copy="{{ value }}" title="Copy {{ label }} to clipboard" aria-label="Copy {{ label }} to clipboard" x-data="{ copied: false }" x-on:click="copyToClipboard($el.dataset.copy).then(() => { copied = true; setTimeout(() => copied = false, 2000) }).catch((e) => { console.warn('copy failed', e); $el.classList.add('copy_failed'); setTimeout(() => $el.classList.remove('copy_failed'), 2000) })"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="copy-icon" x-show="!copied"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="check-icon" x-show="copied"><path d="M20 6 9 17l-5-5"/></svg></button>
+{%- endmacro %}

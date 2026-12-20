@@ -1,20 +1,24 @@
 {# HTMX fragment for a successful extraction (no layout). The data-status /
    data-suffix attributes are read by the Alpine component to record the
-   Summary history entry. #}
+   Summary history entry.
+
+   Copy icons trail the value they copy and sit outside the ( RDAP )
+   parens. #}
+{% import "_copy.html" as copy %}
 <div class="psl_result" data-status="ok" data-suffix="{{ public_suffix }}">
     <table class="data_table">
         <tbody>
             <tr><td class="data_key">Queried</td><td class="wrap_value mono_text">{{ queried }}</td></tr>
-            <tr><td class="data_key">Normalized (A-labels)</td><td class="wrap_value mono_text">{{ normalized }}</td></tr>
+            <tr><td class="data_key">Normalized (A-labels)</td><td class="wrap_value mono_text">{{ normalized }}{{ copy::copy_button(&normalized, "normalized name") }}</td></tr>
             <tr>
                 <td class="data_key">Public suffix (eTLD)</td>
-                <td class="wrap_value"><span class="mono_text">{{ public_suffix }}</span> <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ rdap_suffix_href }}" title="Query the public suffix in the RDAP Explorer" aria-label="Query the public suffix in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
+                <td class="wrap_value"><span class="mono_text">{{ public_suffix }}</span>{{ copy::copy_button(&public_suffix, "public suffix") }} <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ rdap_suffix_href }}" title="Query the public suffix in the RDAP Explorer" aria-label="Query the public suffix in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
             </tr>
             <tr>
                 <td class="data_key">Registrable domain (eTLD+1)</td>
                 <td class="wrap_value">
                     {%- if let Some(reg) = registrable_domain -%}
-                    <span class="mono_text">{{ reg }}</span>
+                    <span class="mono_text">{{ reg }}</span>{{ copy::copy_button(&reg, "registrable domain") }}
                     {%- if let Some(href) = rdap_registrable_href %} <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ href }}" title="Query the registrable domain in the RDAP Explorer" aria-label="Query the registrable domain in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span>
                     {%- endif -%}
                     {%- else -%}

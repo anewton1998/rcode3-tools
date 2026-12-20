@@ -69,6 +69,22 @@ the suffix link renders. The RDAP base is configurable via
 `RDAP_EXPLORER_BASE` (default `/rdap-explorer`); the gateway passes the
 same base it mounts the RDAP Explorer at, so the two can't drift.
 
+### Copy-to-clipboard
+
+The **Normalized (A-labels)**, **Public suffix**, and **Registrable
+domain** rows each carry a copy icon immediately after the value it
+copies — outside the `( RDAP )` parens, never inside them. The "none"
+registrable row has no button. The value rides in a `data-copy` attribute
+read back through `$el.dataset.copy`, so it is never embedded in a JS
+string literal. The icon swaps to a checkmark for two seconds on success
+and tints red (with a console warning) if the copy fails. The **How to
+use** panel legends the icon.
+
+The button macro lives in `templates/_copy.html`, duplicated from the
+geofeeds app because askama has no cross-app template path. This is the
+third consumer (rdap-wasm, geofeeds, psl-explorer), so the next time one
+of these buttons changes is the moment to single-source the macro.
+
 User-level failures (empty input, invalid domain, no suffix found) render as
 a 200 error fragment so the browser always swaps something in; only a
 database failure returns 5xx. The fragment root carries
