@@ -6,7 +6,14 @@ use super::html::{asn_with_scopes, escape, kv_table, mono, render, row, title, w
 pub(crate) fn autnum_html(a: &Autnum, authority: &str, anchor: &str) -> String {
     let oc = &a.object_common;
     let start = a.start_autnum.as_ref().and_then(|n| n.as_u32());
-    let end = a.end_autnum.as_ref().and_then(|n| n.as_u32());
+    // `endAutnum` is optional per RFC 9083; a single-ASN allocation
+    // implicitly ends where it starts, so an absent end falls back to the
+    // start value. A present-but-invalid end renders no row, mirroring
+    // how an invalid start behaves.
+    let end = match &a.end_autnum {
+        Some(n) => n.as_u32(),
+        None => start,
+    };
     let label = start.map(|s| format!("AS{s}"));
 
     let mut summary = Vec::new();
@@ -19,7 +26,7 @@ pub(crate) fn autnum_html(a: &Autnum, authority: &str, anchor: &str) -> String {
             &with_copy(asn_with_scopes(&bare, &mono(&format!("AS{s}"))), &bare),
         ));
     }
-    if let Some(e) = end.filter(|e| *e != start.unwrap_or(0)) {
+    if let Some(e) = end {
         let bare = e.to_string();
         summary.push(row(
             "End AS",
@@ -167,6 +174,96 @@ mod tests {
             !html.contains("copyToClipboard('AS15170')"),
             "end AS copy value should not carry the AS prefix: {html}"
         );
+    }
+
+    #[test]
+    fn single_asn_still_renders_end_as_row() {
+        // GIVEN an autnum whose end equals its start
+        let json = r#"{
+            "objectClassName": "autnum",
+            "handle": "AS15169",
+            "startAutnum": 15169,
+            "endAutnum": 15169
+        }"#;
+        let a: Autnum = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = autnum_html(&a, "rdap.example", "");
+
+        // THEN the End AS row is present with the same links and icons
+        assert!(html.contains("End AS"), "{html}");
+        assert!(
+            html.contains("query = '15169'; queryType = 'as_number'; lookup()"),
+            "{html}"
+        );
+        assert!(html.contains("copyToClipboard('15169')"), "{html}");
+        for scope in ["top", "up", "down", "bottom"] {
+            assert!(
+                html.contains(&format!(
+                    "query = '15169'; queryType = 'as_number_{scope}'; lookup()"
+                )),
+                "missing {scope} scope link: {html}"
+            );
+        }
+        assert!(
+            html.contains("href=\"../asn-ip-mapper?query=15169\""),
+            "missing AIM link: {html}"
+        );
+    }
+
+    #[test]
+    fn missing_end_autnum_falls_back_to_start() {
+        // GIVEN an autnum with no endAutnum at all
+        let json = r#"{
+            "objectClassName": "autnum",
+            "handle": "AS15169",
+            "startAutnum": 15169
+        }"#;
+        let a: Autnum = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = autnum_html(&a, "rdap.example", "");
+
+        // THEN the End AS row shows the start value as fallback
+        assert!(html.contains("End AS"), "{html}");
+        assert!(html.contains("AS15169"), "{html}");
+        assert!(html.contains("copyToClipboard('15169')"), "{html}");
+    }
+
+    #[test]
+    fn no_autnum_values_renders_no_end_as_row() {
+        // GIVEN an autnum with neither startAutnum nor endAutnum
+        let json = r#"{
+            "objectClassName": "autnum",
+            "handle": "X"
+        }"#;
+        let a: Autnum = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = autnum_html(&a, "rdap.example", "");
+
+        // THEN no End AS row is rendered (nothing to fall back to)
+        assert!(!html.contains("End AS"), "{html}");
+    }
+
+    #[test]
+    fn present_but_invalid_end_autnum_renders_no_end_as_row() {
+        // GIVEN an endAutnum the server sent in an unparseable form
+        let json = r#"{
+            "objectClassName": "autnum",
+            "handle": "AS15169",
+            "startAutnum": 15169,
+            "endAutnum": "not-a-number"
+        }"#;
+        let a: Autnum = serde_json::from_str(json).unwrap();
+
+        // WHEN rendered
+        let html = autnum_html(&a, "rdap.example", "");
+
+        // THEN no End AS row: the start value must not be fabricated
+        // as an endpoint the server never sent
+        assert!(!html.contains("End AS"), "{html}");
+        assert!(html.contains("Start AS"), "{html}");
     }
 
     #[test]
