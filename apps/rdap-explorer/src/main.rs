@@ -37,7 +37,10 @@ async fn main() {
         }
     };
 
-    let app = rdap_explorer::router(&base, db).await;
+    // Where the my-ip app is mounted, for the "your address" help link.
+    let my_ip_base = std::env::var("MY_IP_BASE").unwrap_or_else(|_| "/my-ip".to_string());
+
+    let app = rdap_explorer::router(&base, db, &my_ip_base).await;
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

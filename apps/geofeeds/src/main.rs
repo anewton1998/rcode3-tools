@@ -20,6 +20,8 @@ async fn main() {
     // Where the RDAP Explorer is mounted, for the inline "( RDAP )" links.
     let rdap_base =
         std::env::var("RDAP_EXPLORER_BASE").unwrap_or_else(|_| "/rdap-explorer".to_string());
+    // Where the my-ip app is mounted, for the "your address" help link.
+    let my_ip_base = std::env::var("MY_IP_BASE").unwrap_or_else(|_| "/my-ip".to_string());
 
     // The app's whole job is the geofeed-table query, so it fails without a
     // connection string rather than silently answering nothing.
@@ -53,7 +55,7 @@ async fn main() {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
 
-    let app = geofeeds::router(&base, Some(db), &rdap_base, export_dir);
+    let app = geofeeds::router(&base, Some(db), &rdap_base, &my_ip_base, export_dir);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

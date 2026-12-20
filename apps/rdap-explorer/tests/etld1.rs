@@ -75,7 +75,7 @@ async fn subdomain_under_rdap_suffix_suggests_registrable_domain() {
     // GIVEN a seeded PSL where `com` is RDAP-covered
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a subdomain that 404'd is looked up
     let (status, json) = etld1(app, "www.foobar.com").await;
@@ -93,7 +93,7 @@ async fn registrable_domain_itself_suggests_nothing() {
     // GIVEN the same seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN the query is already the registrable domain
     let (status, json) = etld1(app, "foobar.com").await;
@@ -109,7 +109,7 @@ async fn public_suffix_itself_suggests_nothing() {
     // GIVEN the same seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN the query is the eTLD itself (no registrable label beneath it)
     let (status, json) = etld1(app, "com").await;
@@ -126,7 +126,7 @@ async fn non_rdap_suffix_suggests_nothing() {
     // GIVEN a TLD that is present but flagged as not RDAP-covered
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a name under that non-covered TLD is looked up
     let (status, json) = etld1(app, "foo.bar.invalid").await;
@@ -143,7 +143,7 @@ async fn multi_label_suffix_suggests_registrable_domain() {
     // GIVEN a multi-label RDAP-covered suffix `co.uk`
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a deep subdomain is looked up
     let (status, json) = etld1(app, "a.b.example.co.uk").await;
@@ -160,7 +160,7 @@ async fn unicode_query_is_normalised_to_a_labels() {
     // GIVEN an RDAP-covered IDN TLD (`рф` -> `xn--p1ai`)
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a Unicode subdomain is looked up
     let (status, json) = etld1(app, "www.домен.рф").await;
@@ -180,7 +180,7 @@ async fn wildcard_and_exception_resolve_through_endpoint() {
     // GIVEN a seeded `*.ck` wildcard and its `!www.ck` exception
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a name sits above the exception
     let (status, json) = etld1(app.clone(), "a.www.ck").await;
@@ -204,7 +204,7 @@ async fn whitespace_name_is_answered_with_no_suggestion() {
     // GIVEN a seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a non-empty param normalises to nothing
     let (status, json) = etld1(app, "   ").await;
@@ -219,7 +219,7 @@ async fn overlong_name_skips_resolution() {
     // GIVEN a seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN a name over the 253-char cap is looked up (128 single-char labels)
     let long = vec!["a"; 128].join(".");
@@ -236,7 +236,7 @@ async fn missing_name_param_is_answered_with_no_suggestion() {
     // GIVEN a seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN the request carries no `name` parameter at all
     let resp = app
@@ -262,7 +262,7 @@ async fn malformed_query_string_is_answered_with_200() {
     // GIVEN a seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN the query string makes the extractor reject (`name[a]=b` tries to
     // bind a map into the `name: String` field)
@@ -289,7 +289,7 @@ async fn malformed_query_string_is_answered_with_200() {
 #[tokio::test]
 async fn no_database_suggests_nothing() {
     // GIVEN a router with no database handle
-    let app = rdap_explorer::router_with_cache("/", None, empty_cache());
+    let app = rdap_explorer::router_with_cache("/", None, empty_cache(), "/my-ip");
 
     // WHEN any name is looked up
     let (status, json) = etld1(app, "www.foobar.com").await;
@@ -307,7 +307,7 @@ async fn empty_name_is_answered_with_no_suggestion() {
     // GIVEN a seeded PSL
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache());
+    let app = rdap_explorer::router_with_cache("/", Some(ctx.db), empty_cache(), "/my-ip");
 
     // WHEN the name is empty (un-normalisable)
     let (status, json) = etld1(app, "").await;
@@ -315,4 +315,59 @@ async fn empty_name_is_answered_with_no_suggestion() {
     // THEN it is a 200 with no suggestion rather than an error
     assert_eq!(status, StatusCode::OK);
     assert!(json["suggest"].is_null());
+}
+
+/// Render the explorer page and return its body.
+async fn home(app: Router, uri: &str) -> String {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string()
+}
+
+#[tokio::test]
+async fn home_page_wires_up_the_my_ip_help_link() {
+    // GIVEN a router using the default my-ip base
+    // WHEN the explorer page is rendered
+    let body = home(
+        rdap_explorer::router_with_cache("/", None, empty_cache(), "/my-ip"),
+        "/",
+    )
+    .await;
+
+    // THEN the meta tag carries the resolved endpoint the client reads
+    assert!(body.contains("name=\"my-ip-api\" content=\"/my-ip/api/ip\""));
+    assert!(body.contains("myIpApi:"));
+
+    // AND the How-to-use line stays hidden until the address resolves
+    assert!(body.contains("x-show=\"myIp\""));
+    assert!(body.contains("runExample(myIp)"));
+    // AND init() actually kicks off the fetch — without this call the feature
+    // is dead but every other assertion still passes.
+    assert!(body.contains("this.fetchMyIp()"));
+
+    // AND a non-default my-ip base threads through instead of the default
+    let body = home(
+        rdap_explorer::router_with_cache("/rdap", None, empty_cache(), "/addr"),
+        "/rdap",
+    )
+    .await;
+    assert!(body.contains("name=\"my-ip-api\" content=\"/addr/api/ip\""));
+}
+
+#[tokio::test]
+async fn my_ip_api_at_the_root_base_has_no_doubled_slash() {
+    // GIVEN a my-ip base of exactly "/"
+    // WHEN the explorer page is rendered
+    let body = home(
+        rdap_explorer::router_with_cache("/", None, empty_cache(), "/"),
+        "/",
+    )
+    .await;
+
+    // THEN the composed URL is "/api/ip", not "//api/ip"
+    assert!(body.contains("name=\"my-ip-api\" content=\"/api/ip\""));
+    assert!(!body.contains("//api/ip"));
 }

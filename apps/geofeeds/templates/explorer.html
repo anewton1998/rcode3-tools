@@ -24,6 +24,8 @@
         const QUERY_MAX = 128; // IPs and CIDRs are short
         const ERROR_MAX = 500;
         const BASE = '{{ base }}';
+        // Fully-resolved my-ip endpoint, composed server-side.
+        const MY_IP_API = '{{ my_ip_api }}';
 
         // Tolerant read: keep well-formed entries, drop anything else.
         // The whitelisted `status` guarantees class bindings only ever see
@@ -56,9 +58,15 @@
             error: '',
             history: [],    // newest first
             activeId: null, // entry currently shown in Results
+            myIp: '',       // the visitor's own address; '' until resolved
 
             async init() {
                 this.restore();
+
+                // Resolve the visitor's address for the How-to-use panel.
+                // Deliberately not awaited: a slow my-ip must never delay the
+                // shared-link handoff below.
+                this.fetchMyIp();
 
                 // Pick up a query handed off via a shared link
                 // (e.g. /geofeeds?query=8.8.8.8) and run it.
@@ -67,6 +75,23 @@
                 if (incoming) {
                     this.query = incoming.slice(0, QUERY_MAX);
                     await this.lookup();
+                }
+            },
+
+            // Best-effort: ask the my-ip app for the visitor's own address.
+            // Any failure (app not mounted, offline, malformed body) leaves
+            // `myIp` empty, which simply hides the How-to-use line.
+            async fetchMyIp() {
+                try {
+                    const resp = await fetch(MY_IP_API);
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    // 45 is the longest textual IPv6 address.
+                    if (typeof data.ip === 'string' && data.ip.length <= 45) {
+                        this.myIp = data.ip;
+                    }
+                } catch (_) {
+                    // No address is always an acceptable outcome.
                 }
             },
 
@@ -226,6 +251,7 @@
                 <ul class="help_list">
                     <li>Enter an IP address: <a href="#" class="example_link" @click.prevent="runExample('45.4.105.0')"><code>45.4.105.0</code></a></li>
                     <li>Or a CIDR block: <a href="#" class="example_link" @click.prevent="runExample('45.6.242.0/24')"><code>45.6.242.0/24</code></a></li>
+                    <li x-show="myIp">Or your own address: <a href="#" class="example_link" @click.prevent="runExample(myIp)"><code x-text="myIp"></code></a></li>
                     {%- if let Some(latest) = &latest_export %}
                     <li>Download the whole feed: <a class="example_link" href="{{ latest.href }}">{{ latest.filename }} &#x21E3;</a> &mdash; {{ latest.rows }} contained prefixes as RFC 8805 CSV.</li>
                     {%- endif %}

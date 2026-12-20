@@ -36,6 +36,9 @@ struct Explorer {
     bootstrap_url: String,
     bootstrap_servers: String,
     exts_list: String,
+    /// Fully-resolved my-ip endpoint the page fetches to show the visitor's
+    /// own address in the How-to-use panel.
+    my_ip_api: String,
 }
 
 /// Shared request state: the mount base, the refreshable IANA cache, and the
@@ -49,6 +52,7 @@ struct AppState {
     base: String,
     iana: IanaCache,
     db: Option<Db>,
+    my_ip_api: String,
 }
 
 /// The RDAP bootstrap servers offered in the base-URL dropdown, in display
@@ -195,6 +199,7 @@ async fn render_explorer(
         bootstrap_servers: serde_json::to_string(BOOTSTRAP_SERVERS)
             .unwrap_or_else(|_| "[]".to_string()),
         exts_list: std::env::var("EXTS_LIST").unwrap_or_default(),
+        my_ip_api: state.my_ip_api.clone(),
     };
 
     // The page embeds runtime config (bootstrap default, exts list) and the
@@ -320,7 +325,7 @@ fn normalize_base(base: &str) -> String {
 /// Must be awaited from within a Tokio runtime (the binary's
 /// `#[tokio::main]` satisfies this). Each call starts one long-lived
 /// refresher task; call it once at startup.
-pub async fn router(base: &str, db: Option<Db>) -> Router {
+pub async fn router(base: &str, db: Option<Db>, my_ip_base: &str) -> Router {
     // Populate the IANA cache before serving (bounded), then keep it fresh
     // in the background. One client is shared by the warm-up and the
     // refresher so its connection pool/TLS config stays warm.
@@ -329,7 +334,7 @@ pub async fn router(base: &str, db: Option<Db>) -> Router {
     iana::warm_up(&iana, &client).await;
     iana::spawn_refresher(iana.clone(), client);
 
-    router_with_cache(base, db, iana)
+    router_with_cache(base, db, iana, my_ip_base)
 }
 
 /// Assembles the explorer router from an already-built IANA cache, without the
@@ -338,12 +343,18 @@ pub async fn router(base: &str, db: Option<Db>) -> Router {
 /// Hidden from docs: integration tests use this to build a router with an
 /// empty cache and no network dependency.
 #[doc(hidden)]
-pub fn router_with_cache(base: &str, db: Option<Db>, iana: IanaCache) -> Router {
+pub fn router_with_cache(base: &str, db: Option<Db>, iana: IanaCache, my_ip_base: &str) -> Router {
     let base = normalize_base(base);
+    let my_ip_base = normalize_base(my_ip_base);
     let url_base = if base == "/" {
         String::new()
     } else {
         base.clone()
+    };
+    let my_ip_api = if my_ip_base == "/" {
+        my_ip::API_PATH.to_string()
+    } else {
+        format!("{my_ip_base}{}", my_ip::API_PATH)
     };
 
     let cors_origin = std::env::var("CORS_ORIGIN").unwrap_or_else(|_| "*".to_string());
@@ -390,6 +401,7 @@ pub fn router_with_cache(base: &str, db: Option<Db>, iana: IanaCache) -> Router 
             base: url_base,
             iana,
             db,
+            my_ip_api,
         });
 
     if base == "/" {

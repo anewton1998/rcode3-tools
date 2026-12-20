@@ -108,6 +108,10 @@
             responseHost: '',
             // The mount base for same-origin API calls (from the meta tag).
             apiBase: (document.querySelector('meta[name="rdap-api-base"]') || {}).content || '',
+            // The my-ip endpoint (from the meta tag) and the visitor's own
+            // address; empty until it resolves.
+            myIpApi: (document.querySelector('meta[name="my-ip-api"]') || {}).content || '',
+            myIp: '',
             // The registrable-domain (eTLD+1) suggestion shown when a domain
             // query 404s and its eTLD is RDAP-covered; empty when there is
             // nothing to suggest.
@@ -161,6 +165,11 @@
                 // Persist the base-URL selection whenever it changes.
                 this.$watch('baseUrlChoice', () => this.persistBaseUrl());
                 this.$watch('baseUrlCustom', () => this.persistBaseUrl());
+
+                // Resolve the visitor's address for the How-to-use panel.
+                // Deliberately not awaited: a slow my-ip must never delay the
+                // WASM-ready handoff below.
+                this.fetchMyIp();
 
                 // Pick up a query handed off from the home page's Explore form
                 // (e.g. /rdap-explorer?query=example.com) and run it once the
@@ -275,6 +284,23 @@
                 this.record(entry);
                 this.persistBaseUrl();
                 this.busy = false;
+            },
+
+            // Best-effort: ask the my-ip app for the visitor's own address.
+            // Any failure (app not mounted, offline, malformed body) leaves
+            // `myIp` empty, which simply hides the How-to-use line.
+            async fetchMyIp() {
+                try {
+                    const resp = await fetch(this.myIpApi);
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    // 45 is the longest textual IPv6 address.
+                    if (typeof data.ip === 'string' && data.ip.length <= 45) {
+                        this.myIp = data.ip;
+                    }
+                } catch (_) {
+                    // No address is always an acceptable outcome.
+                }
             },
 
             // When a domain-name query returned 404, ask the server for the
@@ -581,6 +607,7 @@
                     <li>Enter a domain name, e.g. <a href="#" class="example_link" @click.prevent="runExample('rcode3.com')"><code>rcode3.com</code></a></li>
                     <li>Or IP, e.g. <a href="#" class="example_link" @click.prevent="runExample('192.0.2.1')"><code>192.0.2.1</code></a>, or <a href="#" class="example_link" @click.prevent="runExample('rdns:192.0.2.1')"><code>rdns:192.0.2.1</code></a>, or <a href="#" class="example_link" @click.prevent="runExample('up:192.0.2.1')"><code>up:192.0.2.1</code></a></li>
                     <li>Or ASN, e.g. <a href="#" class="example_link" @click.prevent="runExample('as20144')"><code>as20144</code></a></li>
+                    <li x-show="myIp">Or your own address, e.g. <a href="#" class="example_link" @click.prevent="runExample(myIp)"><code x-text="myIp"></code></a></li>
                     <li><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon info_text"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> share &nbsp; <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="copy-icon info_text"><rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/></svg> copy &nbsp; <span class="info_text">&#x21E3;</span> download</li>
                 </ul>
             </section>

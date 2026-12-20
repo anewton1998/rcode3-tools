@@ -28,6 +28,8 @@
         const QUERY_MAX = 128; // IPs, CIDRs and ASNs are short
         const ERROR_MAX = 500;
         const BASE = '{{ base }}';
+        // Fully-resolved my-ip endpoint, composed server-side.
+        const MY_IP_API = '{{ my_ip_api }}';
 
         // Tolerant read: keep well-formed entries, drop anything else.
         // The whitelisted `status` guarantees class bindings only ever see
@@ -59,9 +61,15 @@
             error: '',
             history: [],    // newest first
             activeId: null, // entry currently shown in Results
+            myIp: '',       // the visitor's own address; '' until resolved
 
             async init() {
                 this.restore();
+
+                // Resolve the visitor's address for the How-to-use panel.
+                // Deliberately not awaited: a slow my-ip must never delay the
+                // shared-link handoff below.
+                this.fetchMyIp();
 
                 // Pick up a query handed off via a shared link
                 // (e.g. /asn-ip-mapper?query=8.8.8.8) and run it.
@@ -70,6 +78,23 @@
                 if (incoming) {
                     this.query = incoming.slice(0, QUERY_MAX);
                     await this.lookup();
+                }
+            },
+
+            // Best-effort: ask the my-ip app for the visitor's own address.
+            // Any failure (app not mounted, offline, malformed body) leaves
+            // `myIp` empty, which simply hides the How-to-use line.
+            async fetchMyIp() {
+                try {
+                    const resp = await fetch(MY_IP_API);
+                    if (!resp.ok) return;
+                    const data = await resp.json();
+                    // 45 is the longest textual IPv6 address.
+                    if (typeof data.ip === 'string' && data.ip.length <= 45) {
+                        this.myIp = data.ip;
+                    }
+                } catch (_) {
+                    // No address is always an acceptable outcome.
                 }
             },
 
@@ -228,6 +253,7 @@
                     <li>Enter an IP address: <a href="#" class="example_link" @click.prevent="runExample('8.8.8.8')"><code>8.8.8.8</code></a></li>
                     <li>Or a CIDR block: <a href="#" class="example_link" @click.prevent="runExample('192.0.32.0/20')"><code>192.0.32.0/20</code></a></li>
                     <li>Or an ASN: <a href="#" class="example_link" @click.prevent="runExample('AS15169')"><code>AS15169</code></a> (<code>15169</code> works too)</li>
+                    <li x-show="myIp">Or your own address: <a href="#" class="example_link" @click.prevent="runExample(myIp)"><code x-text="myIp"></code></a></li>
                     <li><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="share-icon info_text"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg> share</li>
                 </ul>
             </section>

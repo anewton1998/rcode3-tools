@@ -4,6 +4,10 @@ use std::net::SocketAddr;
 /// RDAP links, so the two can never drift apart.
 const RDAP_EXPLORER_BASE: &str = "/rdap-explorer";
 
+/// Mount base shared by the my-ip app and the "your address" help links the
+/// IP-facing apps render, so they can never drift apart.
+const MY_IP_BASE: &str = "/my-ip";
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -51,7 +55,7 @@ async fn main() {
 
     // Awaited before binding so the rdap-explorer IANA warm-up completes
     // before the gateway starts answering requests.
-    let rdap = rdap_explorer::router(RDAP_EXPLORER_BASE, shared_db.clone()).await;
+    let rdap = rdap_explorer::router(RDAP_EXPLORER_BASE, shared_db.clone(), MY_IP_BASE).await;
 
     // Directory holding the daily geofeed-export CSVs (shared volume in
     // the deploy). Unset → the geofeeds /files route answers 404.
@@ -73,14 +77,16 @@ async fn main() {
             "/asn-ip-mapper",
             shared_db.clone(),
             RDAP_EXPLORER_BASE,
+            MY_IP_BASE,
         ))
         .merge(geofeeds::router(
             "/geofeeds",
             shared_db,
             RDAP_EXPLORER_BASE,
+            MY_IP_BASE,
             export_dir,
         ))
-        .merge(my_ip::router("/my-ip"));
+        .merge(my_ip::router(MY_IP_BASE));
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

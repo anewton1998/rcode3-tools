@@ -49,8 +49,9 @@ use db::results;
 const MAX_ROWS: i64 = 200;
 
 /// Shared request state: the mount base, the optional database handle, the
-/// RDAP Explorer's mount base used to build the inline RDAP links, and the
-/// optional export directory holding the daily `geofeed-YYYY-MM-DD.csv`
+/// RDAP Explorer's mount base used to build the inline RDAP links, the
+/// my-ip API URL used by the "your address" help link, and the optional
+/// export directory holding the daily `geofeed-YYYY-MM-DD.csv`
 /// files written by the `geofeed-export` task.
 ///
 /// The handle is `None` when the gateway started without a usable
@@ -62,6 +63,7 @@ struct AppState {
     base: String,
     db: Option<Db>,
     rdap_base: String,
+    my_ip_api: String,
     export_dir: Option<PathBuf>,
 }
 
@@ -74,6 +76,9 @@ struct Explorer {
     theme: &'static str,
     base: String,
     home_url: String,
+    /// Fully-resolved my-ip endpoint the page fetches to show the visitor's
+    /// own address in the How-to-use panel.
+    my_ip_api: String,
     /// The newest published export, for the How-to-use download link.
     /// `None` (link hidden) when nothing is published.
     latest_export: Option<LatestExport>,
@@ -470,6 +475,7 @@ async fn render_explorer(
         theme,
         base: state.base,
         home_url,
+        my_ip_api: state.my_ip_api,
         latest_export,
     };
     // The page embeds the inline app JS, so it must never be cached — a stale
@@ -892,23 +898,40 @@ fn normalize_base(base: &str) -> String {
 /// used to build the inline "( RDAP )" links on every result address. It is
 /// normalized the same way as `base`.
 ///
+/// `my_ip_base` is the my-ip app's mount base (e.g. `/my-ip`), used for the
+/// How-to-use panel's "your address" link. Normalized the same way; when the
+/// my-ip app is not mounted the link simply never appears.
+///
 /// `export_dir` is the directory holding the daily `geofeed-YYYY-MM-DD.csv`
 /// files written by the `geofeed-export` task, served under
 /// `/files/{filename}`. Pass `None` when no export directory is configured:
 /// the route still mounts but always answers 404.
-pub fn router(base: &str, db: Option<Db>, rdap_base: &str, export_dir: Option<PathBuf>) -> Router {
+pub fn router(
+    base: &str,
+    db: Option<Db>,
+    rdap_base: &str,
+    my_ip_base: &str,
+    export_dir: Option<PathBuf>,
+) -> Router {
     let base = normalize_base(base);
     let rdap_base = normalize_base(rdap_base);
+    let my_ip_base = normalize_base(my_ip_base);
     let url_base = if base == "/" {
         String::new()
     } else {
         base.clone()
+    };
+    let my_ip_api = if my_ip_base == "/" {
+        my_ip::API_PATH.to_string()
+    } else {
+        format!("{my_ip_base}{}", my_ip::API_PATH)
     };
 
     let state = AppState {
         base: url_base,
         db,
         rdap_base,
+        my_ip_api,
         export_dir,
     };
 

@@ -66,6 +66,21 @@ Unlike the outbound RDAP links, this one is a hardcoded relative
 `../dns-explorer` links use — so it follows the gateway's sibling-mount
 topology with no configuration.
 
+## Your own address
+
+The **How to use** panel offers a one-click lookup of the visitor's own
+address: the page fetches the `my-ip` app on load and, when it resolves,
+shows the address as an example link that runs the normal map lookup.
+
+The endpoint URL is composed **server-side** from the my-ip mount base passed
+to `router(.., my_ip_base)` — the gateway passes its `MY_IP_BASE` const; a
+standalone run reads `MY_IP_BASE` (default `/my-ip`). The call is
+same-origin, so no CORS is involved.
+
+Resolution is best-effort and never blocks the page: if `my-ip` is not
+mounted, is offline, or answers anything unexpected, the line simply never
+appears.
+
 ## Guardrails
 
 Unlike the other explorers, one query can resolve to a large set, so the

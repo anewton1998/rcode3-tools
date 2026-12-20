@@ -61,7 +61,7 @@ fn entry(prefix: &str, claim: GeofeedClaim, repaired: bool) -> NewGeofeedEntry {
 
 /// Issue a GET /api/geofeeds?query=<query> against a fresh router on `db`.
 async fn lookup(db: db::Db, query: &str) -> (StatusCode, String) {
-    let app = geofeeds::router("/", Some(db), "/rdap-explorer", None);
+    let app = geofeeds::router("/", Some(db), "/rdap-explorer", "/my-ip", None);
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("query", query)
         .finish();
@@ -466,7 +466,7 @@ async fn user_level_failures_render_error_fragments() {
 #[tokio::test]
 async fn lookup_without_a_database_reports_not_configured() {
     // GIVEN a router with no database handle
-    let app = geofeeds::router("/", None, "/rdap-explorer", None);
+    let app = geofeeds::router("/", None, "/rdap-explorer", "/my-ip", None);
 
     // WHEN the page is requested
     let resp = app
@@ -480,7 +480,7 @@ async fn lookup_without_a_database_reports_not_configured() {
     assert!(body.contains("Not configured"));
 
     // AND the lookup endpoint answers with a swap-able error fragment
-    let app = geofeeds::router("/", None, "/rdap-explorer", None);
+    let app = geofeeds::router("/", None, "/rdap-explorer", "/my-ip", None);
     let resp = app
         .oneshot(
             Request::builder()
@@ -501,7 +501,7 @@ async fn lookup_without_a_database_reports_not_configured() {
 #[tokio::test]
 async fn lookup_always_returns_a_fragment_even_for_weird_query_strings() {
     let ctx = fresh_db().await;
-    let app = geofeeds::router("/", Some(ctx.db), "/rdap-explorer", None);
+    let app = geofeeds::router("/", Some(ctx.db), "/rdap-explorer", "/my-ip", None);
 
     // GIVEN a malformed percent-encoding in the query string
     let resp = app
@@ -523,13 +523,17 @@ async fn lookup_always_returns_a_fragment_even_for_weird_query_strings() {
 
 /// A uniquely-named scratch export dir containing `files` (name → content).
 fn export_dir(files: &[(&str, &str)]) -> std::path::PathBuf {
+    // A process-global counter keeps concurrent tests from ever landing on the
+    // same path, even when the clock repeats a value under load.
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = std::env::temp_dir().join(format!(
-        "geofeeds-app-test-{}-{}",
+        "geofeeds-app-test-{}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("clock")
-            .as_nanos()
+            .as_nanos(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
     ));
     std::fs::create_dir_all(&dir).expect("create export dir");
     for (name, content) in files {
@@ -540,7 +544,7 @@ fn export_dir(files: &[(&str, &str)]) -> std::path::PathBuf {
 
 /// Issue a GET /files/<name> against a router with `export_dir` configured.
 async fn fetch_file(export_dir: Option<std::path::PathBuf>, uri: &str) -> axum::response::Response {
-    let app = geofeeds::router("/", None, "/rdap-explorer", export_dir);
+    let app = geofeeds::router("/", None, "/rdap-explorer", "/my-ip", export_dir);
     app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap()
@@ -657,7 +661,7 @@ fn manifest(file: &str, day: &str, rows: u64) -> String {
 
 /// Issue a GET / and return the rendered page body.
 async fn fetch_index(db: Option<db::Db>, export_dir: Option<std::path::PathBuf>) -> String {
-    let app = geofeeds::router("/", db, "/rdap-explorer", export_dir);
+    let app = geofeeds::router("/", db, "/rdap-explorer", "/my-ip", export_dir);
     let resp = app
         .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
         .await
@@ -737,4 +741,61 @@ async fn not_configured_page_shows_no_download_link() {
     assert!(body.contains("Not configured"));
     assert!(!body.contains("/files/"), "{body}");
     std::fs::remove_dir_all(&dir).expect("cleanup");
+}
+
+/// Render the explorer page and return its body.
+async fn home(app: axum::Router, uri: &str) -> String {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string()
+}
+
+#[tokio::test]
+async fn home_page_wires_up_the_my_ip_help_link() {
+    // GIVEN a router using the default my-ip base
+    let ctx = fresh_db().await;
+
+    // WHEN the explorer page is rendered
+    let body = home(
+        geofeeds::router("/", Some(ctx.db.clone()), "/rdap-explorer", "/my-ip", None),
+        "/",
+    )
+    .await;
+
+    // THEN it carries the resolved endpoint and the help line that stays
+    // hidden until the address resolves
+    assert!(body.contains("const MY_IP_API = '/my-ip/api/ip';"));
+    assert!(body.contains("x-show=\"myIp\""));
+    assert!(body.contains("runExample(myIp)"));
+    // AND init() actually kicks off the fetch — without this call the feature
+    // is dead but every other assertion still passes.
+    assert!(body.contains("this.fetchMyIp()"));
+
+    // AND a non-default my-ip base threads through instead of the default
+    let body = home(
+        geofeeds::router("/gf", Some(ctx.db), "/rdap-explorer", "/addr", None),
+        "/gf",
+    )
+    .await;
+    assert!(body.contains("const MY_IP_API = '/addr/api/ip';"));
+}
+
+#[tokio::test]
+async fn my_ip_api_at_the_root_base_has_no_doubled_slash() {
+    // GIVEN a my-ip base of exactly "/"
+    let ctx = fresh_db().await;
+
+    // WHEN the explorer page is rendered
+    let body = home(
+        geofeeds::router("/", Some(ctx.db), "/rdap-explorer", "/", None),
+        "/",
+    )
+    .await;
+
+    // THEN the composed URL is "/api/ip", not "//api/ip"
+    assert!(body.contains("const MY_IP_API = '/api/ip';"));
+    assert!(!body.contains("//api/ip"));
 }

@@ -19,6 +19,9 @@ dotenvy.workspace = true
 ipnet = "2"
 # Builds the inline RDAP Explorer links (percent-encodes the query value).
 form_urlencoded = "1"
+# Supplies the endpoint path so the "your address" help link can never drift
+# from the route my-ip actually registers.
+my-ip = { path = "../my-ip" }
 serde = { version = "1", features = ["derive"] }
 tokio.workspace = true
 tower-http.workspace = true

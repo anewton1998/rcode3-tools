@@ -104,7 +104,7 @@ fn asn_alloc(
 
 /// Issue a GET /api/map?query=<query> against a fresh router on `db`.
 async fn map(db: db::Db, query: &str) -> (StatusCode, String) {
-    let app = asn_ip_mapper::router("/", Some(db), "/rdap-explorer");
+    let app = asn_ip_mapper::router("/", Some(db), "/rdap-explorer", "/my-ip");
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("query", query)
         .finish();
@@ -239,7 +239,7 @@ async fn map_reports_user_level_failures_as_error_fragments() {
 #[tokio::test]
 async fn map_without_a_database_reports_not_configured() {
     // GIVEN a router with no database handle
-    let app = asn_ip_mapper::router("/", None, "/rdap-explorer");
+    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip");
 
     // WHEN the page is requested
     let resp = app
@@ -253,7 +253,7 @@ async fn map_without_a_database_reports_not_configured() {
     assert!(body.contains("Not configured"));
 
     // AND the map endpoint answers with a swap-able error fragment
-    let app = asn_ip_mapper::router("/", None, "/rdap-explorer");
+    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip");
     let resp = app
         .oneshot(
             Request::builder()
@@ -275,7 +275,7 @@ async fn map_without_a_database_reports_not_configured() {
 async fn map_always_returns_a_fragment_even_for_weird_query_strings() {
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer");
+    let app = asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/my-ip");
 
     // GIVEN a malformed percent-encoding in the query string
     let resp = app
@@ -291,4 +291,63 @@ async fn map_always_returns_a_fragment_even_for_weird_query_strings() {
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert!(String::from_utf8_lossy(&body).contains("data-status=\"error\""));
+}
+
+/// Render the explorer page and return its body.
+async fn home(app: axum::Router, uri: &str) -> String {
+    let resp = app
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    String::from_utf8_lossy(&resp.into_body().collect().await.unwrap().to_bytes()).to_string()
+}
+
+#[tokio::test]
+async fn home_page_wires_up_the_my_ip_help_link() {
+    // GIVEN a router using the default my-ip base
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN the explorer page is rendered
+    let body = home(
+        asn_ip_mapper::router("/", Some(ctx.db.clone()), "/rdap-explorer", "/my-ip"),
+        "/",
+    )
+    .await;
+
+    // THEN it carries the resolved endpoint and the help line that stays
+    // hidden until the address resolves
+    assert!(body.contains("const MY_IP_API = '/my-ip/api/ip';"));
+    assert!(body.contains("x-show=\"myIp\""));
+    assert!(body.contains("runExample(myIp)"));
+    // AND init() actually kicks off the fetch — without this call the feature
+    // is dead but every other assertion still passes.
+    assert!(body.contains("this.fetchMyIp()"));
+
+    // AND a non-default my-ip base threads through instead of the default
+    let body = home(
+        asn_ip_mapper::router("/mapper", Some(ctx.db), "/rdap-explorer", "/addr"),
+        "/mapper",
+    )
+    .await;
+    assert!(body.contains("const MY_IP_API = '/addr/api/ip';"));
+}
+
+#[tokio::test]
+async fn my_ip_api_at_the_root_base_has_no_doubled_slash() {
+    // GIVEN a my-ip base of exactly "/"
+    let ctx = fresh_db().await;
+    seed(&ctx.db).await;
+
+    // WHEN the explorer page is rendered
+    let body = home(
+        asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/"),
+        "/",
+    )
+    .await;
+
+    // THEN the composed URL is "/api/ip", not "//api/ip"
+    assert!(body.contains("const MY_IP_API = '/api/ip';"));
+    assert!(!body.contains("//api/ip"));
 }

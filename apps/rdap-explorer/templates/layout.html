@@ -33,6 +33,9 @@
     {# The mount base, so the client can build same-origin API URLs (e.g. the
        eTLD+1 suggestion endpoint) under any mount point. #}
     <meta name="rdap-api-base" content="{{ base }}">
+    {# The my-ip endpoint, so the How-to-use panel can show the visitor's
+       own address. Composed server-side from the my-ip mount base. #}
+    <meta name="my-ip-api" content="{{ my_ip_api }}">
 </head>
 <body>
     {% block content %}{% endblock %}

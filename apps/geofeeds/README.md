@@ -78,6 +78,22 @@ and will never match rows stored under the v4 address — consistent with the
 family-gated model, but worth knowing if a mapped address ever reaches the
 pipeline.
 
+## Your own address
+
+The **How to use** panel offers a one-click lookup of the visitor's own
+address: the page fetches the `my-ip` app on load and, when it resolves,
+shows the address as an example link that runs the normal geofeed lookup —
+handy for asking "does my own network publish a geofeed?".
+
+The endpoint URL is composed **server-side** from the my-ip mount base passed
+to `router(.., my_ip_base)` — the gateway passes its `MY_IP_BASE` const; a
+standalone run reads `MY_IP_BASE` (default `/my-ip`). The call is
+same-origin, so no CORS is involved.
+
+Resolution is best-effort and never blocks the page: if `my-ip` is not
+mounted, is offline, or answers anything unexpected, the line simply never
+appears.
+
 ## Guardrails
 
 - **≤ 200 rows per table** (`MAX_ROWS`), with a truncation note when the

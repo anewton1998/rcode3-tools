@@ -47,8 +47,9 @@ const MAX_ORGS: usize = 8;
 /// fragment renderable, with a truncation note when it bites.
 const MAX_ROWS: usize = 1000;
 
-/// Shared request state: the mount base, the optional database handle, and the
-/// RDAP Explorer's mount base used to build the inline RDAP links.
+/// Shared request state: the mount base, the optional database handle, the
+/// RDAP Explorer's mount base used to build the inline RDAP links, and the
+/// my-ip API URL used by the "your address" help link.
 ///
 /// The handle is `None` when the gateway started without a usable
 /// `DATABASE_URL`. The router is still mounted in that case so the app-switcher
@@ -58,6 +59,7 @@ struct AppState {
     base: String,
     db: Option<Db>,
     rdap_base: String,
+    my_ip_api: String,
 }
 
 #[derive(Template)]
@@ -69,6 +71,9 @@ struct Explorer {
     theme: &'static str,
     base: String,
     home_url: String,
+    /// Fully-resolved my-ip endpoint the page fetches to show the visitor's
+    /// own address in the How-to-use panel.
+    my_ip_api: String,
 }
 
 #[derive(Template)]
@@ -354,6 +359,7 @@ async fn render_explorer(
         theme,
         base: state.base,
         home_url,
+        my_ip_api: state.my_ip_api,
     };
     // The page embeds the inline app JS, so it must never be cached — a stale
     // copy would ship old logic.
@@ -524,19 +530,30 @@ fn normalize_base(base: &str) -> String {
 /// `rdap_base` is the RDAP Explorer's mount base (e.g. `/rdap-explorer`),
 /// used to build the inline "( RDAP )" links on every network and ASN. It is
 /// normalized the same way as `base`.
-pub fn router(base: &str, db: Option<Db>, rdap_base: &str) -> Router {
+///
+/// `my_ip_base` is the my-ip app's mount base (e.g. `/my-ip`), used for the
+/// How-to-use panel's "your address" link. Normalized the same way; when the
+/// my-ip app is not mounted the link simply never appears.
+pub fn router(base: &str, db: Option<Db>, rdap_base: &str, my_ip_base: &str) -> Router {
     let base = normalize_base(base);
     let rdap_base = normalize_base(rdap_base);
+    let my_ip_base = normalize_base(my_ip_base);
     let url_base = if base == "/" {
         String::new()
     } else {
         base.clone()
+    };
+    let my_ip_api = if my_ip_base == "/" {
+        my_ip::API_PATH.to_string()
+    } else {
+        format!("{my_ip_base}{}", my_ip::API_PATH)
     };
 
     let state = AppState {
         base: url_base,
         db,
         rdap_base,
+        my_ip_api,
     };
 
     let app = Router::new()

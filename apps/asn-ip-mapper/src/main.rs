@@ -20,6 +20,8 @@ async fn main() {
     // Where the RDAP Explorer is mounted, for the inline "( RDAP )" links.
     let rdap_base =
         std::env::var("RDAP_EXPLORER_BASE").unwrap_or_else(|_| "/rdap-explorer".to_string());
+    // Where the my-ip app is mounted, for the "your address" help link.
+    let my_ip_base = std::env::var("MY_IP_BASE").unwrap_or_else(|_| "/my-ip".to_string());
 
     // The mapper's whole job is the delegation-table query, so it fails without
     // a connection string rather than silently answering nothing.
@@ -45,7 +47,7 @@ async fn main() {
         }
     };
 
-    let app = asn_ip_mapper::router(&base, Some(db), &rdap_base);
+    let app = asn_ip_mapper::router(&base, Some(db), &rdap_base, &my_ip_base);
 
     let listener = tokio::net::TcpListener::bind((host.as_str(), port))
         .await

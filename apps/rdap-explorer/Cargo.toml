@@ -10,6 +10,9 @@ axum.workspace = true
 db = { path = "../../crates/db" }
 dotenvy.workspace = true
 reqwest.workspace = true
+# Supplies the endpoint path so the "your address" help link can never drift
+# from the route my-ip actually registers.
+my-ip = { path = "../my-ip" }
 serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 thiserror.workspace = true

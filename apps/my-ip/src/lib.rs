@@ -18,6 +18,12 @@ use std::net::{IpAddr, SocketAddr};
 use tower_http::trace::{DefaultMakeSpan, DefaultOnResponse, TraceLayer};
 use tracing::Level;
 
+/// Path of the source-address endpoint, relative to the app's mount base.
+///
+/// Exported so consumers that build the full URL from a mount base share one
+/// source of truth instead of hardcoding the suffix.
+pub const API_PATH: &str = "/api/ip";
+
 /// Which input a resolved address came from.
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -166,7 +172,7 @@ pub fn router(base: &str) -> Router {
 
     // Logged at DEBUG, not INFO: the other apps poll this endpoint, and an
     // INFO line per poll would dominate the gateway's logs.
-    let app = Router::new().route("/api/ip", get(source_ip)).layer(
+    let app = Router::new().route(API_PATH, get(source_ip)).layer(
         TraceLayer::new_for_http()
             .make_span_with(DefaultMakeSpan::new().level(Level::DEBUG))
             .on_response(DefaultOnResponse::new().level(Level::DEBUG)),
