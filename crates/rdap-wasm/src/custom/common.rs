@@ -274,7 +274,7 @@ fn parse_event_date_to_local(date: Option<&String>) -> String {
 
 /// True when a link's media type is the RDAP JSON media type (ignoring any
 /// trailing `;` parameters), case-insensitively.
-fn is_rdap_json(media: Option<&str>) -> bool {
+pub(crate) fn is_rdap_json(media: Option<&str>) -> bool {
     has_base_media(media, "application/rdap+json")
 }
 

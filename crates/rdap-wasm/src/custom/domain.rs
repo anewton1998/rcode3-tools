@@ -1,6 +1,6 @@
 use icann_rdap_common::prelude::Domain;
 
-use super::common::{append_common, nameserver_list};
+use super::common::{append_common, is_rdap_json, nameserver_list};
 use super::html::{
     dns_query_anchor, dns_query_suffix_html, kv_table, lookup_with_scopes_extra, mono,
     push_unicode, render, row, section, title, with_copy,
@@ -76,12 +76,19 @@ pub(crate) fn domain_html(domain: &Domain, authority: &str, anchor: &str) -> Str
 }
 
 /// Extracts de-duplicated "related" referral URLs from a domain's links,
-/// preferring each link's href and falling back to its value.
+/// preferring each link's href and falling back to its value. Links that
+/// declare a media type other than `application/rdap+json` are skipped;
+/// links with no type are followed, as RDAP JSON is the implied type.
 pub(crate) fn related_link_urls(domain: &Domain) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     if let Some(links) = &domain.object_common.links {
         for link in links.iter() {
             if !link.is_relation("related") {
+                continue;
+            }
+            if let Some(media) = link.media_type.as_deref()
+                && !is_rdap_json(Some(media))
+            {
                 continue;
             }
             let url = match (link.href.as_deref(), link.value.as_deref()) {
@@ -585,5 +592,76 @@ mod tests {
                 "https://rdap.example/entity/300".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn related_link_with_rdap_json_type_is_followed() {
+        // GIVEN a related link explicitly typed application/rdap+json
+        let json = r#"{
+            "objectClassName": "domain",
+            "ldhName": "example.com",
+            "links": [
+                {"rel": "related", "type": "application/rdap+json", "href": "https://rdap.example/entity/299"}
+            ]
+        }"#;
+        // WHEN extracting related referral URLs
+        let domain: Domain = serde_json::from_str(json).unwrap();
+        let urls = related_link_urls(&domain);
+        // THEN the link is followed
+        assert_eq!(urls, vec!["https://rdap.example/entity/299".to_string()]);
+    }
+
+    #[test]
+    fn related_link_with_non_rdap_type_is_not_followed() {
+        // GIVEN related links with non-RDAP media types next to an untyped one
+        let json = r#"{
+            "objectClassName": "domain",
+            "ldhName": "example.com",
+            "links": [
+                {"rel": "related", "type": "text/html", "href": "https://example.com/whois"},
+                {"rel": "related", "type": "application/geofeed+csv", "href": "https://example.com/feed.csv"},
+                {"rel": "related", "type": "", "href": "https://example.com/empty-type"},
+                {"rel": "related", "href": "https://rdap.example/entity/299"}
+            ]
+        }"#;
+        // WHEN extracting related referral URLs
+        let domain: Domain = serde_json::from_str(json).unwrap();
+        let urls = related_link_urls(&domain);
+        // THEN only the untyped link is followed
+        assert_eq!(urls, vec!["https://rdap.example/entity/299".to_string()]);
+    }
+
+    #[test]
+    fn related_link_rdap_json_type_with_parameters_is_followed() {
+        // GIVEN an rdap+json media type with a trailing charset parameter
+        let json = r#"{
+            "objectClassName": "domain",
+            "ldhName": "example.com",
+            "links": [
+                {"rel": "related", "type": "application/rdap+json; charset=UTF-8", "href": "https://rdap.example/entity/299"}
+            ]
+        }"#;
+        // WHEN extracting related referral URLs
+        let domain: Domain = serde_json::from_str(json).unwrap();
+        let urls = related_link_urls(&domain);
+        // THEN the link is followed
+        assert_eq!(urls, vec!["https://rdap.example/entity/299".to_string()]);
+    }
+
+    #[test]
+    fn related_link_rdap_json_type_is_case_insensitive() {
+        // GIVEN a mixed-case rdap+json media type
+        let json = r#"{
+            "objectClassName": "domain",
+            "ldhName": "example.com",
+            "links": [
+                {"rel": "related", "type": "APPLICATION/RDAP+JSON", "href": "https://rdap.example/entity/299"}
+            ]
+        }"#;
+        // WHEN extracting related referral URLs
+        let domain: Domain = serde_json::from_str(json).unwrap();
+        let urls = related_link_urls(&domain);
+        // THEN the link is followed
+        assert_eq!(urls, vec!["https://rdap.example/entity/299".to_string()]);
     }
 }
