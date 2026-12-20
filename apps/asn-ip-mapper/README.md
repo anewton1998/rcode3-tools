@@ -42,6 +42,14 @@ The RDAP base is configurable via `RDAP_EXPLORER_BASE` (default
 `/rdap-explorer`); the gateway passes the same base it mounts the RDAP
 Explorer at, so the two can't drift.
 
+Every **network** row additionally carries a `GEO` link next to the RDAP
+link — `( RDAP GEO )` — opening the Geofeeds app on that CIDR
+(`{geofeeds_base}?query=192.0.2.0%2F24`), which auto-runs the lookup.
+ASN rows carry none: an ASN is not a geofeed resource. The Geofeeds base
+is configurable via `GEOFEEDS_BASE` (default `/geofeeds`); the gateway
+passes the same base it mounts the Geofeeds app at, so the two can't
+drift.
+
 ## Linked from the RDAP Explorer
 
 The link works in both directions. Every IP address, CIDR block, and ASN in

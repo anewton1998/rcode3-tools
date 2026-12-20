@@ -8,6 +8,10 @@ const RDAP_EXPLORER_BASE: &str = "/rdap-explorer";
 /// IP-facing apps render, so they can never drift apart.
 const MY_IP_BASE: &str = "/my-ip";
 
+/// Mount base shared by the Geofeeds app and the inline `GEO` links the
+/// IP-facing apps render, so they can never drift apart.
+const GEOFEEDS_BASE: &str = "/geofeeds";
+
 #[tokio::main]
 async fn main() {
     dotenvy::dotenv().ok();
@@ -78,9 +82,10 @@ async fn main() {
             shared_db.clone(),
             RDAP_EXPLORER_BASE,
             MY_IP_BASE,
+            GEOFEEDS_BASE,
         ))
         .merge(geofeeds::router(
-            "/geofeeds",
+            GEOFEEDS_BASE,
             shared_db,
             RDAP_EXPLORER_BASE,
             MY_IP_BASE,

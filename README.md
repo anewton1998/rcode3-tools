@@ -167,7 +167,8 @@ CIDR block, or ASN, the app finds the NRO delegation(s) that contain it,
 resolves the owning organization `(registry, reg_id)`, and returns that org's
 *full* set of IP networks and AS-number allocations — each row carrying a
 `( RDAP )` link that auto-runs the matching query in the RDAP Explorer
-(`ip_v4_cidr` / `ip_v6_cidr` / `as_number`). The link runs both ways: every
+(`ip_v4_cidr` / `ip_v6_cidr` / `as_number`), and every network row also a
+`GEO` link into the Geofeeds app. The link runs both ways: every
 IP address, CIDR, and ASN in the RDAP Explorer's results carries an `AIM`
 link back into the mapper. It queries the
 `nro_ip_networks` / `nro_asn_allocations` tables (populated daily by the
@@ -394,6 +395,7 @@ use `scripts/build-wasm.sh`.
 | `CORS_ORIGIN` / `CORS_METHODS` / `CORS_HEADERS` | `*` | CORS response headers (dns-explorer) |
 | `DATABASE_URL` | *(unset)* | Postgres for the psl-explorer, the asn-ip-mapper, the geofeeds app, and the rdap-explorer's eTLD+1 suggestion. The gateway refuses to start if it is missing, blank, or unreachable; the standalone psl-explorer / asn-ip-mapper / geofeeds binaries refuse to start if it is missing or blank (and fail if unreachable); the standalone rdap-explorer treats it as optional (no suggestions without it) |
 | `RDAP_EXPLORER_BASE` | `/rdap-explorer` | Same-origin mount base the psl-explorer's and asn-ip-mapper's inline `( RDAP )` links point at (not a full URL); the gateway passes the same base it mounts the RDAP Explorer at so they can't drift |
+| `GEOFEEDS_BASE` | `/geofeeds` | Same-origin mount base the asn-ip-mapper's inline `GEO` links point at (not a full URL); the gateway passes the same base it mounts the Geofeeds app at so they can't drift |
 
 The task binaries and `db-migrate` read their own `DATABASE_URL` + `DB_*` pool
 knobs and `NRO_*` / `PSL_EXTRACT_*` variables — see the Docker section below and

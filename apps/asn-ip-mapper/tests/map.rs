@@ -104,7 +104,7 @@ fn asn_alloc(
 
 /// Issue a GET /api/map?query=<query> against a fresh router on `db`.
 async fn map(db: db::Db, query: &str) -> (StatusCode, String) {
-    let app = asn_ip_mapper::router("/", Some(db), "/rdap-explorer", "/my-ip");
+    let app = asn_ip_mapper::router("/", Some(db), "/rdap-explorer", "/my-ip", "/geofeeds");
     let qs = form_urlencoded::Serializer::new(String::new())
         .append_pair("query", query)
         .finish();
@@ -205,6 +205,12 @@ async fn map_rdap_links_use_the_right_query_types() {
     // browser reads back as `&`.)
     assert!(body.contains("query=192.0.2.0%2F24&#38;type=ip_v4_cidr"));
     assert!(body.contains("query=64496&#38;type=as_number"));
+
+    // AND every network row carries a GEO link into the Geofeeds app,
+    // while ASN rows carry none (an ASN is not a geofeed resource).
+    assert!(body.contains("href=\"/geofeeds?query=192.0.2.0%2F24\""));
+    assert!(body.contains(">GEO</span>"));
+    assert!(!body.contains("/geofeeds?query=64496"));
 }
 
 #[tokio::test]
@@ -239,7 +245,7 @@ async fn map_reports_user_level_failures_as_error_fragments() {
 #[tokio::test]
 async fn map_without_a_database_reports_not_configured() {
     // GIVEN a router with no database handle
-    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip");
+    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip", "/geofeeds");
 
     // WHEN the page is requested
     let resp = app
@@ -253,7 +259,7 @@ async fn map_without_a_database_reports_not_configured() {
     assert!(body.contains("Not configured"));
 
     // AND the map endpoint answers with a swap-able error fragment
-    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip");
+    let app = asn_ip_mapper::router("/", None, "/rdap-explorer", "/my-ip", "/geofeeds");
     let resp = app
         .oneshot(
             Request::builder()
@@ -275,7 +281,7 @@ async fn map_without_a_database_reports_not_configured() {
 async fn map_always_returns_a_fragment_even_for_weird_query_strings() {
     let ctx = fresh_db().await;
     seed(&ctx.db).await;
-    let app = asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/my-ip");
+    let app = asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/my-ip", "/geofeeds");
 
     // GIVEN a malformed percent-encoding in the query string
     let resp = app
@@ -311,7 +317,13 @@ async fn home_page_wires_up_the_my_ip_help_link() {
 
     // WHEN the explorer page is rendered
     let body = home(
-        asn_ip_mapper::router("/", Some(ctx.db.clone()), "/rdap-explorer", "/my-ip"),
+        asn_ip_mapper::router(
+            "/",
+            Some(ctx.db.clone()),
+            "/rdap-explorer",
+            "/my-ip",
+            "/geofeeds",
+        ),
         "/",
     )
     .await;
@@ -327,7 +339,13 @@ async fn home_page_wires_up_the_my_ip_help_link() {
 
     // AND a non-default my-ip base threads through instead of the default
     let body = home(
-        asn_ip_mapper::router("/mapper", Some(ctx.db), "/rdap-explorer", "/addr"),
+        asn_ip_mapper::router(
+            "/mapper",
+            Some(ctx.db),
+            "/rdap-explorer",
+            "/addr",
+            "/geofeeds",
+        ),
         "/mapper",
     )
     .await;
@@ -342,7 +360,7 @@ async fn my_ip_api_at_the_root_base_has_no_doubled_slash() {
 
     // WHEN the explorer page is rendered
     let body = home(
-        asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/"),
+        asn_ip_mapper::router("/", Some(ctx.db), "/rdap-explorer", "/", "/geofeeds"),
         "/",
     )
     .await;

@@ -30,7 +30,7 @@
                 <td class="info_text">{{ n.status }}</td>
                 <td class="info_text">{{ n.cc }}</td>
                 <td class="info_text">{{ n.date }}</td>
-                <td><span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ n.rdap_href }}" title="Query this network in the RDAP Explorer" aria-label="Query this network in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span></td>
+                <td><span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ n.rdap_href }}" title="Query this network in the RDAP Explorer" aria-label="Query this network in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a> <a class="rdap_query_link" href="{{ n.geo_href }}" title="Look up geofeed for this network in the Geofeeds app" aria-label="Look up geofeed for this network in the Geofeeds app"><span class="rdap_query_text">GEO</span></a>)</span></td>
             </tr>
             {%- endfor %}
         </tbody>

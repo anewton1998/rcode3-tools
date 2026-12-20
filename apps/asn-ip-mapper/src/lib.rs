@@ -57,9 +57,14 @@ const MAX_ROWS: usize = 1000;
 #[derive(Clone)]
 struct AppState {
     base: String,
+
     db: Option<Db>,
+
     rdap_base: String,
+
     my_ip_api: String,
+
+    geofeeds_base: String,
 }
 
 #[derive(Template)]
@@ -126,10 +131,16 @@ struct OrgBlock {
 /// A network row in the result tables (display-ready strings).
 struct NetworkRow {
     cidr: String,
+
     status: String,
+
     cc: String,
+
     date: String,
+
     rdap_href: String,
+
+    geo_href: String,
 }
 
 /// An ASN allocation row in the result tables (display-ready strings).
@@ -238,6 +249,18 @@ fn rdap_href(rdap_base: &str, value: &str, qtype: &str) -> String {
     format!("{rdap_base}?{query}")
 }
 
+/// Build a same-tab Geofeeds app link that queries `cidr`.
+///
+/// The Geofeeds app auto-runs a lookup when opened with a `?query=` param,
+/// so a plain anchor is enough to trigger it. `cidr` is percent-encoded
+/// even though the value is already URL-safe, as a defensive measure.
+fn geo_href(geofeeds_base: &str, cidr: &str) -> String {
+    let query = form_urlencoded::Serializer::new(String::new())
+        .append_pair("query", cidr)
+        .finish();
+    format!("{geofeeds_base}?{query}")
+}
+
 /// The RDAP query type code for a network row's address family.
 fn net_qtype(network: &IpNet) -> &'static str {
     if network.network().is_ipv4() {
@@ -295,10 +318,11 @@ fn summary_attr(blocks: &[OrgBlock]) -> String {
         .join(" · ")
 }
 
-fn network_row(rdap_base: &str, row: &IpNetworkRow) -> NetworkRow {
+fn network_row(rdap_base: &str, geofeeds_base: &str, row: &IpNetworkRow) -> NetworkRow {
     let cidr = row.network.to_string();
     NetworkRow {
         rdap_href: rdap_href(rdap_base, &cidr, net_qtype(&row.network)),
+        geo_href: geo_href(geofeeds_base, &cidr),
         cidr,
         status: row.status.clone(),
         cc: or_dash(row.cc.as_deref()),
@@ -479,7 +503,7 @@ async fn map(
             cc: org.cc.clone(),
             networks: networks
                 .iter()
-                .map(|row| network_row(&state.rdap_base, row))
+                .map(|row| network_row(&state.rdap_base, &state.geofeeds_base, row))
                 .collect(),
             asns: asns
                 .iter()
@@ -534,10 +558,21 @@ fn normalize_base(base: &str) -> String {
 /// `my_ip_base` is the my-ip app's mount base (e.g. `/my-ip`), used for the
 /// How-to-use panel's "your address" link. Normalized the same way; when the
 /// my-ip app is not mounted the link simply never appears.
-pub fn router(base: &str, db: Option<Db>, rdap_base: &str, my_ip_base: &str) -> Router {
+///
+/// `geofeeds_base` is the Geofeeds app's mount base (e.g. `/geofeeds`),
+/// used to build the inline `GEO` link on every network row. Normalized
+/// the same way as `base`.
+pub fn router(
+    base: &str,
+    db: Option<Db>,
+    rdap_base: &str,
+    my_ip_base: &str,
+    geofeeds_base: &str,
+) -> Router {
     let base = normalize_base(base);
     let rdap_base = normalize_base(rdap_base);
     let my_ip_base = normalize_base(my_ip_base);
+    let geofeeds_base = normalize_base(geofeeds_base);
     let url_base = if base == "/" {
         String::new()
     } else {
@@ -554,6 +589,7 @@ pub fn router(base: &str, db: Option<Db>, rdap_base: &str, my_ip_base: &str) -> 
         db,
         rdap_base,
         my_ip_api,
+        geofeeds_base,
     };
 
     let app = Router::new()
@@ -740,6 +776,17 @@ mod tests {
     }
 
     #[test]
+    fn geo_href_builds_cidr_links() {
+        // GIVEN a base
+        // WHEN links are built for each address family
+        let v4 = geo_href("/geofeeds", "192.0.2.0/24");
+        let v6 = geo_href("/geofeeds", "2001:db8::/32");
+        // THEN each carries the percent-encoded CIDR as the query
+        assert_eq!(v4, "/geofeeds?query=192.0.2.0%2F24");
+        assert_eq!(v6, "/geofeeds?query=2001%3Adb8%3A%3A%2F32");
+    }
+
+    #[test]
     fn net_qtype_follows_address_family() {
         let v4: IpNet = "192.0.2.0/24".parse().unwrap();
         let v6: IpNet = "2001:db8::/32".parse().unwrap();
@@ -760,6 +807,7 @@ mod tests {
             cc: "us".into(),
             date: "—".into(),
             rdap_href: "#".into(),
+            geo_href: "#".into(),
         };
         let asn = || AsnRow {
             display: "AS64496".into(),
