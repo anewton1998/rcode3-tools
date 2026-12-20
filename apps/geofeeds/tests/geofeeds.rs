@@ -322,6 +322,12 @@ async fn no_entries_falls_back_to_error_stores() {
     assert!(body.contains("no entries — 1 geofeed error, 1 RDAP error"));
     // AND the summary is flagged warn (geofeed/RDAP errors present)
     assert!(body.contains("data-warn=\"true\""));
+    // AND the recorded-problems fragment carries no RDAP handoff: the
+    // problems are already explained, per-address links included
+    assert!(
+        !body.contains("Query RDAP to find the geofeed"),
+        "the errors fragment must not offer the nothing-found handoff"
+    );
 }
 
 #[tokio::test]
@@ -448,6 +454,58 @@ async fn nothing_found_anywhere_is_an_error_fragment() {
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("data-status=\"error\""));
     assert!(body.contains("No contained geofeed entries or recorded problems"));
+    // AND hands the visitor to the RDAP Explorer to find the geofeed
+    assert!(body.contains("Query RDAP to find the geofeed."));
+    assert!(body.contains("href=\"/rdap-explorer?query=240.0.0.1&#38;type=auto\""));
+}
+
+#[tokio::test]
+async fn nothing_found_hands_a_cidr_over_unchanged() {
+    let ctx = fresh_db().await;
+
+    // GIVEN a CIDR with no rows in any store
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "192.0.2.0/24").await;
+    // THEN the handoff carries the entered block as typed, auto-detected
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Query RDAP to find the geofeed."));
+    assert!(
+        body.contains("href=\"/rdap-explorer?query=192.0.2.0%2F24&#38;type=auto\""),
+        "got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_found_hands_an_ipv6_address_over() {
+    let ctx = fresh_db().await;
+
+    // GIVEN an IPv6 address with no rows in any store
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "2001:db8::1").await;
+    // THEN the handoff queries it in the explorer
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Query RDAP to find the geofeed."));
+    assert!(
+        body.contains("href=\"/rdap-explorer?query=2001%3Adb8%3A%3A1&#38;type=auto\""),
+        "got: {body}"
+    );
+}
+
+#[tokio::test]
+async fn nothing_found_hands_an_ipv4_mapped_v6_address_over_verbatim() {
+    let ctx = fresh_db().await;
+
+    // GIVEN an IPv4-mapped IPv6 address with no rows in any store
+    // WHEN queried
+    let (status, body) = lookup(ctx.db.clone(), "::ffff:192.0.2.1").await;
+    // THEN the handoff keeps the mapped form as typed — the explorer's
+    // auto-detect sees a v6 address, matching the app's own family model
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("Query RDAP to find the geofeed."));
+    assert!(
+        body.contains("href=\"/rdap-explorer?query=%3A%3Affff%3A192.0.2.1&#38;type=auto\""),
+        "got: {body}"
+    );
 }
 
 #[tokio::test]
@@ -460,6 +518,8 @@ async fn user_level_failures_render_error_fragments() {
         // THEN each is a 200 error fragment
         assert_eq!(status, StatusCode::OK, "query {q:?}");
         assert!(body.contains("data-status=\"error\""), "query {q:?}");
+        // AND none offers an RDAP handoff — there is no resource to hand over
+        assert!(!body.contains("rdap_query_link"), "query {q:?}");
     }
 }
 
@@ -492,10 +552,14 @@ async fn lookup_without_a_database_reports_not_configured() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let body = String::from_utf8_lossy(&body);
     assert!(
-        String::from_utf8_lossy(&body).contains("not configured"),
+        body.contains("not configured"),
         "lookup without a db must swap in a not-configured error fragment"
     );
+    // AND that fragment offers no RDAP handoff: the failure is the missing
+    // configuration, not an unknown resource
+    assert!(!body.contains("rdap_query_link"));
 }
 
 #[tokio::test]

@@ -16,6 +16,8 @@
 //! When the query finds no entries, the app falls back to the diagnostic
 //! stores — `geofeed_errors`, `rdap_errors`, and `rdap_results` — and
 //! renders whatever problem information exists for the entered range.
+//! When nothing exists there either, the error fragment offers an RDAP
+//! Explorer handoff: "Query RDAP to find the geofeed."
 //!
 //! See `apps/geofeeds/README.md` for the full design notes.
 
@@ -126,6 +128,12 @@ struct ResultErrors {
 #[template(path = "result_error.html")]
 struct ResultError {
     message: String,
+
+    /// RDAP Explorer handoff for a "found nothing" result: the link that lets
+    /// the visitor query RDAP directly for the entered resource. `None`
+    /// (link hidden) for every other failure, where querying RDAP would not
+    /// be the way forward.
+    rdap_href: Option<String>,
 }
 
 #[derive(Template)]
@@ -431,9 +439,20 @@ fn render_error(_: askama::Error) -> StatusCode {
     StatusCode::INTERNAL_SERVER_ERROR
 }
 
-fn render_error_fragment(message: String) -> Result<Html<String>, StatusCode> {
-    let fragment = ResultError { message };
+fn render_error_fragment(
+    message: String,
+    rdap_href: Option<String>,
+) -> Result<Html<String>, StatusCode> {
+    let fragment = ResultError { message, rdap_href };
     Ok(Html(fragment.render().map_err(render_error)?))
+}
+
+/// The RDAP Explorer handoff for a "found nothing" result: the entered
+/// resource handed over exactly as typed, with the explorer's auto-detect
+/// picking the query type, so a bare address and a CIDR alike arrive
+/// unchanged.
+fn rdap_handoff_href(rdap_base: &str, queried: &str) -> String {
+    rdap_href(rdap_base, queried, "auto")
 }
 
 async fn render_explorer(
@@ -507,14 +526,15 @@ async fn lookup(
         Ok(Query(p)) => p.query,
         Err(_) => {
             tracing::debug!("lookup: malformed query string rejected");
-            return render_error_fragment("Invalid request parameters.".to_string());
+            return render_error_fragment("Invalid request parameters.".to_string(), None);
         }
     };
 
     let trimmed = raw.trim();
     let net = match classify(trimmed) {
         Ok(net) => net,
-        Err(message) => return render_error_fragment(message),
+        // No parsable resource, so nothing to hand over to RDAP.
+        Err(message) => return render_error_fragment(message, None),
     };
 
     // No database handle means the app was never configured; report it as a
@@ -524,6 +544,7 @@ async fn lookup(
             "Geofeeds is not configured: the server has no DATABASE_URL. \
              Set it and restart to enable lookups."
                 .to_string(),
+            None,
         );
     };
 
@@ -577,9 +598,12 @@ async fn lookup(
         })?;
 
     if feed_errors.is_empty() && rdap_errs.is_empty() && rdap_results.is_empty() {
-        return render_error_fragment(format!(
-            "No contained geofeed entries or recorded problems for \"{trimmed}\"."
-        ));
+        // Nothing here says anything about the range — hand the visitor to
+        // the RDAP Explorer to find the geofeed at its source instead.
+        return render_error_fragment(
+            format!("No contained geofeed entries or recorded problems for \"{trimmed}\"."),
+            Some(rdap_handoff_href(&state.rdap_base, trimmed)),
+        );
     }
 
     let (feed_errors, feed_truncated) = cap(feed_errors, MAX_ROWS);
@@ -1088,6 +1112,21 @@ mod tests {
     fn rdap_href_builds_address_links() {
         let link = rdap_href("/rdap-explorer", "192.0.2.1", "ip_v4_addr");
         assert_eq!(link, "/rdap-explorer?query=192.0.2.1&type=ip_v4_addr");
+    }
+
+    #[test]
+    fn rdap_handoff_href_hands_the_resource_to_auto_detect() {
+        // GIVEN the raw entered resource, a CIDR with a slash
+        // WHEN the handoff link is built
+        let link = rdap_handoff_href("/rdap-explorer", "192.0.2.0/24");
+        // THEN the resource arrives unchanged and the explorer picks the type
+        assert_eq!(link, "/rdap-explorer?query=192.0.2.0%2F24&type=auto");
+
+        // AND a bare address is handed over the same way
+        assert_eq!(
+            rdap_handoff_href("/rdap-explorer", "240.0.0.1"),
+            "/rdap-explorer?query=240.0.0.1&type=auto"
+        );
     }
 
     #[test]

@@ -46,7 +46,14 @@ diagnostic stores and renders whatever exists for the entered range:
   queried time. This is the "RDAP answered but no usable geofeed"
   diagnostic.
 
-If nothing exists in any store, a swap-able error fragment says so.
+If nothing exists in any store, a swap-able error fragment says so and
+offers the **RDAP handoff**: a "Query RDAP to find the geofeed." link that
+opens the RDAP Explorer on the entered resource (`?query=<resource>&type=auto`,
+so a bare address and a CIDR alike arrive exactly as typed — an
+IPv4-mapped IPv6 input stays mapped, consistent with the family model
+below). The handoff appears only in that nothing-found case — the
+recorded-problems fragment already explains itself, per-address
+`( RDAP )` links included.
 
 The three stores are queried **independently, never joined through
 `rdap_results`** — deliberately. `geofeed_errors` and `rdap_errors` have no

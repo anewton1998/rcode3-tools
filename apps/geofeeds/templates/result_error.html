@@ -1,5 +1,12 @@
 {# HTMX fragment for a failed lookup (invalid input, nothing found).
-   Rendered with status 200 so the browser always swaps it in. #}
+   Rendered with status 200 so the browser always swaps it in. When the
+   lookup simply found nothing, `rdap_href` carries the RDAP Explorer
+   handoff: the entered resource, ready to be queried there for a geofeed. #}
 <div class="geofeeds_result" data-status="error">
     <p class="error_text">{{ message }}</p>
+    {%- if let Some(href) = rdap_href %}
+    <p class="info_text geofeeds_section_gap">
+        Query RDAP to find the geofeed. <span class="rdap_query_suffix">(<a class="rdap_query_link" href="{{ href }}" title="Query this resource in the RDAP Explorer" aria-label="Query this resource in the RDAP Explorer"><span class="rdap_query_glyph" aria-hidden="true">⌕</span><span class="rdap_query_text">RDAP</span></a>)</span>
+    </p>
+    {%- endif %}
 </div>
